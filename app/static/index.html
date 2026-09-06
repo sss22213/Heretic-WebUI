@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20260823-2">
+  <link rel="stylesheet" href="/static/styles.css?v=20260906-1">
 </head>
 <body>
   <header class="topbar">
@@ -220,6 +220,7 @@
               <label class="field"><span data-i18n="quantization">量化</span><select name="quantize" id="ollamaQuantize"><option value="" data-i18n="noQuant">不量化</option><option value="q2_K">2-bit（Q2_K）</option><option value="q3_K_M">3-bit（Q3_K_M）</option><option value="q4_K_M">4-bit（Q4_K_M）</option><option value="q6_K">6-bit（Q6_K）</option><option value="q8_0">8-bit（Q8_0）</option></select></label>
               <label class="field"><span data-i18n="importPath">匯入路徑</span><select name="import_format" id="ollamaImportFormat"><option value="auto" data-i18n="autoRecommended">自動判斷（建議）</option><option value="gguf">GGUF</option><option value="safetensors">Safetensors</option></select><small id="ollamaFormatHelp" data-i18n="gemmaAuto">Gemma 4 Unified 會自動使用 GGUF。</small></label>
               <label class="toggle-field"><input type="checkbox" name="keep_intermediate"><span class="toggle"></span><span><strong data-i18n="keepBf16" id="ollamaKeepTitle">保留 BF16 GGUF</strong><small data-i18n="keepBf16Help" id="ollamaKeepHelp">方便重新量化，但會多占用磁碟。</small></span></label>
+              <label class="toggle-field" id="ollamaProjectorField" hidden><input type="checkbox" name="attach_projector" id="ollamaAttachProjector"><span class="toggle"></span><span><strong data-i18n="attachProjector">附加視覺 projector（支援圖片）</strong><small data-i18n="attachProjectorHelp">從同一份權重另外轉出 mmproj GGUF（約 1 GB）一起上傳，匯入後的模型才能接受圖片。只適用 GGUF 匯入路徑；轉好的 projector 會保留給其他量化等級重用。</small></span></label>
               <label class="field span-2"><span>Modelfile</span><textarea name="modelfile" id="ollamaModelfile" rows="8" spellcheck="false">FROM .
 
 # PARAMETER temperature 0.8
@@ -390,7 +391,7 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20260823-2"></script>
-  <script src="/static/app.js?v=20260823-2"></script>
+  <script src="/static/i18n.js?v=20260906-1"></script>
+  <script src="/static/app.js?v=20260906-1"></script>
 </body>
 </html>

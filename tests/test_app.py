@@ -48,6 +48,8 @@ from app.ollama_import import (
     conversion_extra_args,
     gguf_artifact_paths,
     gguf_file_name_error,
+    model_has_vision,
+    projector_artifact_path,
     importable_files,
     llama_cpp_tools,
     model_architectures,
@@ -1455,6 +1457,121 @@ def test_gguf_conversion_uses_partial_files_and_removes_bf16_by_default(
     assert not bf16.exists()
     assert not list(final.parent.glob("*.partial"))
     assert item.artifact_path == str(final)
+
+
+def test_model_has_vision_reads_vision_config(tmp_path: Path):
+    (tmp_path / "config.json").write_text(json.dumps({"vision_config": {"depth": 27}}))
+    assert model_has_vision(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
+    assert not model_has_vision(tmp_path)
+    assert not model_has_vision(tmp_path / "missing")
+
+
+def _vision_output(output_root: Path, name: str, architecture: str) -> Path:
+    source = output_root / name
+    source.mkdir(parents=True)
+    (source / "config.json").write_text(
+        json.dumps({"architectures": [architecture], "vision_config": {"depth": 27}})
+    )
+    (source / "model.safetensors").write_bytes(b"safetensors")
+    return source
+
+
+def test_projector_requests_are_validated_before_any_work(tmp_path: Path):
+    output_root = tmp_path / "outputs"
+    _vision_output(output_root, "vl", "Qwen3_5ForConditionalGeneration")
+    text_only = output_root / "text"
+    text_only.mkdir()
+    (text_only / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
+    (text_only / "model.safetensors").write_bytes(b"safetensors")
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    start = dict(model_name="m:latest", base_url="http://ollama:11434", quantize="q4_K_M", modelfile="FROM .")
+
+    # Ollama converts safetensors itself, so there is nothing to attach a projector to.
+    with pytest.raises(ValueError, match="GGUF 匯入路徑"):
+        manager.start("vl", import_format="safetensors", attach_projector=True, **start)
+    # And a text-only model has no vision encoder to convert.
+    with pytest.raises(ValueError, match="vision_config"):
+        manager.start("text", import_format="gguf", attach_projector=True, **start)
+    # A ready-made repo GGUF carries no vision weights either.
+    with pytest.raises(ValueError, match="現成 GGUF"):
+        manager.start_from_hf(
+            "org/repo-GGUF", "main", gguf_file="model-Q4_K_M.gguf", attach_projector=True, **start
+        )
+    assert manager.current is None
+
+
+def test_gguf_import_attaches_a_converted_projector(tmp_path: Path, monkeypatch):
+    output_root = tmp_path / "outputs"
+    _vision_output(output_root, "vl", "Qwen3_5ForConditionalGeneration")
+    gguf = output_root / ".gguf" / "vl" / "vl-Q4_K_M.gguf"
+    gguf.parent.mkdir(parents=True)
+    gguf.write_bytes(b"quantized-gguf")
+    tools = tmp_path / "llama.cpp"
+    tools.mkdir()
+    # The fake converter records every invocation so reuse can be asserted.
+    (tools / "convert_hf_to_gguf.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "assert '--mmproj' in sys.argv and sys.argv[sys.argv.index('--outtype') + 1] == 'f16'\n"
+        "Path(sys.argv[sys.argv.index('--outfile') + 1]).write_bytes(b'mmproj-gguf')\n"
+        f"Path({str(tmp_path / 'calls')!r}).open('a').write('x')\n"
+    )
+    monkeypatch.setattr("app.ollama_import.LLAMA_CPP_DIR", tools)
+    monkeypatch.setattr("app.ollama_import.PROJECTOR_DISK_RESERVE", 0)
+    calls = {}
+
+    class FakeClient:
+        def __init__(self, base_url):
+            pass
+
+        def version(self):
+            return {"version": "0.32.13"}
+
+        def blob_exists(self, _digest):
+            return True
+
+        def create(self, model_name, files, quantize, options):
+            calls.update(files=files, quantize=quantize)
+            return {"status": "success"}
+
+    monkeypatch.setattr("app.ollama_import.OllamaClient", FakeClient)
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    item = OllamaImport(
+        id="proj-test", status="queued", output_name="vl", model_name="vl:q4_k_m",
+        base_url="http://ollama:11434", quantize="q4_K_M",
+        created_at="2026-01-01T00:00:00+00:00", modelfile="FROM .",
+        resolved_format="gguf", attach_projector=True,
+    )
+    manager.current = item
+    manager._persist(item)
+
+    manager._run(item.id)
+
+    projector = projector_artifact_path(output_root, "vl")
+    assert item.status == "completed", item.error
+    assert projector.read_bytes() == b"mmproj-gguf"
+    assert list(calls["files"]) == ["vl-Q4_K_M.gguf", projector.name]
+    assert calls["quantize"] is None
+    # Both blobs count toward the progress total.
+    assert item.bytes_total == len(b"quantized-gguf") + len(b"mmproj-gguf")
+    assert (tmp_path / "calls").read_text() == "x"
+
+    # A second quantization level reuses the projector instead of reconverting.
+    assert manager._ensure_projector(item, output_root / "vl") == projector
+    assert (tmp_path / "calls").read_text() == "x"
+
+
+def test_outputs_listing_flags_vision_models(tmp_path: Path):
+    output_root = tmp_path / "outputs"
+    _vision_output(output_root, "vl", "Qwen3_5ForConditionalGeneration")
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    [output] = manager.list_outputs()
+    assert output["has_vision"] is True
+    assert OllamaImportRequest(
+        output_name="vl", model_name="vl:latest", base_url="http://ollama:11434",
+        attach_projector=True,
+    ).attach_projector is True
 
 
 def test_delete_output_removes_safetensors_and_matching_gguf(tmp_path: Path):

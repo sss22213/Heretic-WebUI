@@ -384,6 +384,9 @@ class OllamaImportOptions(BaseModel):
     quantize: Literal["q2_K", "q3_K_M", "q4_K_M", "q6_K", "q8_0"] | None = None
     import_format: Literal["auto", "safetensors", "gguf"] = "auto"
     keep_intermediate: bool = False
+    # Also convert the vision encoder to an mmproj GGUF and attach it, so the
+    # Ollama model accepts images (GGUF import path, VL models only).
+    attach_projector: bool = False
     modelfile: str = Field(default="FROM .", max_length=65536)
 
     @field_validator("base_url")
@@ -1376,6 +1379,7 @@ def create_ollama_import(request: OllamaImportRequest):
                 request.modelfile,
                 request.import_format,
                 request.keep_intermediate,
+                attach_projector=request.attach_projector,
             )
         )
     except ValueError as exc:
@@ -1399,6 +1403,7 @@ def create_ollama_hf_import(request: OllamaHFImportRequest):
                 request.keep_intermediate,
                 hf_token_store.get(),
                 request.gguf_file,
+                attach_projector=request.attach_projector,
             )
         )
     except ValueError as exc:

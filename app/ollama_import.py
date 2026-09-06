@@ -25,6 +25,8 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 LLAMA_CPP_DIR = Path(os.getenv("LLAMA_CPP_DIR", "/opt/llama.cpp"))
 GGUF_OUTPUT_DIR_NAME = ".gguf"
+# Vision encoders convert to roughly a gigabyte of f16; keep a little headroom.
+PROJECTOR_DISK_RESERVE = 3 * 1024**3
 # Architectures whose safetensors import is broken in current Ollama releases;
 # route them through the local llama.cpp conversion instead. Qwen3.5/3.6 VL:
 # Ollama 0.31.2's converter emits block_count including the MTP layer without
@@ -136,6 +138,18 @@ def resolve_import_format(requested: str, architectures: list[str]) -> str:
     return requested
 
 
+def projector_request_error(resolved_format: str, directory: Path) -> str | None:
+    """Why a vision projector cannot be attached to this import, if it cannot."""
+    if resolved_format != "gguf":
+        return (
+            "視覺 projector 只能搭配 GGUF 匯入路徑（由 WebUI 內建的 llama.cpp 轉換）；"
+            "Safetensors 路徑是交給 Ollama 自行轉換，無法另外附加"
+        )
+    if not model_has_vision(directory):
+        return "此模型的 config.json 沒有 vision_config，不是視覺語言模型，沒有 projector 可轉"
+    return None
+
+
 def gguf_file_name_error(name: str) -> str | None:
     """Why a repo file name is unusable as a direct GGUF import, if it is."""
     if not name.endswith(".gguf"):
@@ -158,6 +172,21 @@ def list_repo_gguf_files(repo_id: str, revision: str, token: str | None = None) 
         if gguf_file_name_error(sibling.rfilename) is None
     ]
     return sorted(files, key=lambda entry: entry["name"])
+
+
+def model_has_vision(directory: Path) -> bool:
+    """Whether config.json describes a vision encoder (a VL model)."""
+    try:
+        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(config.get("vision_config"), dict) and bool(config["vision_config"])
+
+
+def projector_artifact_path(root: Path, output_name: str) -> Path:
+    # One projector per output, shared by every quantization level: llama.cpp
+    # writes the vision encoder in f16 regardless of the text model's quant.
+    return root / GGUF_OUTPUT_DIR_NAME / output_name / f"{output_name}-mmproj-F16.gguf"
 
 
 def conversion_extra_args(source: Path) -> list[str]:
@@ -349,6 +378,7 @@ class OllamaImport:
     repo_id: str | None = None
     revision: str | None = None
     gguf_file: str | None = None
+    attach_projector: bool = False
 
 
 class OllamaClient:
@@ -525,6 +555,7 @@ class OllamaImportManager:
                         "recommended_format": resolve_import_format(
                             "auto", model_architectures(directory)
                         ),
+                        "has_vision": model_has_vision(directory),
                     }
                 )
         return results
@@ -587,6 +618,7 @@ class OllamaImportManager:
         modelfile: str,
         import_format: str = "auto",
         keep_intermediate: bool = False,
+        attach_projector: bool = False,
     ) -> OllamaImport:
         with self.lock:
             if self.current and self.current.status in ("queued", "running"):
@@ -597,6 +629,10 @@ class OllamaImportManager:
             files = importable_files(directory)
             parse_modelfile(modelfile)
             resolved_format = resolve_import_format(import_format, model_architectures(directory))
+            if attach_projector:
+                error = projector_request_error(resolved_format, directory)
+                if error:
+                    raise ValueError(error)
             item = OllamaImport(
                 id=uuid.uuid4().hex[:12],
                 status="queued",
@@ -614,6 +650,7 @@ class OllamaImportManager:
                 import_format=import_format,
                 resolved_format=resolved_format,
                 keep_intermediate=keep_intermediate,
+                attach_projector=attach_projector,
             )
             self.current = item
             self._persist(item)
@@ -632,6 +669,7 @@ class OllamaImportManager:
         keep_intermediate: bool = False,
         hf_token: str | None = None,
         gguf_file: str | None = None,
+        attach_projector: bool = False,
     ) -> OllamaImport:
         repo_id = repo_id.strip()
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id):
@@ -642,6 +680,11 @@ class OllamaImportManager:
             error = gguf_file_name_error(gguf_file)
             if error:
                 raise ValueError(error)
+            if attach_projector:
+                raise ValueError(
+                    "現成 GGUF 沒有可轉換的視覺權重，無法附加 projector；"
+                    "請改下載 Safetensors 自行轉換，或選一個 repo 內的 mmproj 檔另行匯入"
+                )
         with self.lock:
             if self.current and self.current.status in ("queued", "running"):
                 raise RuntimeError("已有 Ollama 匯入任務正在執行")
@@ -671,6 +714,7 @@ class OllamaImportManager:
                 repo_id=repo_id,
                 revision=revision,
                 gguf_file=gguf_file,
+                attach_projector=attach_projector,
             )
             self.current = item
             self._persist(item)
@@ -956,6 +1000,54 @@ class OllamaImportManager:
             self._persist(item)
         return final_path
 
+    def _ensure_projector(self, item: OllamaImport, source: Path) -> Path:
+        """Convert the model's vision encoder into an mmproj GGUF, or reuse one.
+
+        Ollama stores a vision-language model as a text GGUF plus a separate
+        projector layer, so the text-only conversion in _ensure_gguf leaves the
+        imported model without image input. The projector comes from the same
+        safetensors, and llama.cpp recognizes it as a projector by its GGUF
+        metadata, so the file name only has to be distinct from the text GGUF.
+        """
+        path = projector_artifact_path(self.output_dir, item.output_name)
+        if path.is_file() and path.stat().st_size > 0:
+            self._log(item, f"沿用既有視覺 projector：{path.name}")
+            return path
+        converter, _ = llama_cpp_tools()
+        if not converter.is_file():
+            raise RuntimeError(
+                f"找不到 llama.cpp 轉換器：{converter}。請重建 WebUI image 或設定 LLAMA_CPP_DIR。"
+            )
+        free = shutil.disk_usage(path.parent).free
+        if free < PROJECTOR_DISK_RESERVE:
+            raise RuntimeError(
+                f"視覺 projector 轉換空間不足：至少需要 {format_bytes(PROJECTOR_DISK_RESERVE)}，"
+                f"目前只有 {format_bytes(free)} 可用。"
+            )
+        self._set_phase(item, "converting_projector")
+        self._log(item, f"轉換視覺編碼器 → mmproj GGUF：{path.name}")
+        temporary = path.with_suffix(path.suffix + ".partial")
+        temporary.unlink(missing_ok=True)
+        with self._conversion_source(item, source, path.parent) as conversion_source:
+            self._run_process(
+                item,
+                [
+                    sys.executable,
+                    str(converter),
+                    str(conversion_source),
+                    "--mmproj",
+                    "--outfile",
+                    str(temporary),
+                    "--outtype",
+                    "f16",
+                ],
+            )
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError("llama.cpp 未產生 mmproj GGUF 輸出")
+        temporary.replace(path)
+        self._log(item, "視覺 projector 會保留在 .gguf/ 目錄，其他量化等級匯入時可直接重用")
+        return path
+
     def _upload_files(
         self, item: OllamaImport, client: OllamaClient, files: list[Path], base: Path | None = None
     ) -> dict[str, str]:
@@ -1031,6 +1123,10 @@ class OllamaImportManager:
                         )
                         item.bytes_completed = 0
                     self._persist(item)
+            if item.attach_projector:
+                error = projector_request_error(item.resolved_format, directory)
+                if error:
+                    raise RuntimeError(error)
             client = OllamaClient(item.base_url)
             version = client.version().get("version", "未知")
             self._log(item, f"已連線至 Ollama {version}：{item.base_url}")
@@ -1047,9 +1143,17 @@ class OllamaImportManager:
             else:
                 if item.gguf_file:
                     gguf_path = self._ensure_repo_gguf(item, hf_token)
+                    upload = [gguf_path]
                 else:
                     gguf_path = self._ensure_gguf(item, directory)
-                digests = self._upload_files(item, client, [gguf_path])
+                    upload = [gguf_path]
+                    if item.attach_projector:
+                        projector = self._ensure_projector(item, directory)
+                        upload.append(projector)
+                        with self.lock:
+                            item.bytes_total += projector.stat().st_size
+                            self._persist(item)
+                digests = self._upload_files(item, client, upload)
                 create_quantize = None
 
             with self.lock:

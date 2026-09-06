@@ -502,7 +502,7 @@ async function refreshOllamaImport() {
     $('#ollamaStatus').textContent = statusLabel(item.status);
     $('#ollamaImportTitle').textContent = `${item.output_name} → ${item.model_name}`;
     const percent = item.bytes_total ? Math.min(100, Math.round(item.bytes_completed * 100 / item.bytes_total)) : 0;
-    const phase = t({ queued: 'statusQueued', downloading: 'phaseDownloading', converting_bf16: 'phaseConverting', quantizing: 'phaseQuantizing', uploading: 'phaseUploading', creating: 'phaseCreating', completed: 'statusCompleted', failed: 'statusFailed' }[item.phase] || 'phasePreparing');
+    const phase = t({ queued: 'statusQueued', downloading: 'phaseDownloading', converting_bf16: 'phaseConverting', converting_projector: 'phaseProjector', quantizing: 'phaseQuantizing', uploading: 'phaseUploading', creating: 'phaseCreating', completed: 'statusCompleted', failed: 'statusFailed' }[item.phase] || 'phasePreparing');
     $('#ollamaProgress').textContent = item.bytes_total ? `${phase} · ${percent}% · ${formatBytes(item.bytes_completed)} / ${formatBytes(item.bytes_total)}` : phase;
     $('#ollamaProgressBar').style.width = `${percent}%`;
     const consoleElement = $('#ollamaConsole');
@@ -644,10 +644,20 @@ $('#deleteCancel').addEventListener('click', closeDeleteModal);
 $('#deleteConfirm').addEventListener('click', deletePendingOutput);
 $('#deleteModal').addEventListener('click', (event) => { if (event.target.id === 'deleteModal') closeDeleteModal(); });
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('#deleteModal').hidden) closeDeleteModal(); });
+// The projector toggle only makes sense for a VL model, and its default follows
+// the selection: a vision model imported without it silently loses image input.
+function updateProjectorField() {
+  const hf = $('#ollamaSourceMode').value === 'hf';
+  const output = state.outputs.find((entry) => entry.name === $('#ollamaOutput').value);
+  const vision = hf || Boolean(output?.has_vision);
+  $('#ollamaProjectorField').hidden = !vision;
+  $('#ollamaAttachProjector').checked = !hf && Boolean(output?.has_vision);
+}
 $('#ollamaOutput').addEventListener('change', (event) => {
   const output = state.outputs.find((entry) => entry.name === event.target.value);
   if (event.target.value && !$('#ollamaModelName').value) $('#ollamaModelName').value = event.target.value.toLowerCase().replace(/[^a-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
   $('#ollamaFormatHelp').textContent = output?.recommended_format === 'gguf' ? t('autoGgufHelp') : t('autoSafeHelp');
+  updateProjectorField();
 });
 $('#ollamaSourceMode').addEventListener('change', (event) => {
   const hf = event.target.value === 'hf';
@@ -661,6 +671,7 @@ $('#ollamaSourceMode').addEventListener('change', (event) => {
   $('#ollamaRevision').disabled = !hf;
   $('#ollamaGgufField').hidden = !hf;
   $('#ollamaGgufSelect').disabled = !hf;
+  updateProjectorField();
   updateGgufMode();
 });
 // A repo shipping ready-made GGUF quants can skip the local conversion: the
@@ -670,6 +681,9 @@ function updateGgufMode() {
   const direct = !$('#ollamaGgufSelect').disabled && Boolean($('#ollamaGgufSelect').value);
   $('#ollamaQuantize').disabled = direct;
   $('#ollamaImportFormat').disabled = direct;
+  // A ready-made GGUF carries no vision weights to convert.
+  $('#ollamaAttachProjector').disabled = direct;
+  if (direct) $('#ollamaAttachProjector').checked = false;
   // Retarget data-i18n so a later language switch keeps the right label.
   $('#ollamaKeepTitle').dataset.i18n = direct ? 'keepGguf' : 'keepBf16';
   $('#ollamaKeepHelp').dataset.i18n = direct ? 'keepGgufHelp' : 'keepBf16Help';
@@ -802,6 +816,8 @@ $('#ollamaForm').addEventListener('submit', async (event) => {
   const values = Object.fromEntries(new FormData(event.target));
   if (!values.quantize) values.quantize = null;
   values.keep_intermediate = event.target.elements.keep_intermediate.checked;
+  const projector = event.target.elements.attach_projector;
+  values.attach_projector = !projector.disabled && !$('#ollamaProjectorField').hidden && projector.checked;
   const hfMode = $('#ollamaSourceMode').value === 'hf';
   if (hfMode && !values.revision) values.revision = 'main';
   if (!values.gguf_file) delete values.gguf_file;
