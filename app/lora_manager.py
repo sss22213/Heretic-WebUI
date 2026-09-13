@@ -83,16 +83,25 @@ def inspect_adapter(directory: Path) -> dict:
     if not gguf and not (config_paths and weights):
         raise ValueError("下載內容不含完整的 LoRA adapter（需要 GGUF，或 adapter_config.json + adapter_model）")
     base_model = None
+    rank = None
+    lora_alpha = None
     if config_paths:
         try:
             config = json.loads((directory / config_paths[0]).read_text(encoding="utf-8"))
             value = config.get("base_model_name_or_path")
             base_model = value if isinstance(value, str) and value.strip() else None
+            # Surfaced so the merge form can seed lora_alpha with the adapter's
+            # own value and show the r it will be divided by.
+            rank = config.get("r") if isinstance(config.get("r"), (int, float)) else None
+            alpha = config.get("lora_alpha")
+            lora_alpha = alpha if isinstance(alpha, (int, float)) else None
         except (OSError, ValueError, TypeError):
             pass
     return {
         "format": "gguf" if gguf else "safetensors",
         "base_model": base_model,
+        "r": rank,
+        "lora_alpha": lora_alpha,
         "files": [path.as_posix() for path in files],
         "size": sum((directory / path).stat().st_size for path in files),
     }
@@ -118,6 +127,7 @@ class LoRATask:
     bytes_total: int = 0
     error: str | None = None
     output_name: str | None = None
+    lora_alpha: float | None = None
 
 
 class LoRAManager:
@@ -403,9 +413,12 @@ class LoRAManager:
         models_dir: Path | None = None,
         hf_token: str | None = None,
         source: str = "library",
+        lora_alpha: float | None = None,
     ) -> LoRATask:
         name = self.validate_name(name)
         output_name = self.validate_name(output_name)
+        if lora_alpha is not None and not lora_alpha > 0:
+            raise ValueError("lora_alpha 必須大於 0")
         adapter_root = self.output_root if source == "outputs" else self.root
         if adapter_root is None:
             raise ValueError("此部署不支援 outputs 來源的 adapter")
@@ -449,10 +462,12 @@ class LoRAManager:
             raise ValueError("同名 output 已存在，請使用其他名稱")
         if base is not None:
             self._check_merge_disk_space(base, output_dir)
-        task = self._new_task("merge", name, base_model=base_output, output_name=output_name)
+        task = self._new_task(
+            "merge", name, base_model=base_output, output_name=output_name, lora_alpha=lora_alpha
+        )
         threading.Thread(
             target=self._merge,
-            args=(task.id, directory, base, output_dir, hf_repo, hf_token),
+            args=(task.id, directory, base, output_dir, hf_repo, hf_token, lora_alpha),
             daemon=True,
         ).start()
         return task
@@ -477,6 +492,7 @@ class LoRAManager:
         output_dir: Path,
         hf_repo: str | None = None,
         hf_token: str | None = None,
+        lora_alpha: float | None = None,
     ) -> None:
         with self.lock:
             task = self.current
@@ -514,6 +530,9 @@ class LoRAManager:
                 "--adapter", str(adapter_dir),
                 "--output", str(staging),
             ]
+            if lora_alpha is not None:
+                command += ["--lora-alpha", f"{lora_alpha:g}"]
+                self._log(task, f"以 lora_alpha = {lora_alpha:g} 覆寫 adapter 設定（有效強度 = lora_alpha ÷ r）")
             self._log(task, f"執行：{shlex.join(command)}")
             shutil.rmtree(staging, ignore_errors=True)
             try:

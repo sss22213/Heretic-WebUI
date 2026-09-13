@@ -5,6 +5,7 @@ import re
 import hashlib
 import subprocess
 import threading
+import sys
 import time
 import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,6 +20,7 @@ from app.main import (
     JobManager,
     JobRequest,
     OllamaHFImportRequest,
+    LoRAMergeRequest,
     OllamaImportRequest,
     SettingsStore,
     TrialExportRequest,
@@ -67,6 +69,7 @@ from app.lora_manager import (
     inspect_adapter,
     suggest_merge_base,
 )
+from app import lora_merge
 from app.lora_merge import auxiliary_files, model_class_name
 from app.eval_manager import (
     EvalManager,
@@ -1727,6 +1730,95 @@ def test_lora_merge_publishes_output_atomically(tmp_path: Path, monkeypatch):
     assert (outputs / "merged-out" / "model.safetensors").read_bytes() == b"merged"
     assert not (outputs / f".merge-{task.id}").exists()
     assert "合併完成" in (data / "lora_tasks" / task.id / "run.log").read_text(encoding="utf-8")
+
+
+def test_inspect_adapter_reports_rank_and_alpha(tmp_path: Path):
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "org/base", "r": 3, "lora_alpha": 3})
+    )
+    (tmp_path / "adapter_model.safetensors").write_bytes(b"w")
+    details = inspect_adapter(tmp_path)
+    assert (details["r"], details["lora_alpha"]) == (3, 3)
+    # An adapter that does not record them still lists (GGUF adapters, odd configs).
+    (tmp_path / "adapter_config.json").write_text("{}")
+    details = inspect_adapter(tmp_path)
+    assert (details["r"], details["lora_alpha"]) == (None, None)
+
+
+def test_lora_merge_passes_alpha_override_to_the_merge_process(tmp_path: Path, monkeypatch):
+    data = tmp_path / "data"
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    manager = LoRAManager(data)
+    adapter = data / "loras" / "mylora"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").write_text(json.dumps({"r": 3, "lora_alpha": 3}))
+    (adapter / "adapter_model.safetensors").write_bytes(b"w")
+    base = outputs / "base-model"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    (base / "config.json").write_text("{}")
+    commands = []
+
+    class FakeProcess:
+        def __init__(self, command, **_kwargs):
+            commands.append(command)
+            staging = Path(command[command.index("--output") + 1])
+            staging.mkdir(parents=True)
+            (staging / "model.safetensors").write_bytes(b"merged")
+            (staging / "config.json").write_text("{}")
+            self.stdout = iter([])
+            self.returncode = 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr("app.lora_manager.subprocess.Popen", FakeProcess)
+    with pytest.raises(ValueError, match="lora_alpha"):
+        manager.start_merge("mylora", "base-model", "half", outputs, lora_alpha=0)
+
+    task = manager.start_merge("mylora", "base-model", "half", outputs, lora_alpha=1.5)
+    for _ in range(100):
+        if manager.current.status in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+    assert manager.current.status == "completed", manager.current.error
+    assert task.lora_alpha == 1.5
+    assert commands[0][commands[0].index("--lora-alpha") + 1] == "1.5"
+    assert "lora_alpha = 1.5" in (data / "lora_tasks" / task.id / "run.log").read_text(encoding="utf-8")
+
+    # Without an override the adapter's own value is left to PEFT.
+    task = manager.start_merge("mylora", "base-model", "full", outputs)
+    for _ in range(100):
+        if manager.current.status in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+    assert "--lora-alpha" not in commands[1]
+
+
+def test_lora_merge_cli_and_scaling(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(lora_merge, "merge", lambda *args: calls.__setitem__("args", args))
+    monkeypatch.setattr(
+        sys, "argv", ["lora_merge", "--base", "/b", "--adapter", "/a", "--output", "/o", "--lora-alpha", "1.5"]
+    )
+    assert lora_merge.main() == 0
+    assert calls["args"] == (Path("/b"), Path("/a"), Path("/o"), 1.5)
+    monkeypatch.setattr(sys, "argv", ["lora_merge", "--base", "/b", "--adapter", "/a", "--output", "/o"])
+    assert lora_merge.main() == 0
+    assert calls["args"][3] is None
+    monkeypatch.setattr(
+        sys, "argv", ["lora_merge", "--base", "/b", "--adapter", "/a", "--output", "/o", "--lora-alpha", "0"]
+    )
+    with pytest.raises(SystemExit):
+        lora_merge.main()
+    # Mirrors PEFT: alpha / r, or alpha / sqrt(r) with rsLoRA.
+    assert lora_merge.lora_scaling(3, 3) == 1.0
+    assert lora_merge.lora_scaling(3, 1.5) == 0.5
+    assert lora_merge.lora_scaling(4, 2, use_rslora=True) == 1.0
+    assert LoRAMergeRequest(lora_name="x", base_output="b", output_name="o", lora_alpha=1.5).lora_alpha == 1.5
+    with pytest.raises(ValidationError):
+        LoRAMergeRequest(lora_name="x", base_output="b", output_name="o", lora_alpha=0)
 
 
 def test_lora_merge_downloads_hf_base(tmp_path: Path, monkeypatch):

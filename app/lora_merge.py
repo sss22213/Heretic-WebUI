@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -43,6 +44,39 @@ def model_class_name(base: Path) -> str | None:
         return None
 
 
+def lora_scaling(r: float, lora_alpha: float, use_rslora: bool = False) -> float:
+    """PEFT's effective multiplier on the adapter delta (see LoraLayer.update_layer)."""
+    return lora_alpha / math.sqrt(r) if use_rslora else lora_alpha / r
+
+
+def adapter_config(adapter: Path, lora_alpha: float | None):
+    """The PEFT config to load the adapter with, alpha overridden when asked.
+
+    lora_alpha only enters PEFT through scaling = alpha / r applied to B·A, so
+    lowering it merges a proportionally weaker adapter: a linear blend between
+    the base weights and the fully applied adapter.
+    """
+    from peft import LoraConfig
+
+    config = LoraConfig.from_pretrained(adapter)
+    stored = config.lora_alpha
+    if lora_alpha is not None:
+        if config.alpha_pattern:
+            print(
+                f"注意：adapter 的 alpha_pattern {config.alpha_pattern} 會優先於全域 lora_alpha，"
+                "這些層不受覆寫影響",
+                flush=True,
+            )
+        config.lora_alpha = lora_alpha
+    print(
+        f"LoRA r = {config.r}，lora_alpha = {config.lora_alpha}"
+        + (f"（adapter 原值 {stored}）" if lora_alpha is not None and lora_alpha != stored else "")
+        + f"，有效縮放 = {lora_scaling(config.r, config.lora_alpha, config.use_rslora):.4f}",
+        flush=True,
+    )
+    return config
+
+
 def load_base_model(base: Path):
     import torch
     import transformers
@@ -71,12 +105,13 @@ def load_base_model(base: Path):
     raise RuntimeError(f"無法載入基底模型：{last_error}")
 
 
-def merge(base: Path, adapter: Path, output: Path) -> None:
+def merge(base: Path, adapter: Path, output: Path, lora_alpha: float | None = None) -> None:
     from peft import PeftModel
 
+    config = adapter_config(adapter, lora_alpha)
     model = load_base_model(base)
     print("套用 LoRA adapter…", flush=True)
-    model = PeftModel.from_pretrained(model, adapter, is_trainable=False)
+    model = PeftModel.from_pretrained(model, adapter, is_trainable=False, config=config)
     print("合併權重（merge_and_unload）…", flush=True)
     model = model.merge_and_unload()
     output.mkdir(parents=True, exist_ok=True)
@@ -93,9 +128,15 @@ def main() -> int:
     parser.add_argument("--base", type=Path, required=True, help="基底模型目錄")
     parser.add_argument("--adapter", type=Path, required=True, help="PEFT adapter 目錄")
     parser.add_argument("--output", type=Path, required=True, help="輸出目錄")
+    parser.add_argument(
+        "--lora-alpha", type=float, default=None,
+        help="覆寫 adapter 的 lora_alpha（有效縮放 = lora_alpha / r）；省略則沿用 adapter_config.json",
+    )
     args = parser.parse_args()
+    if args.lora_alpha is not None and args.lora_alpha <= 0:
+        parser.error("--lora-alpha 必須大於 0")
     try:
-        merge(args.base, args.adapter, args.output)
+        merge(args.base, args.adapter, args.output, args.lora_alpha)
     except Exception as exc:  # noqa: BLE001 - report to the task log
         print(f"合併失敗：{exc}", flush=True)
         return 1

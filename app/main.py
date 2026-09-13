@@ -441,6 +441,8 @@ class LoRAMergeRequest(BaseModel):
     base_output: str = Field(min_length=1, max_length=500, pattern=r"^[a-zA-Z0-9._/:-]+$")
     output_name: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9._-]+$")
     lora_source: Literal["library", "outputs"] = "library"
+    # Overrides the adapter's lora_alpha; None keeps adapter_config.json's value.
+    lora_alpha: float | None = Field(default=None, gt=0, le=100000)
 
 
 class LoRAImportRequest(BaseModel):
@@ -1477,6 +1479,7 @@ def merge_lora(request: LoRAMergeRequest):
                 request.lora_name, request.base_output, request.output_name,
                 OUTPUT_DIR, MODELS_DIR, hf_token_store.get(),
                 source=request.lora_source,
+                lora_alpha=request.lora_alpha,
             )
         )
     except ValueError as exc:

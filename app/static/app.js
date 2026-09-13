@@ -207,11 +207,46 @@ function applyMergeSuggestion() {
       ? `找不到符合「${lora.base_model}」的本機 output，請從清單選擇、輸入 /models 路徑或 HF model ID。`
       : '此 adapter 未記錄 base model，請確認選擇的基底正確。';
   }
-  const output = $('#mergeOutputName');
-  if (!output.value && baseInput.value) {
-    const baseName = baseInput.value.split('/').filter(Boolean).pop() || 'merged';
-    output.value = `${baseName}-${lora.name}`.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 120);
+  applyMergeAlphaDefault(lora);
+  suggestMergeOutputName(lora);
+}
+
+// Seeds lora_alpha from the adapter once per selection, so a refresh of the
+// LoRA list does not clobber a value the user is editing.
+function applyMergeAlphaDefault(lora) {
+  const field = $('#mergeLoraAlpha');
+  const key = `${lora.source || 'library'}/${lora.name}`;
+  if (field.dataset.loraKey !== key) {
+    field.dataset.loraKey = key;
+    field.value = lora.lora_alpha ?? '';
   }
+  updateMergeAlphaHelp(lora);
+}
+
+function updateMergeAlphaHelp(lora) {
+  const help = $('#mergeLoraAlphaHelp');
+  const value = Number($('#mergeLoraAlpha').value);
+  if (!lora || lora.r == null || lora.lora_alpha == null) {
+    help.textContent = '選擇 LoRA 後會帶入 adapter 的 lora_alpha。實際強度 = lora_alpha ÷ r；調低可減弱 LoRA 的影響。留空沿用 adapter 設定。';
+    return;
+  }
+  const current = value > 0 ? value : lora.lora_alpha;
+  const ratio = current / lora.lora_alpha;
+  help.textContent = `adapter：r = ${lora.r}、lora_alpha = ${lora.lora_alpha}（強度 ${(lora.lora_alpha / lora.r).toFixed(2)}）。`
+    + `目前 ${current} → 強度 ${(current / lora.r).toFixed(2)}，相當於 adapter 效果的 ${Math.round(ratio * 100)}%。`;
+}
+
+// Name suggestion follows base + LoRA (+ alpha when overridden); only replaces
+// a name the user has not edited.
+function suggestMergeOutputName(lora) {
+  const baseInput = $('#mergeBaseSelect');
+  const output = $('#mergeOutputName');
+  if (!baseInput.value || (output.value && output.value !== output.dataset.suggested)) return;
+  const baseName = baseInput.value.split('/').filter(Boolean).pop() || 'merged';
+  const alpha = Number($('#mergeLoraAlpha').value);
+  const suffix = alpha > 0 && alpha !== lora.lora_alpha ? `-a${String(alpha).replace('.', 'p')}` : '';
+  output.value = `${baseName}-${lora.name}${suffix}`.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 120);
+  output.dataset.suggested = output.value;
 }
 
 function updateLoraImportHint() {
@@ -851,6 +886,8 @@ $('#loraMergeForm').addEventListener('submit', async (event) => {
   event.preventDefault(); const button = $('#loraMergeButton'); button.disabled = true;
   const values = Object.fromEntries(new FormData(event.target));
   values.lora_source = $('#mergeLoraSelect').selectedOptions[0]?.dataset.source || 'library';
+  if (values.lora_alpha === '' || values.lora_alpha === undefined) delete values.lora_alpha;
+  else values.lora_alpha = Number(values.lora_alpha);
   try {
     await api('/api/loras/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
     $('#loraTaskPanel').hidden = false; await refreshLoraTask(); toast('LoRA 合併已開始');
@@ -858,6 +895,14 @@ $('#loraMergeForm').addEventListener('submit', async (event) => {
 });
 
 $('#mergeLoraSelect').addEventListener('change', () => { $('#mergeOutputName').value = ''; applyMergeSuggestion(); });
+$('#mergeLoraAlpha').addEventListener('input', () => {
+  const mergeSelect = $('#mergeLoraSelect');
+  const selectedSource = mergeSelect.selectedOptions[0]?.dataset.source || 'library';
+  const lora = state.loras.find((item) => item.name === mergeSelect.value && (item.source || 'library') === selectedSource);
+  if (!lora) return;
+  updateMergeAlphaHelp(lora);
+  suggestMergeOutputName(lora);
+});
 $('#mergeBaseSelect').addEventListener('change', applyMergeSuggestion);
 $('#mergeBaseSelect').addEventListener('input', (event) => {
   if (event.target.value.includes(':')) {
