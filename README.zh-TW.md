@@ -97,9 +97,9 @@ Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系�
 
 「Heretic 版本」頁面會顯示 Active Slot 與 commit，並可手動檢查官方 `origin/master`、更新至最新版，以及用「退回上一個版本」按鈕切回更新前的 Slot。每次成功更新只保留一個 rollback point。
 
-版本存放在 `/data/heretic_slots/A` 與 `/data/heretic_slots/B`。更新時只會重建 Inactive Slot：checkout 官方 commit、套用 `patches/heretic/*.patch`、執行 Python compile 與 import smoke test；全部成功後才以原子寫入 `heretic_version.json` 的方式切換 Active Slot。任何步驟失敗都不會修改現行 Slot。
+版本存放在 `/data/heretic_slots/A` 與 `/data/heretic_slots/B`。更新時只會重建 Inactive Slot：checkout 官方 commit、依檔名順序套用 `patches/heretic/*.patch`、執行 Python compile 與 import smoke test；全部成功後才以原子寫入 `heretic_version.json` 的方式切換 Active Slot。任何步驟失敗都不會修改現行 Slot。
 
-新任務會將建立當下的 slot 與 commit 寫入任務 metadata，執行期間固定從該 Slot 的 `src` 載入 Heretic。若 `pyproject.toml` 或 `uv.lock` 不同，介面會要求重新建置以安裝相符依賴：
+新任務會將建立當下的 slot 與 commit 寫入任務 metadata，執行期間固定從該 Slot 的 `src` 載入 Heretic。master channel 會拿 Active Slot 的 `pyproject.toml` 與 `uv.lock` 跟 image 內建的 `upstream-heretic/` snapshot 比對；兩者不同時，介面會要求重新建置以安裝相符依賴，image 一致後提示會自動消失（ara channel 的依賴宣告自成一套，仍沿用與上一個 Slot 比對的方式）：
 
 ```bash
 docker compose up --build -d
@@ -107,7 +107,15 @@ docker compose up --build -d
 
 版本切換會在有 Heretic 任務執行時拒絕操作。系統不會排程檢查或自動更新，只有使用者按下按鈕並確認後才會連線與切換版本。
 
-本專案的 Gemma 4 Unified offload 儲存修正放在 `patches/heretic/0001-gemma4-offload-save.patch`。若新版已包含相同修正，會記錄為 `included_upstream`；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。
+本專案對 Heretic 的修改以 patch 形式放在 `patches/heretic/`，套用在每個上游 commit 之上：
+
+| Patch | 用途 |
+|---|---|
+| `0001-gemma4-offload-save.patch` | 合併匯出 offload 到 CPU 或磁碟的 Gemma 4 Unified 模型時，改用目前 Transformers 的格式儲存，避免匯出時查找失敗。 |
+| `0002-evaluate-without-thinking.patch` | 新增 `disable_thinking` 設定：擷取方向、評分，以及自動偵測 Chain-of-Thought response prefix 時，都以 `enable_thinking=False` 套用 chat template。 |
+| `0003-keep-invocation-automation-keys.patch` | 從既有 checkpoint 繼續時（例如重新匯出 Pareto front 上的其他 trial），`trial_index`、`checkpoint_action`、`model_action`、`export_strategy`、`max_shard_size` 以這次執行的值為準，不會被 checkpoint 內存的值蓋掉。 |
+
+這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 
 停止服務不會刪除模型、checkpoint 或任務紀錄。中斷中的任務不會自動接回原程序；服務恢復後可在任務紀錄中重試：
 
@@ -150,13 +158,15 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 
 ```bash
 python -m pip install -r requirements-web.txt pytest
-pytest -q
+python -m pytest -q tests/
 ```
+
+請在 repository 根目錄以 `python -m` 執行，`app` package 才能被 import；並明確指定 `tests/`：`upstream-heretic/tests/` 是 Heretic 自己的測試，需要 PyTorch 與完整的 Heretic 依賴。
 
 API 文件位於 <http://localhost:8000/api/docs>。
 
 ## 上游與授權
 
-本專案以 [p-e-w/heretic](https://github.com/p-e-w/heretic) 為上游來源，`upstream-heretic/` 直接保存其 source snapshot，不是 Git submodule。目前整合的是上游 commit [`c8a254b8251fcd7eadd061242a725f7338d3296e`](https://github.com/p-e-w/heretic/commit/c8a254b8251fcd7eadd061242a725f7338d3296e)。手動 A/B 更新器會在執行時從同一官方 repository clone 至 `/data/heretic_upstream`。Heretic 與本 WebUI 依 AGPL-3.0-or-later 授權；上游著作權與完整授權文字見 `upstream-heretic/LICENSE`。
+本專案以 [p-e-w/heretic](https://github.com/p-e-w/heretic) 為上游來源，`upstream-heretic/` 直接保存其 source snapshot，不是 Git submodule。目前整合的是上游 commit [`a14b8543537b50ce8db4db7eaae4eb295d5d5142`](https://github.com/p-e-w/heretic/commit/a14b8543537b50ce8db4db7eaae4eb295d5d5142)（Heretic 2.x）的原始內容，不含本專案的 patch。Image 以 `pip install -e` 安裝這份 snapshot，因此它的 `pyproject.toml` 決定所有 Slot 可用的 Python 依賴；任務本身執行的是 Active Slot 的程式碼。若要把 master Slot 更新到依賴有變動的上游 commit，請先同步這份 snapshot 並重建 image。手動 A/B 更新器會在執行時從同一官方 repository clone 至 `/data/heretic_upstream`。Heretic 與本 WebUI 依 AGPL-3.0-or-later 授權；上游著作權與完整授權文字見 `upstream-heretic/LICENSE`。
 
 此工具會改變模型行為。請自行確認來源模型授權、資料集條款與實際用途符合所在地法律及部署政策。

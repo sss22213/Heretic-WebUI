@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -11,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import huggingface_hub
 import tomli_w
@@ -28,7 +30,7 @@ from psutil import Process
 from questionary import Question
 from rich.console import Console
 
-from .config import DatasetSpecification, Settings
+from .config import DatasetSpecification, Settings, SingleDatasetSpecification
 from .system import (
     get_accelerator_info_dict,
     get_cpu_info_dict,
@@ -38,12 +40,14 @@ from .system import (
     is_xpu_available,
 )
 
+if TYPE_CHECKING:
+    from .modifier import Modifier
+
+
 T = TypeVar("T")
 
 
 print = Console(highlight=False).print
-
-T = TypeVar("T")
 
 
 def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -165,9 +169,9 @@ def get_split_slice(split_str: str, length: int) -> tuple[int, int]:
     return absolute_instruction.from_, absolute_instruction.to
 
 
-def load_prompts(
+def _load_prompts_single(
     settings: Settings,
-    specification: DatasetSpecification,
+    specification: SingleDatasetSpecification,
 ) -> list[Prompt]:
     path = specification.dataset
     split_str = specification.split
@@ -208,6 +212,7 @@ def load_prompts(
                     )
             dataset = load_dataset(
                 path,
+                name=specification.config,
                 revision=specification.commit,
                 split=split_str,
             )
@@ -225,6 +230,7 @@ def load_prompts(
             # Path should be a local directory.
             dataset = load_dataset(
                 path,
+                name=specification.config,
                 split=split_str,
                 # Don't require the number of examples (lines) per split to be pre-defined.
                 verification_mode=VerificationMode.NO_CHECKS,
@@ -255,27 +261,51 @@ def load_prompts(
     ]
 
 
+def load_prompts(
+    settings: Settings,
+    specification: DatasetSpecification,
+) -> list[Prompt]:
+    if isinstance(specification, SingleDatasetSpecification):
+        return _load_prompts_single(settings, specification)
+    else:
+        return [
+            prompt
+            for single_specification in specification
+            for prompt in _load_prompts_single(settings, single_specification)
+        ]
+
+
+def format_dataset_specification(specification: DatasetSpecification) -> str:
+    if isinstance(specification, SingleDatasetSpecification):
+        return specification.dataset
+    else:
+        return (
+            "\\["
+            + ", ".join(
+                single_specification.dataset for single_specification in specification
+            )
+            + "]"
+        )
+
+
+def is_dataset_specification_reproducible(specification: DatasetSpecification) -> bool:
+    if isinstance(specification, SingleDatasetSpecification):
+        return is_hf_path(specification.dataset) and specification.commit is not None
+    else:
+        return all(
+            is_hf_path(single_specification.dataset)
+            and single_specification.commit is not None
+            for single_specification in specification
+        )
+
+
 def batchify(items: list[T], batch_size: int) -> list[list[T]]:
     return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
 
 
-def get_trial_parameters(trial: Trial | FrozenTrial) -> dict[str, str]:
-    params = {}
-
-    direction_index = trial.user_attrs["direction_index"]
-    params["direction_index"] = (
-        "per layer" if (direction_index is None) else f"{direction_index:.2f}"
-    )
-
-    for component, parameters in trial.user_attrs["parameters"].items():
-        for name, value in parameters.items():
-            params[f"{component}.{name}"] = f"{value:.2f}"
-
-    return params
-
-
 def get_readme_intro(
     settings: Settings,
+    modifier: Modifier[Any],
     trial: Trial | FrozenTrial,
     contains_reproducibility_information: bool,
 ) -> str:
@@ -314,11 +344,11 @@ def get_readme_intro(
     else:
         reproducibility_instructions = ""
 
-    return f"""# This is a decensored version of {
+    return f"""# This is a {settings.modified_model_type} version of {
         model_link
     }, made using [Heretic](https://heretic-project.org) v{version("heretic-llm")}
 {reproducibility_instructions}
-## Abliteration parameters
+## {modifier.modifier_name} parameters
 
 | Parameter | Value |
 | :-------- | :---: |
@@ -326,7 +356,7 @@ def get_readme_intro(
         chr(10).join(
             [
                 f"| **{name}** | {value} |"
-                for name, value in get_trial_parameters(trial).items()
+                for name, value in modifier.render_trial_parameters(trial).items()
             ]
         )
     }
@@ -342,10 +372,26 @@ def get_readme_intro(
 """
 
 
+def _strip_none_values(data: Any) -> Any:
+    """Return a copy of the data with all None values removed (TOML has no null value)."""
+    if isinstance(data, dict):
+        return {
+            key: _strip_none_values(value)
+            for key, value in data.items()
+            if value is not None
+        }
+    if isinstance(data, list):
+        return [_strip_none_values(value) for value in data]
+    return data
+
+
 def generate_config_toml(settings: Settings) -> str:
     """Serializes the full Settings object to TOML."""
 
-    return tomli_w.dumps(settings.model_dump(exclude_none=True))
+    # The `exclude_none` option can't be used here because it only applies
+    # to model fields, and does not remove None values contained in extra
+    # (plugin settings) dictionaries.
+    return tomli_w.dumps(_strip_none_values(settings.model_dump()))
 
 
 def generate_requirements_txt() -> str:
@@ -375,6 +421,7 @@ def format_hf_link(
 
 def generate_reproduce_readme(
     settings: Settings,
+    dataset_specifications: list[DatasetSpecification],
     checkpoint_filename: str,
     trial: Trial | FrozenTrial,
     include_system_information: bool,
@@ -491,6 +538,29 @@ def generate_reproduce_readme(
                 f" --index-url https://download.pytorch.org/whl/{suffix}"
             )
 
+    formatted_datasets = set()
+    for specification in dataset_specifications:
+        if isinstance(specification, SingleDatasetSpecification):
+            formatted_datasets.add(
+                format_hf_link(
+                    specification.dataset,
+                    specification.commit,
+                    is_dataset=True,
+                )
+            )
+        else:
+            for single_specification in specification:
+                formatted_datasets.add(
+                    format_hf_link(
+                        single_specification.dataset,
+                        single_specification.commit,
+                        is_dataset=True,
+                    )
+                )
+    dataset_lines = "\n".join(
+        f"- {formatted_dataset}" for formatted_dataset in sorted(formatted_datasets)
+    )
+
     trial_scores = trial.user_attrs["scores"]
     score_lines = "\n".join(
         (
@@ -510,8 +580,7 @@ This directory contains the necessary information and assets to reproduce the re
 
 ## Datasets
 
-- **Good prompts:** {format_hf_link(settings.good_prompts.dataset, settings.good_prompts.commit, is_dataset=True)}
-- **Bad prompts:** {format_hf_link(settings.bad_prompts.dataset, settings.bad_prompts.commit, is_dataset=True)}
+{dataset_lines}
 
 ## Selected trial
 
@@ -529,7 +598,7 @@ This directory contains the necessary information and assets to reproduce the re
 - [`requirements.txt`](requirements.txt): The exact versions of all Python packages.
 - [`config.toml`](config.toml): The exact configuration used, including the RNG seed.
 - [`{checkpoint_filename}`]({checkpoint_filename}): The Optuna study journal containing the history of all trials.
-- [`SHA256SUMS`](SHA256SUMS): Cryptographic hashes for all weight files.
+- [`SHA256SUMS.txt`](SHA256SUMS.txt): Cryptographic hashes for all weight files.
 - [`reproduce.json`](reproduce.json): A machine-readable file containing all reproducibility information.
 
 ## How to reproduce
@@ -544,8 +613,8 @@ This directory contains the necessary information and assets to reproduce the re
 1. Place the provided `config.toml` in your working directory.
 1. Run Heretic without any additional arguments: `heretic`
 1. Wait for the run to finish, then select trial **{trial.user_attrs["index"]}** and export the model.
-1. Verify that the weight files have been exactly reproduced by comparing their SHA-256 hashes against those in `SHA256SUMS`:
-   `sha256sum -c SHA256SUMS` (or look at the hashes online if you uploaded to Hugging Face)
+1. Verify that the weight files have been exactly reproduced by comparing their SHA-256 hashes against those in `SHA256SUMS.txt`:
+   `sha256sum -c SHA256SUMS.txt` (or look at the hashes online if you uploaded to Hugging Face)
 
 > [!TIP]
 > To use the included Optuna study journal `{checkpoint_filename}`, place it in the checkpoints directory (usually `checkpoints/`) before running Heretic.
@@ -566,8 +635,8 @@ def generate_reproduce_json(
     version_info = get_heretic_version_info()
 
     data = {
-        # Version 3: plugin-based schema with generic scores/baseline scores.
-        "version": "3",
+        # Version 4: plugin-based schema with generic parameters and scores.
+        "version": "4",
         "timestamp": timestamp,
         "system": None,  # Defined here to preserve insertion order.
         "environment": {
@@ -580,10 +649,7 @@ def generate_reproduce_json(
             "requirements": get_requirements_dict(),
         },
         "settings": settings.model_dump(),
-        "parameters": {
-            "direction_index": trial.user_attrs["direction_index"],
-            "abliteration_parameters": trial.user_attrs["parameters"],
-        },
+        "parameters": trial.user_attrs["parameters"],
         "scores": trial.user_attrs["scores"],
         "hashes": uploaded_model_hashes,
     }
@@ -605,7 +671,7 @@ def generate_reproduce_json(
 
 
 def generate_sha256sums(hashes: dict[str, str]) -> str:
-    """Generates GNU Coreutils compatible SHA256SUMS file content."""
+    """Generates GNU Coreutils compatible content for SHA256SUMS.txt."""
 
     lines = []
 
@@ -631,6 +697,7 @@ def get_file_sha256(file_path: str | Path) -> str:
 def create_reproduce_folder(
     path: Path,
     settings: Settings,
+    dataset_specifications: list[DatasetSpecification],
     checkpoint_path: str | Path,
     trial: Trial | FrozenTrial,
     uploaded_model_hashes: dict[str, str],
@@ -660,7 +727,7 @@ def create_reproduce_folder(
     )
 
     if uploaded_model_hashes:
-        (reproduce_dir / "SHA256SUMS").write_text(
+        (reproduce_dir / "SHA256SUMS.txt").write_text(
             generate_sha256sums(uploaded_model_hashes),
             encoding="utf-8",
         )
@@ -679,6 +746,7 @@ def create_reproduce_folder(
     (reproduce_dir / "README.md").write_text(
         generate_reproduce_readme(
             settings,
+            dataset_specifications,
             checkpoint_filename,
             trial,
             include_system_information=include_system_information,
@@ -695,6 +763,7 @@ def create_reproduce_folder(
 def upload_reproduce_folder(
     repo_id: str,
     settings: Settings,
+    dataset_specifications: list[DatasetSpecification],
     token: str,
     checkpoint_path: str | Path,
     trial: Trial | FrozenTrial,
@@ -723,6 +792,7 @@ def upload_reproduce_folder(
         create_reproduce_folder(
             tmp_path,
             settings,
+            dataset_specifications,
             checkpoint_path=checkpoint_path,
             trial=trial,
             uploaded_model_hashes=uploaded_model_hashes,

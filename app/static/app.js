@@ -454,6 +454,10 @@ function renderHereticVersion(version, channel = 'master') {
     $(`#hereticVersionNotice${suffix}`).textContent = '偵測到未提交的本機修改。為避免覆蓋，更新與退回功能已鎖定。';
   } else if (version.patch_update_available) {
     $(`#hereticVersionNotice${suffix}`).textContent = 'Managed patch 已變更；按「更新至最新版」以套用新 patch 重建（同一個 commit 也會重建）。更新後請重新建立任務，不要重試舊任務。';
+  } else if (version.rebuild_required && version.rebuild_compares_image) {
+    // Rebuilding only helps when the image is the older side; after a
+    // rollback the slot is, and a rebuild installs the same packages again.
+    $(`#hereticVersionNotice${suffix}`).textContent = 'Active slot 宣告的依賴與目前 image 不一致，模型任務可能無法執行：剛更新 slot 時請先同步 upstream-heretic/ 至該 commit 並重新建置 Docker image；若是退回到舊 slot，重建 image 無法解決，請改回與 image 相符的 slot。';
   } else if (version.rebuild_required) {
     $(`#hereticVersionNotice${suffix}`).textContent = '依賴檔案曾變更，請重新建置 Docker image 後再執行模型任務。';
   } else if (version.managed_patches_applied) {
@@ -496,7 +500,21 @@ async function changeHereticVersion(action, channel = 'master') {
       body: JSON.stringify({ confirmation: isRollback ? 'ROLLBACK' : 'UPDATE', channel }),
     });
     renderHereticVersion(result, channel);
-    toast(result.rebuild_required ? `${result.message}；需要重新建置 image。` : result.message);
+    let message = result.message;
+    if (result.rebuild_required && !isRollback) {
+      // When comparing against the image, the repo's vendored snapshot is
+      // what the image installs, so rebuilding from it alone changes nothing.
+      message += result.rebuild_compares_image
+        ? '；此 slot 宣告的依賴與目前 image 不同，請先同步 upstream-heretic/ 並重新建置 image。'
+        : '；需要重新建置 image。';
+    } else if (result.rebuild_required) {
+      // The image still matches the slot that was left, so a rebuild would
+      // not give the restored slot its older dependencies.
+      message += result.rebuild_compares_image
+        ? '；此 slot 宣告的依賴與目前 image 不同，重建 image 也無法解決，任務可能無法執行。'
+        : '；此 slot 的依賴檔案與退回前的 slot 不同，請確認目前 image 能執行此版本。';
+    }
+    toast(message);
   } catch (error) { toast(error.message); await refreshHereticVersion(false, channel); }
   finally { button.textContent = original; }
 }

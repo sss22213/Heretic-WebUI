@@ -1,0 +1,29 @@
+diff --git a/src/heretic/main.py b/src/heretic/main.py
+index cb1eff3..b0e4985 100644
+--- a/src/heretic/main.py
++++ b/src/heretic/main.py
+@@ -404,9 +404,23 @@ def run():
+             return
+ 
+         if action == "continue":
+-            settings = Settings.model_validate_init_only(
++            restored = Settings.model_validate_init_only(
+                 json.loads(existing_study.user_attrs["settings"]), settings
+             )
++            # The automation keys describe what THIS invocation should do with
++            # the study (which Pareto-front trial to export, and how); the values
++            # stored when the study was created must not override them, or every
++            # re-export would select the trial the first run picked. Excluded
++            # settings such as save_directory already come from this invocation.
++            for field in (
++                "checkpoint_action",
++                "trial_index",
++                "model_action",
++                "export_strategy",
++                "max_shard_size",
++            ):
++                setattr(restored, field, getattr(settings, field))
++            settings = restored
+         elif action == "restart":
+             os.unlink(study_checkpoint_file)
+             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)

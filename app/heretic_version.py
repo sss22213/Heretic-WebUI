@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +31,8 @@ class HereticVersionManager:
         upstream_url: str = "https://github.com/p-e-w/heretic.git",
         initial_ref: str | None = None,
         branch: str | None = None,
+        *,
+        image_dependency_dir: Path | None = None,
     ) -> None:
         self.source_dir = source_dir.resolve()
         self.state_file = state_file
@@ -39,6 +43,13 @@ class HereticVersionManager:
         self.branch = branch or os.getenv("HERETIC_UPDATE_BRANCH", "master")
         self.upstream_url = upstream_url
         self.initial_ref = initial_ref
+        # The source tree the image's Python environment was installed from.
+        # When set, rebuild_required compares the dependencies the active
+        # slot declares against it, so the warning clears once the image is
+        # rebuilt instead of lingering until the next slot switch.
+        self.image_dependency_dir = (
+            image_dependency_dir.resolve() if image_dependency_dir else None
+        )
 
     def _run(
         self,
@@ -154,12 +165,70 @@ class HereticVersionManager:
             digest.update(b"\0")
         return digest.hexdigest()
 
+    @staticmethod
+    def _declared_dependencies(directory: Path) -> str | None:
+        """The parts of pyproject.toml an install acts on, in canonical form.
+
+        The image runs `pip install -e`, which never reads uv.lock and does
+        not care about the project's own version, so a release that only
+        touches those must not ask for a rebuild that would change nothing.
+        None when the file is missing, unparsable, or has no [project] table.
+        """
+        try:
+            data = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        project = data.get("project")
+        if not isinstance(project, dict):
+            return None
+
+        def compact(value: object) -> str:
+            return "".join(str(value).split())
+
+        def requirements(values: object) -> list[str]:
+            return sorted(compact(value) for value in values) if isinstance(values, list) else []
+
+        optional = project.get("optional-dependencies")
+        build_system = data.get("build-system")
+        requires_python = compact(project.get("requires-python", ""))
+        return json.dumps(
+            {
+                "dependencies": requirements(project.get("dependencies")),
+                "optional-dependencies": {
+                    str(extra): requirements(values)
+                    for extra, values in (optional.items() if isinstance(optional, dict) else ())
+                },
+                "requires-python": ",".join(sorted(filter(None, requires_python.split(",")))),
+                "build-system.requires": requirements(
+                    build_system.get("requires") if isinstance(build_system, dict) else None
+                ),
+            },
+            sort_keys=True,
+        )
+
+    def _rebuild_required(self, state: dict, active_name: str) -> tuple[bool, bool]:
+        """(rebuild_required, whether it was judged against the image)."""
+        if self.image_dependency_dir is not None:
+            image = self._declared_dependencies(self.image_dependency_dir)
+            slot = self._declared_dependencies(self._slot_path(active_name))
+            if image is not None and slot is not None:
+                return image != slot, True
+        # No image tree to compare against (the ara channel), or one of the
+        # two cannot be read: fall back to whether the dependency files
+        # changed at the last slot switch.
+        return bool(state.get("rebuild_required")), False
+
     def _slot_path(self, name: str) -> Path:
         if name not in ("A", "B"):
             raise RuntimeError("無效的 Heretic slot")
         return self.slots_dir / name
 
-    def _apply_patches(self, slot_dir: Path) -> list[dict[str, str]]:
+    def _apply_patches(
+        self, slot_dir: Path, *, revision: str | None = None
+    ) -> list[dict[str, str]]:
+        # Name the channel and target commit: the toast is often the only
+        # place the failure is seen, and both channels share patch names.
+        target = f"{self.branch} @ {revision[:7]}" if revision else self.branch
         results = []
         for patch in self._patches():
             try:
@@ -171,7 +240,7 @@ class HereticVersionManager:
                     )
                 except RuntimeError:
                     raise RuntimeError(
-                        f"Patch 無法套用：{patch.name}：{apply_error}"
+                        f"Patch 無法套用（{target}）：{patch.name}：{apply_error}"
                     ) from apply_error
                 results.append({"name": patch.name, "status": "included_upstream"})
                 continue
@@ -190,15 +259,36 @@ class HereticVersionManager:
         env = os.environ.copy()
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = str(source) + (os.pathsep + existing if existing else "")
-        imported = self._run(
-            [
-                sys.executable,
-                "-c",
-                "import pathlib, heretic.main; print(pathlib.Path(heretic.main.__file__).resolve())",
-            ],
-            timeout=120,
-            env=env,
-        )
+        try:
+            imported = self._run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import pathlib, heretic.main; print(pathlib.Path(heretic.main.__file__).resolve())",
+                ],
+                timeout=120,
+                env=env,
+            )
+        except RuntimeError as exc:
+            # The slot only supplies source code; every third-party package
+            # comes from the image, which is installed from upstream-heretic/.
+            # A module missing outside heretic itself means the new release
+            # needs dependencies the image was not built with. Only the final
+            # exception stopped the import: an earlier ModuleNotFoundError in a
+            # chained traceback may be an optional import that was handled.
+            lines = [line for line in str(exc).splitlines() if line.strip()]
+            missing = (
+                re.match(r"ModuleNotFoundError: No module named '([^']+)'", lines[-1])
+                if lines
+                else None
+            )
+            if missing and missing.group(1).split(".")[0] != "heretic":
+                raise RuntimeError(
+                    f"新版 Heretic 需要目前 image 沒有的套件 {missing.group(1)}；"
+                    "請先同步 upstream-heretic/ 並重建 image，再更新 slot。\n"
+                    f"{exc}"
+                ) from exc
+            raise
         if not Path(imported).is_relative_to(slot_dir):
             raise RuntimeError("Smoke test 載入的不是待啟用 slot")
 
@@ -216,7 +306,7 @@ class HereticVersionManager:
                 timeout=180,
             )
             self._git_slot(temporary, "checkout", "--quiet", "--detach", revision)
-            patch_results = self._apply_patches(temporary)
+            patch_results = self._apply_patches(temporary, revision=revision)
             self._validate_slot(temporary)
             info = self._commit_info(revision)
             metadata = {
@@ -282,6 +372,9 @@ class HereticVersionManager:
             active = state["slots"][active_name]
             inactive_name = "B" if active_name == "A" else "A"
             inactive = state.get("slots", {}).get(inactive_name)
+            rebuild_required, rebuild_compares_image = self._rebuild_required(
+                state, active_name
+            )
             result = {
                 "available": True,
                 **active,
@@ -307,7 +400,11 @@ class HereticVersionManager:
                     state.get("slots", {}).get(state.get("previous_slot"), {}).get("short_commit")
                 ),
                 "updated_at": state.get("switched_at"),
-                "rebuild_required": bool(state.get("rebuild_required")),
+                "rebuild_required": rebuild_required,
+                # Tells the UI whether a rebuild can help: against the image
+                # the flag means "this slot and the image disagree"; otherwise
+                # only "the dependency files changed at the last switch".
+                "rebuild_compares_image": rebuild_compares_image,
                 # The managed patch set changed since this slot was built; an
                 # update rebuilds with the current patches even on the same
                 # upstream commit.

@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import math
+import os
 import re
 import hashlib
 import subprocess
@@ -107,7 +108,7 @@ def test_render_config_is_non_interactive_and_escapes_strings(tmp_path: Path):
 
     parsed = tomllib.loads(config)
     assert parsed["n_trials"] == 12
-    assert parsed["good_prompts"]["dataset"] == "mlabonne/harmless_alpaca"
+    assert parsed["modifier"]["Abliteration"]["good_prompts"]["dataset"] == "mlabonne/harmless_alpaca"
 
 
 def test_job_request_normalizes_dataset_config():
@@ -123,8 +124,9 @@ def test_render_config_without_config_passes_dataset_through():
         good_split="train[:400]", good_column="prompt",
     )
     parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
-    assert parsed["good_prompts"]["dataset"] == "wangzhang/abliterix-datasets"
-    assert parsed["good_prompts"]["column"] == "prompt"
+    good = parsed["modifier"]["Abliteration"]["good_prompts"]
+    assert good["dataset"] == "wangzhang/abliterix-datasets"
+    assert good["column"] == "prompt"
 
 
 def test_render_config_with_config_points_at_resolved_local_file():
@@ -134,7 +136,7 @@ def test_render_config_with_config_points_at_resolved_local_file():
         good_split="train[:400]", good_column="prompt",
     )
     parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
-    good = parsed["good_prompts"]
+    good = parsed["modifier"]["Abliteration"]["good_prompts"]
     # config.toml points at a local prompt file, not the HF id...
     assert good["dataset"] == str(resolved_prompt_path("wangzhang/abliterix-datasets", "good_1000", "train[:400]", "prompt"))
     assert good["dataset"].endswith(".txt")
@@ -143,7 +145,68 @@ def test_render_config_with_config_points_at_resolved_local_file():
     assert good["split"] == "train[:400]"
     assert good["column"] == "text"
     # The other side has no config, so it is untouched.
+    assert parsed["modifier"]["Abliteration"]["bad_prompts"]["dataset"] == "mlabonne/harmful_behaviors"
+
+
+ABLATION_KEYS = ("orthogonalize_direction", "row_normalization", "full_normalization_lora_rank")
+
+
+def _non_default_ablation_request(channel: str) -> JobRequest:
+    return JobRequest(
+        model="org/m", heretic_channel=channel,
+        orthogonalize_direction=False, row_normalization="pre", lora_rank=7,
+        good_dataset="wangzhang/abliterix-datasets", good_column="prompt",
+    )
+
+
+def test_render_config_master_names_the_abliteration_modifier():
+    parsed = tomllib.loads(
+        render_config(_non_default_ablation_request("master"), Path("/tmp/o"), "abc123")
+    )
+
+    # Heretic 2.x defaults to the ARA modifier and silently ignores unknown
+    # top-level keys, so classic abliteration has to be named explicitly and
+    # its settings and direction prompts placed in the plugin's own table.
+    assert parsed["modifiers"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]
+    abliteration = parsed["modifier"]["Abliteration"]
+    assert abliteration["orthogonalize_direction"] is False
+    assert abliteration["row_normalization"] == "pre"
+    assert abliteration["full_normalization_lora_rank"] == 7
+    assert abliteration["good_prompts"] == {
+        "dataset": "wangzhang/abliterix-datasets", "split": "train[:400]", "column": "prompt",
+    }
+    assert abliteration["bad_prompts"]["dataset"] == "mlabonne/harmful_behaviors"
+    for key in ("good_prompts", "bad_prompts", *ABLATION_KEYS):
+        assert key not in parsed
+    # Only the modifier and scorer plugin tables sit beside the top-level keys.
+    assert {key for key, value in parsed.items() if isinstance(value, dict)} == {"modifier", "scorer"}
+
+
+def test_render_config_ara_keeps_the_top_level_layout():
+    parsed = tomllib.loads(
+        render_config(_non_default_ablation_request("ara"), Path("/tmp/o"), "abc123")
+    )
+
+    # The ara branch predates the modifier plugins and reads everything from
+    # the top level.
+    assert "modifiers" not in parsed
+    assert "modifier" not in parsed
+    assert parsed["good_prompts"]["dataset"] == "wangzhang/abliterix-datasets"
     assert parsed["bad_prompts"]["dataset"] == "mlabonne/harmful_behaviors"
+    assert parsed["orthogonalize_direction"] is False
+    assert parsed["row_normalization"] == "pre"
+    assert parsed["full_normalization_lora_rank"] == 7
+
+
+def test_master_bootstraps_from_a_heretic_2_commit():
+    import app.main as main_module
+
+    if "HERETIC_INITIAL_REF" in os.environ:
+        pytest.skip("HERETIC_INITIAL_REF is overridden in this environment")
+    # The managed master patches only apply to Heretic 2.x; a fresh volume
+    # bootstrapping from a 1.x commit would have no usable master slot.
+    assert main_module.HERETIC_INITIAL_REF == "a14b8543537b50ce8db4db7eaae4eb295d5d5142"
+    assert main_module.heretic_version_managers["master"].initial_ref == main_module.HERETIC_INITIAL_REF
 
 
 def test_render_config_evaluates_on_the_direction_datasets():
@@ -1166,6 +1229,221 @@ def test_heretic_update_rolls_back_when_managed_patch_is_incompatible(tmp_path: 
     assert manager.status()["active_slot"] == "A"
     assert (Path(manager.runtime_info()["path"]) / "source.py").read_text() == "value = 99\n"
     assert manager.status()["managed_patches_applied"] is True
+
+
+def _heretic_remote(
+    tmp_path: Path, pyproject: str = "version = '1'\n"
+) -> tuple[Path, Path, str]:
+    """A bare upstream with one pushed commit; returns (seed, checkout, commit)."""
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    seed.mkdir()
+    _git(seed, "init", "-b", "master")
+    _git(seed, "config", "user.email", "test@example.com")
+    _git(seed, "config", "user.name", "Test")
+    (seed / "pyproject.toml").write_text(pyproject)
+    (seed / "uv.lock").write_text("lock-1\n")
+    (seed / "source.py").write_text("value = 1\n")
+    (seed / "src" / "heretic").mkdir(parents=True)
+    (seed / "src" / "heretic" / "__init__.py").write_text("")
+    (seed / "src" / "heretic" / "main.py").write_text("")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "version one")
+    first = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "remote", "add", "origin", str(remote))
+    _git(seed, "push", "-u", "origin", "master")
+    subprocess.run(["git", "clone", str(remote), str(checkout)], check=True, capture_output=True)
+    return seed, checkout, first
+
+
+def _push_commit(seed: Path, files: dict[str, str], message: str) -> str:
+    for name, content in files.items():
+        (seed / name).write_text(content)
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", message)
+    _git(seed, "push", "origin", "master")
+    return _git(seed, "rev-parse", "HEAD")
+
+
+def test_heretic_patch_failure_names_channel_and_target_commit(tmp_path: Path):
+    seed, checkout, _ = _heretic_remote(tmp_path)
+    patch_dir = tmp_path / "patches"
+    patch_dir.mkdir()
+    (checkout / "source.py").write_text("value = 99\n")
+    (patch_dir / "0001-local.patch").write_text(_git(checkout, "diff") + "\n")
+    _git(checkout, "checkout", "--", "source.py")
+    target = _push_commit(seed, {"source.py": "upstream rewrite\n"}, "incompatible rewrite")
+    manager = HereticVersionManager(checkout, tmp_path / "state.json", patch_dir)
+    manager.status()
+    state_before = (tmp_path / "state.json").read_bytes()
+
+    with pytest.raises(RuntimeError) as error:
+        manager.update()
+
+    message = str(error.value)
+    # Both channels share patch names, so the message has to say which branch
+    # and which upstream commit refused it, with git's own words intact.
+    assert f"Patch 無法套用（master @ {target[:7]}）：0001-local.patch：" in message
+    assert "patch does not apply" in message
+    assert "active slot A 保持不變" in message
+    assert (tmp_path / "state.json").read_bytes() == state_before
+    assert sorted(path.name for path in manager.slots_dir.iterdir()) == ["A"]
+
+    # The single-argument form stays usable and still names the branch.
+    slot = tmp_path / "manual-slot"
+    subprocess.run(["git", "clone", "--quiet", str(seed), str(slot)], check=True, capture_output=True)
+    with pytest.raises(RuntimeError, match=r"Patch 無法套用（master）：0001-local.patch"):
+        manager._apply_patches(slot)
+
+
+def test_heretic_update_explains_a_dependency_missing_from_the_image(tmp_path: Path):
+    seed, checkout, first = _heretic_remote(tmp_path)
+    manager = HereticVersionManager(checkout, tmp_path / "state.json", tmp_path / "patches")
+    assert manager.status()["commit"] == first
+    state_before = (tmp_path / "state.json").read_bytes()
+
+    _push_commit(
+        seed, {"src/heretic/main.py": "import heretic_missing_module_xyz\n"}, "new dependency"
+    )
+    with pytest.raises(RuntimeError) as error:
+        manager.update()
+
+    message = str(error.value)
+    # A new release needing packages the image lacks must point at the fix
+    # (rebuild the image first) instead of only dumping the traceback.
+    assert "heretic_missing_module_xyz" in message
+    assert "重建 image" in message
+    assert "No module named 'heretic_missing_module_xyz'" in message
+    assert "active slot A 保持不變" in message
+    assert manager.status()["active_slot"] == "A"
+    assert manager.status()["commit"] == first
+    assert (tmp_path / "state.json").read_bytes() == state_before
+    assert sorted(path.name for path in manager.slots_dir.iterdir()) == ["A"]
+
+    # Other smoke-test failures, including a module missing from heretic
+    # itself, keep their original message.
+    for source in ("raise RuntimeError('boom')\n", "import heretic.missing_part\n"):
+        _push_commit(seed, {"src/heretic/main.py": source}, "broken release")
+        with pytest.raises(RuntimeError) as error:
+            manager.update()
+        assert "重建 image" not in str(error.value)
+        assert manager.status()["commit"] == first
+        assert sorted(path.name for path in manager.slots_dir.iterdir()) == ["A"]
+
+
+def test_missing_dependency_hint_reads_only_the_final_exception(tmp_path: Path):
+    manager = HereticVersionManager(tmp_path / "source", tmp_path / "state.json")
+
+    def smoke_test_error(name: str, main_py: str) -> str:
+        slot = tmp_path / name
+        (slot / "src" / "heretic").mkdir(parents=True)
+        (slot / "src" / "heretic" / "__init__.py").write_text("")
+        (slot / "src" / "heretic" / "main.py").write_text(main_py)
+        with pytest.raises(RuntimeError) as error:
+            manager._validate_slot(slot)
+        return str(error.value)
+
+    # A handled optional import earlier in the chain is not what failed.
+    message = smoke_test_error(
+        "handled",
+        "try:\n"
+        "    import heretic_optional_xyz as fast\n"
+        "except ModuleNotFoundError:\n"
+        "    from json import does_not_exist as fast\n"
+    )
+    assert "No module named 'heretic_optional_xyz'" in message
+    assert "重建 image" not in message
+
+    # When the chain ends in a missing module, that one is named.
+    message = smoke_test_error(
+        "chained",
+        "try:\n"
+        "    import json.not_a_submodule_xyz\n"
+        "except ImportError:\n"
+        "    import heretic_missing_module_xyz\n"
+    )
+    assert message.startswith("新版 Heretic 需要目前 image 沒有的套件 heretic_missing_module_xyz；")
+    assert "重建 image" in message
+
+
+def _pyproject(version: str, dependencies: list[str], build: str = "uv_build>=0.8") -> str:
+    return (
+        "[project]\n"
+        'name = "heretic-llm"\n'
+        f'version = "{version}"\n'
+        'requires-python = ">=3.10"\n'
+        f"dependencies = {json.dumps(dependencies)}\n"
+        "\n[build-system]\n"
+        f'requires = ["{build}"]\n'
+    )
+
+
+def test_rebuild_required_compares_declared_dependencies_with_the_image(tmp_path: Path):
+    deps_one = ["optuna~=4.7", "torch>=2.2"]
+    seed, checkout, _ = _heretic_remote(tmp_path, _pyproject("1.0", deps_one))
+    image = tmp_path / "image-upstream"
+    image.mkdir()
+    # Same declarations, formatted and ordered differently.
+    (image / "pyproject.toml").write_text(
+        _pyproject("0.9", ["torch >= 2.2", "optuna ~= 4.7"])
+    )
+    manager = HereticVersionManager(
+        checkout, tmp_path / "state.json", image_dependency_dir=image
+    )
+    status = manager.status()
+    assert status["rebuild_required"] is False
+    assert status["rebuild_compares_image"] is True
+
+    # pip install -e never reads uv.lock and ignores the project's own
+    # version, so releases touching only those need no rebuild...
+    _push_commit(seed, {"uv.lock": "lock-2\n"}, "lock only")
+    assert manager.update()["rebuild_required"] is False
+    # An image tree that is missing or unparsable falls back to the stored
+    # flag, which records that the last switch changed the dependency files.
+    image_pyproject = (image / "pyproject.toml").read_text()
+    (image / "pyproject.toml").write_text("[project\n")
+    assert manager.status()["rebuild_required"] is True
+    assert manager.status()["rebuild_compares_image"] is False
+    (image / "pyproject.toml").unlink()
+    assert manager.status()["rebuild_required"] is True
+    (image / "pyproject.toml").write_text(image_pyproject)
+    assert manager.status()["rebuild_required"] is False
+
+    _push_commit(seed, {"pyproject.toml": _pyproject("1.1", deps_one)}, "version only")
+    assert manager.update()["rebuild_required"] is False
+
+    # ...but changed dependencies do, computed live without a slot switch.
+    (image / "pyproject.toml").write_text(_pyproject("2.0", ["optuna~=5.0", "torch>=2.2"]))
+    assert manager.status()["rebuild_required"] is True
+    # An update to the release the image was rebuilt for clears it.
+    _push_commit(
+        seed, {"pyproject.toml": _pyproject("2.0", ["torch>=2.2", "optuna~=5.0"])}, "deps two"
+    )
+    assert manager.update()["rebuild_required"] is False
+    # Rolling back to a slot the image no longer matches raises it again.
+    rolled_back = manager.rollback()
+    assert rolled_back["rebuild_required"] is True
+    assert rolled_back["rebuild_compares_image"] is True
+    # Build requirements count too.
+    _push_commit(
+        seed,
+        {"pyproject.toml": _pyproject("2.0", ["optuna~=5.0", "torch>=2.2"], "uv_build>=0.9")},
+        "build backend",
+    )
+    assert manager.update()["rebuild_required"] is True
+
+    # Without an image tree (the ara channel) the old rule is unchanged: even
+    # a lock-only change at the last switch counts.
+    ara_seed, ara_checkout, _ = _heretic_remote(tmp_path / "ara", _pyproject("1.0", deps_one))
+    ara = HereticVersionManager(ara_checkout, tmp_path / "ara" / "state.json")
+    assert ara.status()["rebuild_required"] is False
+    _push_commit(ara_seed, {"uv.lock": "lock-2\n"}, "lock only")
+    updated = ara.update()
+    assert updated["rebuild_required"] is True
+    assert updated["rebuild_compares_image"] is False
+    assert ara.status()["rebuild_required"] is True
 
 
 def test_heretic_runtime_git_cache_is_cloned_without_submodule(tmp_path: Path):
@@ -2737,6 +3015,133 @@ def test_reexport_endpoint_requires_adapter_snapshots(tmp_path: Path, monkeypatc
     response = client.post(f"/api/jobs/{job_id}/reexport", json={"front_indices": [0]})
     assert response.status_code == 202
     assert queued and queued[0][0]["trial"] == 3
+
+
+LEGACY_MASTER_CONFIG = """# Generated by Heretic WebUI. Do not edit while the job is running.
+model = "org/m"
+orthogonalize_direction = true
+row_normalization = "full"
+full_normalization_lora_rank = 3
+checkpoint_action = "continue"
+trial_index = 0
+
+[good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+"""
+
+
+def test_reexport_endpoint_refuses_pre_modifier_master_checkpoints(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    log = (
+        "Running trial 3 of 4...\n"
+        "  * Refusals: 0/100\n"
+        "  * KL divergence: 0.3500\n"
+    )
+    monkeypatch.setattr(main_module.JobManager, "log_text", lambda self, jid: log)
+    queued = []
+
+    def fake_create_reexports(self, source, selections):
+        queued.append(source.id)
+        return []
+
+    monkeypatch.setattr(main_module.JobManager, "create_reexports", fake_create_reexports)
+    client = TestClient(main_module.app)
+
+    def completed_job(job_id: str, channel: str | None, config: str) -> None:
+        request = main_module.JobRequest(model="org/m", heretic_channel=channel or "master")
+        job = main_module.Job(
+            id=job_id, status="completed", request=request.model_dump(),
+            output_directory=str(tmp_path / "out" / job_id),
+            created_at=main_module.utc_now(), heretic_channel=channel,
+        )
+        monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+        (tmp_path / "checkpoints" / job_id).mkdir(parents=True)
+        (tmp_path / "jobs" / job_id).mkdir(parents=True)
+        (tmp_path / "jobs" / job_id / "config.toml").write_text(config, encoding="utf-8")
+
+    # A study written by Heretic 1.x restores as ARA with parameters 2.x
+    # cannot parse, and only fails after the model has loaded; refuse it up
+    # front, including jobs recorded before the channel field existed.
+    for job_id, channel in (("c" * 12, "master"), ("d" * 12, None)):
+        completed_job(job_id, channel, LEGACY_MASTER_CONFIG)
+        response = client.post(f"/api/jobs/{job_id}/reexport", json={"front_indices": [0]})
+        assert response.status_code == 409
+        assert "2.x" in response.json()["detail"]
+        assert "無法重新匯出" in response.json()["detail"]
+    assert not queued
+
+    # A master job rendered for Heretic 2.x names its modifiers and proceeds.
+    current = render_config(main_module.JobRequest(model="org/m"), tmp_path / "out", "e" * 12)
+    completed_job("e" * 12, "master", current)
+    response = client.post(f"/api/jobs/{'e' * 12}/reexport", json={"front_indices": [0]})
+    assert response.status_code == 202
+    assert queued == ["e" * 12]
+
+    # ara never had the modifier layout and is not affected.
+    ara_config = render_config(
+        main_module.JobRequest(model="org/m", heretic_channel="ara"), tmp_path / "out", "f" * 12
+    )
+    completed_job("f" * 12, "ara", ara_config)
+    response = client.post(f"/api/jobs/{'f' * 12}/reexport", json={"front_indices": [0]})
+    assert response.status_code == 202
+    assert queued == ["e" * 12, "f" * 12]
+
+
+def test_retry_refuses_a_master_job_set_up_for_heretic_1(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    ran = []
+    monkeypatch.setattr(main_module.JobManager, "_run", lambda self, job_id: ran.append(job_id))
+    client = TestClient(main_module.app)
+
+    def failed_job(job_id: str, channel: str | None, config: str) -> None:
+        request = main_module.JobRequest(model="org/m", heretic_channel=channel or "master")
+        # Jobs from before the slot fields existed carry no slot or commit,
+        # so nothing else stops them from running on the active 2.x slot.
+        job = main_module.Job(
+            id=job_id, status="failed", request=request.model_dump(),
+            output_directory=str(tmp_path / "out" / job_id),
+            created_at=main_module.utc_now(), heretic_channel=channel,
+        )
+        monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+        (tmp_path / "jobs" / job_id).mkdir(parents=True)
+        (tmp_path / "jobs" / job_id / "config.toml").write_text(config, encoding="utf-8")
+
+    # Heretic 2.x would read the 1.x layout as an ARA run on its English
+    # default prompts without any error, so the retry is refused instead.
+    for job_id, channel in (("1" * 12, "master"), ("2" * 12, None)):
+        failed_job(job_id, channel, LEGACY_MASTER_CONFIG)
+        response = client.post(f"/api/jobs/{job_id}/retry")
+        assert response.status_code == 409
+        assert "2.x" in response.json()["detail"]
+        assert "載入設定" in response.json()["detail"]
+        assert main_module.manager.jobs[job_id].status == "failed"
+    assert not ran
+
+    current = render_config(main_module.JobRequest(model="org/m"), tmp_path / "out", "3" * 12)
+    failed_job("3" * 12, "master", current)
+    ara_config = render_config(
+        main_module.JobRequest(model="org/m", heretic_channel="ara"), tmp_path / "out", "4" * 12
+    )
+    failed_job("4" * 12, "ara", ara_config)
+    for job_id in ("3" * 12, "4" * 12):
+        response = client.post(f"/api/jobs/{job_id}/retry")
+        assert response.status_code == 202
+        assert main_module.manager.jobs[job_id].status == "queued"
+        # The stubbed worker never finishes; free the GPU for the next one.
+        main_module.manager.jobs[job_id].status = "failed"
+    time.sleep(0.2)
+    assert sorted(ran) == ["3" * 12, "4" * 12]
 
 
 def test_lora_manager_lists_and_merges_outputs_adapters(tmp_path: Path, monkeypatch):

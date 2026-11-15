@@ -1,8 +1,8 @@
 diff --git a/src/heretic/config.py b/src/heretic/config.py
-index eef2eb3..b7d99b9 100644
+index 5dbd69a..737a8bd 100644
 --- a/src/heretic/config.py
 +++ b/src/heretic/config.py
-@@ -238,6 +238,16 @@ class Settings(BaseSettings):
+@@ -314,6 +314,16 @@ class Settings(BaseSettings):
          description="Maximum number of tokens to generate for each response.",
      )
  
@@ -19,13 +19,29 @@ index eef2eb3..b7d99b9 100644
      response_prefix: str | None = Field(
          default=None,
          description=(
+diff --git a/src/heretic/main.py b/src/heretic/main.py
+index 12a9b37..cb1eff3 100644
+--- a/src/heretic/main.py
++++ b/src/heretic/main.py
+@@ -523,6 +523,11 @@ def run():
+                 dummy_messages,
+                 add_generation_prompt=True,
+                 tokenize=False,
++                # Render the probe with the same template flags as generate(), so
++                # that with thinking disabled a template which closes the CoT block
++                # itself is detected as such, rather than yielding a finalizer that
++                # generate() would then append after the already closed block.
++                **model.chat_template_kwargs,
+             ),
+         )
+ 
 diff --git a/src/heretic/model.py b/src/heretic/model.py
-index 9af26b3..3821a84 100644
+index d7880c2..562a8fc 100644
 --- a/src/heretic/model.py
 +++ b/src/heretic/model.py
-@@ -618,6 +618,16 @@ class Model:
-                     weight_A.data = lora_A.to(weight_A.dtype)
-                     weight_B.data = lora_B.to(weight_B.dtype)
+@@ -560,6 +560,16 @@ class Model:
+ 
+         return sorted(components)
  
 +    @property
 +    def chat_template_kwargs(self) -> dict[str, Any]:
@@ -37,13 +53,13 @@ index 9af26b3..3821a84 100644
 +            return {}
 +        return {"enable_thinking": False}
 +
-     def generate(
-         self,
-         prompts: list[Prompt],
-@@ -639,6 +649,7 @@ class Model:
-                 chats,
-                 add_generation_prompt=True,
+     def _apply_system_role(
+         self, messages: list[dict[str, str]]
+     ) -> list[dict[str, str]]:
+@@ -613,6 +623,7 @@ class Model:
                  tokenize=False,
+                 # Overrides the function that templates call to get the current date.
+                 strftime_now=strftime_fixed_date,
 +                **self.chat_template_kwargs,
              ),
          )

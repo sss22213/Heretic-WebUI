@@ -1,8 +1,8 @@
 diff --git a/src/heretic/main.py b/src/heretic/main.py
-index 5ae3a31..4da33d5 100644
+index b731ab5..12a9b37 100644
 --- a/src/heretic/main.py
 +++ b/src/heretic/main.py
-@@ -1015,9 +1015,36 @@ def run():
+@@ -1078,9 +1078,36 @@ def run():
                              else:
                                  print("Saving merged model...")
                                  merged_model = model.get_merged_model()

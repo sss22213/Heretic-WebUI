@@ -219,7 +219,7 @@ An update follows this process:
 
 1. Fetch the selected upstream branch into `/data/heretic_upstream`, a runtime Git cache cloned from the official repository.
 2. Rebuild only the inactive slot at the new commit.
-3. Apply every patch from `patches/heretic/*.patch`.
+3. Apply every patch from `patches/heretic/*.patch`, in filename order.
 4. Compile the Heretic Python package.
 5. Run an import smoke test against `heretic.main` from the candidate slot.
 6. Atomically update `heretic_version.json` to activate the candidate slot.
@@ -230,21 +230,23 @@ After a successful update, the previous slot becomes the rollback target. The **
 
 Each new job records the active slot and exact Heretic commit at creation time, then continues using that source for its entire run. Version switching is rejected while a Heretic job is queued or running.
 
-If `pyproject.toml` or `uv.lock` differs between slots, the UI reports that the Docker image should be rebuilt before starting model jobs:
+For the master channel, the UI compares the active slot's `pyproject.toml` and `uv.lock` with the `upstream-heretic/` snapshot baked into the image; if they differ, it reports that the Docker image should be rebuilt before starting model jobs, and the notice clears once the image matches. (The ara channel declares its own dependencies, so it keeps comparing against the previous slot.)
 
 ```bash
 docker compose up --build -d
 ```
 
-### Managed Gemma 4 patch
+### Managed Heretic patches
 
-The Gemma 4 Unified offload save compatibility fix is maintained separately at:
+The WebUI's changes to Heretic are maintained as patches under `patches/heretic/` and applied on top of each upstream commit:
 
-```text
-patches/heretic/0001-gemma4-offload-save.patch
-```
+| Patch | Purpose |
+|---|---|
+| `0001-gemma4-offload-save.patch` | Saves merged Gemma 4 Unified models that are offloaded to CPU or disk in the current Transformers layout, avoiding a failed lookup during export. |
+| `0002-evaluate-without-thinking.patch` | Adds the `disable_thinking` setting, which renders chat templates with `enable_thinking=False` for direction extraction, evaluation, and the chain-of-thought response prefix check. |
+| `0003-keep-invocation-automation-keys.patch` | When a job continues from an existing checkpoint (for example to re-export a different Pareto-front trial), keeps this run's `trial_index`, `checkpoint_action`, `model_action`, `export_strategy`, and `max_shard_size` instead of the values stored in the checkpoint. |
 
-An update is considered successful only after this patch has been applied or detected as already included upstream. An incompatible patch causes candidate-slot validation to fail without affecting the active slot.
+The patches target Heretic 2.x (upstream `a14b8543537b50ce8db4db7eaae4eb295d5d5142`) and do not apply to older commits. An update is considered successful only after every patch has been applied or detected as already included upstream. An incompatible patch causes candidate-slot validation to fail without affecting the active slot. When the patch files change, new jobs are refused until the active slot has been updated with the current patches.
 
 ## Persistent Storage
 
@@ -267,8 +269,10 @@ Install the web dependencies and run the test suite with:
 
 ```bash
 python -m pip install -r requirements-web.txt pytest
-pytest -q
+python -m pytest -q tests/
 ```
+
+Run it from the repository root through `python -m` so that the `app` package is importable, and pass `tests/` explicitly: `upstream-heretic/tests/` holds Heretic's own test suite, which needs PyTorch and the full Heretic dependency set.
 
 Validate the frontend JavaScript with:
 
@@ -280,7 +284,7 @@ Interactive API documentation is available at <http://localhost:8000/api/docs>.
 
 ## Upstream and License
 
-This project is built on **Heretic**, created by Philipp Emanuel Weidmann and maintained in the official [`p-e-w/heretic`](https://github.com/p-e-w/heretic) repository. The source snapshot under `upstream-heretic/` is vendored directly into this repository and is not a Git submodule. The initial integrated upstream revision is [`c8a254b8251fcd7eadd061242a725f7338d3296e`](https://github.com/p-e-w/heretic/commit/c8a254b8251fcd7eadd061242a725f7338d3296e).
+This project is built on **Heretic**, created by Philipp Emanuel Weidmann and maintained in the official [`p-e-w/heretic`](https://github.com/p-e-w/heretic) repository. The source snapshot under `upstream-heretic/` is vendored directly into this repository and is not a Git submodule. It is an unmodified copy of upstream revision [`a14b8543537b50ce8db4db7eaae4eb295d5d5142`](https://github.com/p-e-w/heretic/commit/a14b8543537b50ce8db4db7eaae4eb295d5d5142) (Heretic 2.x), without the managed patches. The image installs it with `pip install -e`, so its `pyproject.toml` decides the Python dependencies available to every slot; jobs themselves run the source of the active slot. Update the snapshot and rebuild the image before updating the master slot to an upstream commit with new dependencies.
 
 At runtime, the manual A/B updater clones the same official repository into `/data/heretic_upstream`. No scheduled or automatic update is performed.
 
