@@ -263,6 +263,13 @@ class JobRequest(BaseModel):
     # this on the terminal, which a job has none of, so the consent has to be
     # given here; it is per job and off unless the user ticks it.
     trust_remote_code: bool = False
+    # For MoE models whose routed experts are fused 3-D tensors (the Qwen4
+    # family): bitsandbytes cannot quantize those, so the model needs several
+    # times the VRAM of a consumer GPU. The managed 0005 patch packs them to
+    # 4 bits as they load and keeps the model's oversized lookup table in
+    # system RAM. The packed weights cannot be merged or saved, so the job has
+    # to export an adapter. Master channel only: ara has no such loader.
+    low_vram_moe: bool = False
     # Kept in escaped single-line form (backslash-n, not a real newline) because
     # HTML text inputs strip literal newlines; decoded when rendering the config.
     response_prefix: str | None = Field(default=None, max_length=200)
@@ -341,6 +348,21 @@ class JobRequest(BaseModel):
             raise ValueError(
                 "ARA LoRA 模式的上游存檔流程只會輸出 adapter，完整合併模型會失敗；"
                 "請將匯出格式改為 LoRA adapter，完成後用「LoRA 管理 → 合併為完整模型」產生完整權重"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_low_vram_moe(self):
+        if not self.low_vram_moe:
+            return self
+        if self.heretic_channel != "master":
+            raise ValueError("低 VRAM MoE 模式只支援一般任務（master channel），ARA 分支沒有這個載入器")
+        # Heretic refuses to merge a model loaded this way; asking for a merge
+        # would only fail after the whole optimization has run.
+        if self.export_strategy != "adapter":
+            raise ValueError(
+                "低 VRAM MoE 模式下 expert 權重以 4-bit 形式存放，無法合併或存成完整模型；"
+                "請將匯出格式改為 LoRA adapter"
             )
         return self
 
@@ -808,6 +830,10 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
         # master gets it from the managed 0004 patch, and both keep asking on
         # the terminal (and fail without one) while it is absent.
         values["trust_remote_code"] = True
+    if request.low_vram_moe:
+        # Exists on master through the managed 0005 patch. Heretic then places
+        # the model itself and ignores device_map.
+        values["low_vram_moe"] = True
     if request.response_prefix:
         # A configured prefix makes heretic skip its auto-detection entirely;
         # on the ara channel the setting exists via the managed 0003 patch.

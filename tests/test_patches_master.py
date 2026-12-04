@@ -8,6 +8,8 @@ against stand-ins) to pin the behaviour the WebUI relies on.
 """
 
 import ast
+import collections.abc
+import contextlib
 import copy
 import json
 import shutil
@@ -67,6 +69,7 @@ def patched(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
         config=ast.parse((source / "config.py").read_text(encoding="utf-8")),
         model=ast.parse((source / "model.py").read_text(encoding="utf-8")),
         main=ast.parse((source / "main.py").read_text(encoding="utf-8")),
+        low_vram=ast.parse((source / "low_vram.py").read_text(encoding="utf-8")),
     )
 
 
@@ -248,6 +251,280 @@ def test_trust_setting_reaches_every_load_in_model_init(patched):
                 "settings": SimpleNamespace(model="org/model"),
             }
             assert eval(code, namespace) is expected
+
+
+def test_low_vram_moe_setting_is_off_by_default_and_stored_with_the_study(patched):
+    field = _settings_field(patched, "low_vram_moe")
+    assert isinstance(field.annotation, ast.Name) and field.annotation.id == "bool"
+    assert isinstance(field.value, ast.Call)
+    default = _keyword(field.value, "default")
+    assert isinstance(default, ast.Constant) and default.value is False
+    # Packed experts change every score, so a continued study must load the
+    # model the way its first run did: the setting may not be an excluded one.
+    assert "exclude" not in [keyword.arg for keyword in field.value.keywords]
+
+
+def test_every_model_load_goes_through_the_low_vram_loader(patched):
+    model = _class(patched.model, "Model")
+
+    def is_model_class(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "get_model_class"
+        )
+
+    loads = [
+        call for call in ast.walk(model)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "load_pretrained"
+    ]
+    # The first load in __init__ and the reload between trials.
+    assert len(loads) == 2
+    for call in loads:
+        model_class, name, low_vram = call.args
+        assert is_model_class(model_class)
+        assert isinstance(name, ast.Attribute) and name.attr == "model"
+        assert isinstance(low_vram, ast.Attribute) and low_vram.attr == "low_vram_moe"
+        # What the stock load passed still reaches from_pretrained.
+        assert {"dtype", "device_map", "max_memory", "trust_remote_code"} <= {
+            keyword.arg for keyword in call.keywords
+        }
+
+    # Only the CPU reload for merging a bitsandbytes model still loads directly,
+    # and merging is refused in this mode before it gets there.
+    direct = [
+        call for method in model.body if isinstance(method, ast.FunctionDef)
+        for call in ast.walk(method)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "from_pretrained"
+        and is_model_class(call.func.value)
+    ]
+    assert len(direct) == 1
+    merge = _method(model, "get_merged_model")
+    assert any(call is direct[0] for call in ast.walk(merge))
+    guards = [
+        index for index, statement in enumerate(merge.body)
+        if isinstance(statement, ast.If)
+        and isinstance(statement.test, ast.Attribute)
+        and statement.test.attr == "low_vram_moe"
+        and any(isinstance(node, ast.Raise) for node in statement.body)
+    ]
+    assert len(guards) == 1
+    reload_statement = next(
+        index for index, statement in enumerate(merge.body)
+        if any(call is direct[0] for call in ast.walk(statement))
+    )
+    assert guards[0] < reload_statement
+
+
+def test_low_vram_loader_is_a_plain_load_when_the_mode_is_off(patched):
+    function = _function(patched.low_vram, "load_pretrained")
+    load = _run([function], {"Any": Any, "PreTrainedModel": object})[function.name]
+    calls = []
+
+    class ModelClass:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            calls.append((name, kwargs))
+            return "loaded"
+
+    kwargs = {"dtype": "auto", "device_map": "auto", "max_memory": None, "revision": "abc"}
+    assert load(ModelClass, "org/model", False, **kwargs) == "loaded"
+    assert calls == [("org/model", kwargs)]
+
+
+def test_low_vram_packing_only_intercepts_loaded_weights(patched):
+    function = _function(patched.low_vram, "_packing_on_load")
+    packed = []
+
+    class Tensor:
+        def __init__(self, is_meta: bool):
+            self.is_meta = is_meta
+
+    class Experts:
+        def __init__(self):
+            self._parameters = {}
+
+    namespace = _run(
+        [function],
+        {
+            "contextmanager": contextlib.contextmanager,
+            "Iterator": collections.abc.Iterator, "Callable": collections.abc.Callable,
+            "Any": Any, "Module": object,
+            "Tensor": Tensor,
+            "_pack": lambda module, name, value: packed.append((name, value)),
+        },
+    )
+    packing = namespace[function.name]
+
+    module = Experts()
+    with packing({Experts: ("down_proj",)}):
+        assert "__setattr__" in Experts.__dict__
+        # Construction: no placeholder exists yet, so nothing is packed even
+        # if the framework builds the parameter on a real device first.
+        built = Tensor(is_meta=False)
+        module.down_proj = built
+        assert module.down_proj is built and not packed
+        # Loading: the real weights replace the meta-device placeholder.
+        module._parameters["down_proj"] = Tensor(is_meta=True)
+        loaded = Tensor(is_meta=False)
+        module.down_proj = loaded
+        assert packed == [("down_proj", loaded)]
+        # Other attributes and other tensors are none of its business.
+        module.num_experts = 16
+        module.gate = Tensor(is_meta=False)
+        module._parameters["down_proj"] = Tensor(is_meta=True)
+        module.down_proj = Tensor(is_meta=True)
+        assert len(packed) == 1 and module.num_experts == 16
+    # The class behaves as before once loading is over.
+    assert "__setattr__" not in Experts.__dict__
+
+    class Custom(Experts):
+        def __setattr__(self, name, value):
+            object.__setattr__(self, name, value)
+
+    own = Custom.__dict__["__setattr__"]
+    with pytest.raises(RuntimeError):
+        with packing({Custom: ("down_proj",)}):
+            assert Custom.__dict__["__setattr__"] is not own
+            raise RuntimeError("load failed")
+    assert Custom.__dict__["__setattr__"] is own
+
+
+def test_low_vram_table_is_assembled_from_its_pieces_in_numerical_order(patched):
+    function = _function(patched.low_vram, "_load_into_ram")
+    writes = []
+
+    class Table:
+        def __setitem__(self, rows: slice, value: str):
+            writes.append((rows.start, rows.stop, value))
+
+    class Owner:
+        def __init__(self):
+            self._parameters = {"weight": None}
+
+    class FakeModel:
+        dtype = "bf16"
+
+        def __init__(self):
+            self.owner = Owner()
+
+        def get_submodule(self, name: str):
+            assert name == "model.layers.1.ple.table"
+            return self.owner
+
+    class Checkpoint:
+        def __init__(self, files: dict[str, tuple[int, ...]]):
+            self.files = files
+
+        def shape(self, key: str) -> tuple[int, ...]:
+            return self.files[key]
+
+        def tensor(self, key: str) -> str:
+            return key
+
+    allocated = []
+
+    def empty(shape, dtype):
+        allocated.append((shape, dtype))
+        return Table()
+
+    load = _run(
+        [function],
+        {
+            "re": __import__("re"), "torch": SimpleNamespace(empty=empty),
+            "Parameter": lambda weights, requires_grad: (weights, requires_grad),
+            "PreTrainedModel": object, "_Checkpoint": object,
+        },
+    )[function.name]
+    name = "model.layers.1.ple.table.weight"
+    prefix = "model.layers.1.ple.table.shard_"
+
+    # Twelve stored pieces, listed the way a sorted index lists them: 0, 1, 10, 11, 2...
+    pieces = {f"{prefix}{number}.weight": (5, 4) for number in sorted(range(12), key=str)}
+    pieces["model.layers.1.ple.table.shard_3.bias"] = (5,)
+    pieces["model.layers.10.ple.table.shard_0.weight"] = (5, 4)
+    model = FakeModel()
+    load(model, name, (60, 4), Checkpoint(pieces))
+    assert allocated == [((60, 4), "bf16")]
+    assert writes == [(5 * n, 5 * n + 5, f"{prefix}{n}.weight") for n in range(12)]
+    weights, requires_grad = model.owner._parameters["weight"]
+    assert isinstance(weights, Table) and requires_grad is False
+
+    # Stored whole under its own name.
+    writes.clear()
+    load(FakeModel(), name, (60, 4), Checkpoint({name: (60, 4)}))
+    assert writes == [(0, 60, name)]
+
+    # A gap in the numbering or a size that does not add up would silently
+    # misalign every row after it.
+    gap = {key: shape for key, shape in pieces.items() if not key.endswith("shard_7.weight")}
+    for files, shape, match in (
+        (gap, (55, 4), "not found"),
+        ({}, (60, 4), "not found"),
+        (pieces, (64, 4), "shape"),
+        (pieces, (60, 8), "shape"),
+    ):
+        with pytest.raises(Exception, match=match):
+            load(FakeModel(), name, shape, Checkpoint(files))
+
+
+def test_low_vram_unplaced_parameters_are_neither_loaded_nor_initialized(patched):
+    function = _function(patched.low_vram, "_constructed_without")
+
+    class Owner:
+        def __init__(self):
+            self._parameters = {"weight": "placeholder"}
+
+    class Base:
+        _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
+
+        def __init__(self, config):
+            self.config = config
+            self.owner = Owner()
+
+        def get_submodule(self, name: str):
+            assert name == "model.table"
+            return self.owner
+
+    class FakeModel(Base):
+        pass
+
+    constructed_without = _run(
+        [function],
+        {
+            "contextmanager": contextlib.contextmanager, "Iterator": collections.abc.Iterator,
+            "Any": Any, "Module": object, "re": __import__("re"),
+        },
+    )[function.name]
+
+    with constructed_without(FakeModel, ("model.table.weight",)):
+        model = FakeModel("config")
+        # Construction itself still ran, then the parameter was taken out.
+        assert model.config == "config"
+        assert model.owner._parameters == {"weight": None}
+        assert model.owner._is_hf_initialized is True
+        # Its checkpoint entries are skipped on purpose, so not reported.
+        assert FakeModel._keys_to_ignore_on_load_unexpected == [r"^mtp\.", r"model\.table\.weight$"]
+    # Nothing of this stays on the class.
+    assert "__init__" not in FakeModel.__dict__
+    assert "_keys_to_ignore_on_load_unexpected" not in FakeModel.__dict__
+    assert FakeModel("config").owner._parameters == {"weight": "placeholder"}
+
+
+def test_low_vram_packed_weights_are_kept_out_of_parameters_and_buffers(patched):
+    pack = _function(patched.low_vram, "_pack")
+    source = ast.unparse(pack)
+    # Parameters would be counted, moved, saved and wrapped by PEFT; buffers
+    # are overwritten with uninitialized memory by Transformers after loading.
+    assert "_parameters.pop(name" in source
+    assert "register_buffer" not in source and "register_parameter" not in source
+    assert "_is_hf_initialized = True" in source
+    assert "register_forward_pre_hook(_unpack)" in source
+    assert "register_forward_hook(_discard, always_call=True)" in source
 
 
 def test_generate_renders_with_thinking_kwargs(patched):

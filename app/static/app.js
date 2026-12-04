@@ -629,7 +629,8 @@ function loadJobSettings(job) {
     else field.value = value === null ? '' : value;
   });
   showView(target.view);
-  // Setting .value fires no events, so the config datalists need a nudge.
+  // Setting .checked or .value fires no events, so what depends on them needs a nudge.
+  syncLowVramMoe();
   target.sides.forEach((side) => detectDatasetConfigs(side));
   form.scrollIntoView({ behavior: 'smooth', block: 'start' });
   toast(t('settingsLoaded'));
@@ -640,7 +641,7 @@ function formPayload(form) {
   ['n_trials', 'n_startup_trials', 'max_response_length', 'batch_size', 'max_batch_size', 'lora_rank'].forEach((key) => { values[key] = Number(values[key]); });
   if (form.elements.offload_outputs_to_cpu) values.offload_outputs_to_cpu = form.elements.offload_outputs_to_cpu.checked;
   values.orthogonalize_direction = form.elements.orthogonalize_direction.checked;
-  ['use_ara', 'use_ara_lora', 'use_piqa', 'eval_follows_direction', 'include_cjk_refusal_markers', 'disable_thinking', 'trust_remote_code']
+  ['use_ara', 'use_ara_lora', 'use_piqa', 'eval_follows_direction', 'include_cjk_refusal_markers', 'disable_thinking', 'trust_remote_code', 'low_vram_moe']
     .forEach((key) => { if (form.elements[key]) values[key] = form.elements[key].checked; });
   if (form.elements.ara_lora_rank) values.ara_lora_rank = Number(form.elements.ara_lora_rank.value);
   if (!values.output_name) delete values.output_name;
@@ -790,6 +791,17 @@ function bindJobForm({ formId, buttonId, quantNoticeId, tokenHelpId }) {
   });
 }
 bindJobForm({ formId: '#jobForm', buttonId: '#submitButton', quantNoticeId: '#quantNotice', tokenHelpId: '#hfTokenHelp' });
+// Heretic refuses to merge a model loaded in low-VRAM MoE mode, so the only
+// export that survives the run is the adapter; take the other choice away.
+function syncLowVramMoe() {
+  const form = $('#jobForm');
+  const enabled = form.elements.low_vram_moe.checked;
+  const exportSelect = form.elements.export_strategy;
+  if (enabled) exportSelect.value = 'adapter';
+  exportSelect.querySelector('option[value="merge"]').disabled = enabled;
+}
+$('#lowVramMoe').addEventListener('change', syncLowVramMoe);
+syncLowVramMoe();
 bindJobForm({ formId: '#araJobForm', buttonId: '#araSubmitButton', quantNoticeId: '#araQuantNotice', tokenHelpId: '#araHfTokenHelp' });
 // The ARA LoRA rank only applies while ARA LoRA mode is active, which itself
 // requires ARA to be enabled.

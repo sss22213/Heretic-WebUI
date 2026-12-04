@@ -97,6 +97,7 @@ Only one GPU-intensive Heretic job is allowed at a time. Jobs continue running a
 ### Important options
 
 - `bnb_4bit`: reduces VRAM usage during loading and analysis. A merged export can still require significant system RAM.
+- `Low-VRAM MoE mode`: for the Qwen4 family on a single GPU. Routed experts are held in 4 bits on the GPU and the model's n-gram lookup table (about 42 GB for Qwen4-35B-A3B) in system RAM, so the model needs roughly 20–25 GB of VRAM instead of about 70 GB. It can be combined with either load quantization, requires the `adapter` export, and is only available for regular (master channel) jobs.
 - `Trials`: the number of Optuna optimization trials. The upstream default is 200.
 - `Batch size = 0`: lets Heretic determine an appropriate batch size automatically.
 
@@ -246,6 +247,7 @@ The WebUI's changes to Heretic are maintained as patches under `patches/heretic/
 | `0002-evaluate-without-thinking.patch` | Adds the `disable_thinking` setting, which renders chat templates with `enable_thinking=False` for direction extraction, evaluation, and the chain-of-thought response prefix check. |
 | `0003-keep-invocation-automation-keys.patch` | When a job continues from an existing checkpoint (for example to re-export a different Pareto-front trial), keeps this run's `trial_index`, `checkpoint_action`, `model_action`, `export_strategy`, and `max_shard_size` instead of the values stored in the checkpoint. |
 | `0004-trust-remote-code-setting.patch` | Adds the `trust_remote_code` setting that Heretic 2.x dropped in favour of an interactive prompt, which a job without a terminal cannot answer. When the job form's "Trust the model repo's custom code" option is on, the tokenizer, processor, and model loads run the repository's custom code; the setting is never stored with a checkpoint or `reproduce.json`. |
+| `0005-low-vram-moe-loading.patch` | Adds the `low_vram_moe` setting for MoE models whose routed experts are fused 3-D tensors (the Qwen4 family). bitsandbytes cannot quantize those, so such a model needs far more VRAM than a consumer GPU has. With the setting on, the experts are packed to 4 bits as they load and unpacked for each forward pass, and parameters the model excludes from device placement (Qwen4's per-layer n-gram table) stay in system RAM. Heretic refuses to merge a model loaded this way; export an adapter instead. |
 
 The patches target Heretic 2.x (upstream `a14b8543537b50ce8db4db7eaae4eb295d5d5142`) and do not apply to older commits. An update is considered successful only after every patch has been applied or detected as already included upstream. An incompatible patch causes candidate-slot validation to fail without affecting the active slot. When the patch files change, new jobs are refused until the active slot has been updated with the current patches.
 

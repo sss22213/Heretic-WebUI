@@ -291,6 +291,30 @@ def test_trust_remote_code_is_opt_in_on_both_channels():
         assert parsed["trust_remote_code"] is True
 
 
+def test_low_vram_moe_is_opt_in_and_master_only():
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m"), Path("/tmp/o"), "abc123"))
+    assert "low_vram_moe" not in parsed
+    request = JobRequest(model="org/m", low_vram_moe=True, export_strategy="adapter")
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    # A top-level Heretic setting, not one of the modifier's.
+    assert parsed["low_vram_moe"] is True
+    assert "low_vram_moe" not in parsed["modifier"]["Abliteration"]
+    # Either load quantization works with it; it only concerns the experts.
+    JobRequest(model="org/m", low_vram_moe=True, export_strategy="adapter", quantization="bnb_4bit")
+
+    # Heretic cannot merge the packed model, which would only show after the run.
+    with pytest.raises(ValidationError, match="LoRA adapter"):
+        JobRequest(model="org/m", low_vram_moe=True)
+    with pytest.raises(ValidationError, match="LoRA adapter"):
+        JobRequest(model="org/m", low_vram_moe=True, export_strategy="merge")
+    # The ara branch has no such loader and its Settings reject unknown keys.
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(
+            model="org/m", heretic_channel="ara", low_vram_moe=True,
+            use_ara_lora=True, export_strategy="adapter",
+        )
+
+
 # The tail of a real job log: rich wraps the message at the terminal width.
 CUSTOM_CODE_LOG = """\
 ValueError: The repository Qwen/Qwen4-35B-A3B contains custom code which must be
@@ -437,7 +461,7 @@ def test_decode_prefix_escapes_keeps_unknown_sequences():
     "form_id,channel_only",
     [
         ("jobForm", {"ara_lora_rank", "use_ara", "use_ara_lora", "use_piqa"}),
-        ("araJobForm", {"offload_outputs_to_cpu"}),
+        ("araJobForm", {"offload_outputs_to_cpu", "low_vram_moe"}),
     ],
 )
 def test_job_forms_only_name_real_request_fields(form_id: str, channel_only: set[str]):
