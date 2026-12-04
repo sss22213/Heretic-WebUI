@@ -114,6 +114,7 @@ docker compose up --build -d
 | `0001-gemma4-offload-save.patch` | 合併匯出 offload 到 CPU 或磁碟的 Gemma 4 Unified 模型時，改用目前 Transformers 的格式儲存，避免匯出時查找失敗。 |
 | `0002-evaluate-without-thinking.patch` | 新增 `disable_thinking` 設定：擷取方向、評分，以及自動偵測 Chain-of-Thought response prefix 時，都以 `enable_thinking=False` 套用 chat template。 |
 | `0003-keep-invocation-automation-keys.patch` | 從既有 checkpoint 繼續時（例如重新匯出 Pareto front 上的其他 trial），`trial_index`、`checkpoint_action`、`model_action`、`export_strategy`、`max_shard_size` 以這次執行的值為準，不會被 checkpoint 內存的值蓋掉。 |
+| `0004-trust-remote-code-setting.patch` | 補回 Heretic 2.x 拿掉的 `trust_remote_code` 設定（2.x 改成在終端機互動詢問，沒有終端機的任務無法回答）。任務表單開啟「信任模型 repo 的自訂程式碼」時，tokenizer、processor 與模型載入都會執行 repo 內附的程式碼；此設定不會存進 checkpoint 或 `reproduce.json`。 |
 
 這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 

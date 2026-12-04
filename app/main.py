@@ -25,6 +25,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from huggingface_hub import try_to_load_from_cache
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .eval_manager import (
@@ -257,6 +258,11 @@ class JobRequest(BaseModel):
     bad_eval_split: str = Field(default="train[400:500]", min_length=1, max_length=100)
     include_cjk_refusal_markers: bool = True
     disable_thinking: bool = True
+    # Runs the custom code a model repository ships (a tokenizer or model class
+    # loaded through auto_map) inside the job process. Transformers asks for
+    # this on the terminal, which a job has none of, so the consent has to be
+    # given here; it is per job and off unless the user ticks it.
+    trust_remote_code: bool = False
     # Kept in escaped single-line form (backslash-n, not a real newline) because
     # HTML text inputs strip literal newlines; decoded when rendering the config.
     response_prefix: str | None = Field(default=None, max_length=200)
@@ -667,6 +673,99 @@ def parse_trial_log(log_text: str) -> dict:
     return {"completed": len(trials), "total": total, "front": front}
 
 
+# How much of a failed job's log is searched for a known cause. Heretic's rich
+# traceback for a load failure runs to a few kilobytes.
+FAILURE_LOG_TAIL_BYTES = 16384
+
+
+# Config files in which a model repository can map Transformers' Auto classes
+# to code it ships itself ("auto_map"), which Transformers only runs with consent.
+CUSTOM_CODE_CONFIG_FILES = ("tokenizer_config.json", "processor_config.json", "config.json")
+# The source line rich shows for Heretic's frame when the tokenizer, processor
+# or model fails to load.
+MODEL_LOADING_FRAME = "model = Model(settings)"
+TRUST_HINT_ACTION = (
+    "請先到 Hugging Face 檢視該 repo 的程式碼，再用「載入設定」帶入此任務、"
+    "勾選「信任模型 repo 的自訂程式碼」後建立新任務（重試會沿用原設定，無法通過）。"
+)
+
+
+def declared_custom_code(model: str) -> list[str]:
+    """Classes that a model's config files map to code shipped in its repository.
+
+    Reads the model directory, or what a job has already downloaded into the
+    Hugging Face cache, so it never goes to the network; an empty list means
+    the files that are there declare none.
+    """
+    references: list[str] = []
+    for filename in CUSTOM_CODE_CONFIG_FILES:
+        if os.path.isdir(model):
+            path = os.path.join(model, filename)
+        else:
+            try:
+                path = try_to_load_from_cache(model, filename)
+            except (ValueError, OSError):
+                # Not a repository ID.
+                path = None
+        # A file the repository is known not to have comes back as a sentinel.
+        if not isinstance(path, str):
+            continue
+        try:
+            auto_map = json.loads(Path(path).read_text(encoding="utf-8")).get("auto_map")
+        except (OSError, ValueError, AttributeError):
+            continue
+        values = auto_map.values() if isinstance(auto_map, dict) else [auto_map]
+        for value in values:
+            # One class, or a (slow, fast) pair in which either may be missing.
+            for reference in value if isinstance(value, (list, tuple)) else [value]:
+                if isinstance(reference, str) and reference not in references:
+                    references.append(reference)
+    return references
+
+
+def failure_hint(log_tail: str, request: dict) -> str | None:
+    """Explain a failed job whose log shows a cause the user can act on.
+
+    Rich wraps the log at the terminal width, so phrases are matched with the
+    whitespace collapsed.
+    """
+    text = " ".join(log_tail.split())
+    trusted = bool(request.get("trust_remote_code"))
+    if not trusted and "`trust_remote_code=True`" in text:
+        return (
+            "此模型的 repo 內含自訂程式碼（例如 tokenizer），Transformers 需要明確同意才會執行。"
+            + TRUST_HINT_ACTION
+        )
+    if "does not recognize this architecture" in text:
+        return (
+            "image 內的 Transformers 不認得這個模型架構，通常是版本太舊；"
+            "需要以支援此架構的 Transformers 重建 image 後再建立任務。"
+        )
+    if not trusted and MODEL_LOADING_FRAME in text:
+        # Transformers does not always ask: for a model type it has its own
+        # tokenizer for, it skips the repository's class without a word and
+        # then fails on files only that class can read, so the error never
+        # mentions custom code. What the repository declares is the evidence.
+        declared = declared_custom_code(str(request.get("model") or ""))
+        if declared:
+            return (
+                f"此模型的 repo 宣告了自訂程式碼（{'、'.join(declared)}），但這個任務沒有開啟"
+                "「信任模型 repo 的自訂程式碼」。Transformers 這時會改用內建類別，"
+                "常因讀不到對應的檔案而在載入階段失敗。" + TRUST_HINT_ACTION
+            )
+    return None
+
+
+def read_log_tail(log_path: Path, limit: int = FAILURE_LOG_TAIL_BYTES) -> str:
+    try:
+        with log_path.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - limit))
+            return log.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def render_config(request: JobRequest, output_directory: Path, job_id: str) -> str:
     # The two channels read different layouts: master runs Heretic 2.x, which
     # takes classic abliteration through the [modifier.Abliteration] plugin
@@ -704,6 +803,11 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
         "system_prompt": request.system_prompt,
         "disable_thinking": request.disable_thinking,
     }
+    if request.trust_remote_code:
+        # Only written when given: the ara branch has the setting natively and
+        # master gets it from the managed 0004 patch, and both keep asking on
+        # the terminal (and fail without one) while it is absent.
+        values["trust_remote_code"] = True
     if request.response_prefix:
         # A configured prefix makes heretic skip its auto-detection entirely;
         # on the ara channel the setting exists via the managed 0003 patch.
@@ -1139,6 +1243,12 @@ class JobManager:
                         job.error = "Heretic 雖正常結束，但未產生完整的模型權重，請重試任務。"
                     elif exit_code != 0:
                         job.error = f"Heretic 結束碼：{exit_code}"
+                        hint = failure_hint(read_log_tail(log_path), job.request)
+                        if hint:
+                            # The job page shows the log, not job.error.
+                            job.error = f"{job.error}。{hint}"
+                            with log_path.open("a", encoding="utf-8") as log:
+                                log.write(f"\n--- WebUI 提示：{hint} ---\n")
                     expected_trial = job.request.get("reexport_trial_number")
                     if job.status == "completed" and expected_trial and not self._log_confirms_trial(
                         log_path,

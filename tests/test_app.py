@@ -272,6 +272,160 @@ def test_response_prefix_defaults_to_auto_detection():
         JobRequest(model="org/m", response_prefix="literal\nnewline")
 
 
+def test_trust_remote_code_is_opt_in_on_both_channels():
+    for channel in ("master", "ara"):
+        # Absent by default, so heretic keeps refusing a repository's custom
+        # code until the user has agreed to it for this job.
+        parsed = tomllib.loads(
+            render_config(
+                JobRequest(model="org/m", heretic_channel=channel), Path("/tmp/o"), "abc123"
+            )
+        )
+        assert "trust_remote_code" not in parsed
+        parsed = tomllib.loads(
+            render_config(
+                JobRequest(model="org/m", heretic_channel=channel, trust_remote_code=True),
+                Path("/tmp/o"), "abc123",
+            )
+        )
+        assert parsed["trust_remote_code"] is True
+
+
+# The tail of a real job log: rich wraps the message at the terminal width.
+CUSTOM_CODE_LOG = """\
+ValueError: The repository Qwen/Qwen4-35B-A3B contains custom code which must be
+executed to correctly load the model. You can inspect the repository content at
+https://hf.co/Qwen/Qwen4-35B-A3B .
+ You can inspect the repository content at https://hf.co/Qwen/Qwen4-35B-A3B.
+Please pass the argument `trust_remote_code=True` to allow custom code to be
+run.
+"""
+
+
+def test_failure_hint_explains_refused_custom_code():
+    from app.main import failure_hint
+
+    hint = failure_hint(CUSTOM_CODE_LOG, {"trust_remote_code": False})
+    assert hint and "信任模型 repo 的自訂程式碼" in hint
+    # Jobs created before the option existed have no key at all.
+    assert failure_hint(CUSTOM_CODE_LOG, {})
+    # With consent given the same text has another cause; don't misdirect.
+    assert failure_hint(CUSTOM_CODE_LOG, {"trust_remote_code": True}) is None
+    assert failure_hint("torch.OutOfMemoryError: CUDA out of memory.", {}) is None
+
+
+def test_failure_hint_explains_unknown_architecture():
+    from app.main import failure_hint
+
+    log = (
+        "ValueError: The checkpoint you are trying to load has model type `qwen4_moe` but\n"
+        "Transformers does not recognize this\narchitecture. This could be because of an issue"
+    )
+    hint = failure_hint(log, {"trust_remote_code": True})
+    assert hint and "Transformers" in hint
+
+
+# Transformers 5.26 on a model type it has a tokenizer of its own for: the
+# repository's class is skipped without asking, and the built-in one then
+# fails on the files it expects, so nothing in the log mentions custom code.
+SILENT_FALLBACK_LOG = """\
+│ /data/heretic_slots/A/src/heretic/main.py:429 in run                         │
+│                                                                              │
+│    426 │   │   │   backend = JournalFileBackend(study_checkpoint_file, lock_ │
+│    427 │   │   │   storage = JournalStorage(backend)                         │
+│    428 │                                                                     │
+│ ❱  429 │   model = Model(settings)                                           │
+│    430 │   print()                                                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ValueError: Couldn't instantiate the backend tokenizer from one of:
+(1) a `tokenizers` library serialization file,
+(2) a slow tokenizer instance to convert or
+(3) an equivalent slow tokenizer class to instantiate and convert.
+You need to have sentencepiece or tiktoken installed to convert a slow tokenizer
+to a fast one.
+"""
+
+
+def _model_dir_declaring_custom_code(tmp_path: Path) -> Path:
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "tokenizer_config.json").write_text(
+        json.dumps({"auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}})
+    )
+    (model / "processor_config.json").write_text(
+        json.dumps({"auto_map": {"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}})
+    )
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    return model
+
+
+def test_declared_custom_code_reads_auto_maps(tmp_path: Path, monkeypatch):
+    import app.main as main_module
+
+    model = _model_dir_declaring_custom_code(tmp_path)
+    assert main_module.declared_custom_code(str(model)) == [
+        "tokenization_qwen4.Qwen4Tokenizer",
+        "processing_qwen4.Qwen4VLProcessor",
+    ]
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    (plain / "tokenizer_config.json").write_text("not json")
+    assert main_module.declared_custom_code(str(plain)) == []
+    # Neither a directory nor a repository ID.
+    assert main_module.declared_custom_code("") == []
+    assert main_module.declared_custom_code(str(tmp_path / "missing dir")) == []
+
+    # A repository ID is answered from the Hugging Face cache only. The older
+    # tokenizer_config layout lists the pair directly, and a file the
+    # repository is known not to have comes back as a non-path sentinel.
+    legacy = tmp_path / "legacy_tokenizer_config.json"
+    legacy.write_text(json.dumps({"auto_map": ["tokenization_x.XTokenizer", None]}))
+    asked = []
+
+    def fake_cache(repo_id, filename):
+        asked.append((repo_id, filename))
+        return {"tokenizer_config.json": str(legacy), "processor_config.json": object()}.get(filename)
+
+    monkeypatch.setattr(main_module, "try_to_load_from_cache", fake_cache)
+    assert main_module.declared_custom_code("org/model") == ["tokenization_x.XTokenizer"]
+    assert asked == [
+        ("org/model", name) for name in main_module.CUSTOM_CODE_CONFIG_FILES
+    ]
+
+
+def test_failure_hint_explains_silently_skipped_custom_code(tmp_path: Path):
+    from app.main import failure_hint
+
+    model = str(_model_dir_declaring_custom_code(tmp_path))
+    hint = failure_hint(SILENT_FALLBACK_LOG, {"model": model, "trust_remote_code": False})
+    assert hint and "信任模型 repo 的自訂程式碼" in hint
+    # Naming what the repository declares tells the user what they would run.
+    assert "tokenization_qwen4.Qwen4Tokenizer" in hint
+    # Consent was given, so the load failed for some other reason.
+    assert failure_hint(SILENT_FALLBACK_LOG, {"model": model, "trust_remote_code": True}) is None
+    # A repository without custom code that fails to load is not this problem.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "Qwen2Tokenizer"}))
+    assert failure_hint(SILENT_FALLBACK_LOG, {"model": str(plain)}) is None
+    # Nor is a failure after the model has loaded.
+    later = "torch.OutOfMemoryError: CUDA out of memory."
+    assert failure_hint(later, {"model": model, "trust_remote_code": False}) is None
+
+
+def test_read_log_tail_reads_only_the_end(tmp_path: Path):
+    from app.main import read_log_tail
+
+    log = tmp_path / "run.log"
+    log.write_bytes(b"a" * 100 + "結尾".encode("utf-8"))
+    assert read_log_tail(log, limit=6) == "結尾"
+    # A cut through a multi-byte character must not raise.
+    assert read_log_tail(log, limit=5).endswith("尾")
+    assert read_log_tail(tmp_path / "missing.log") == ""
+
+
 def test_decode_prefix_escapes_keeps_unknown_sequences():
     assert decode_prefix_escapes(r"\n\t\r") == "\n\t\r"
     assert decode_prefix_escapes(r"\\n") == r"\n"
@@ -2940,6 +3094,59 @@ def test_reexport_jobs_queue_and_start_sequentially(tmp_path: Path, monkeypatch)
     manager._start_next_queued()
     time.sleep(0.2)
     assert ran == [created[0].id, created[1].id]
+
+
+def test_failed_job_log_explains_refused_custom_code(tmp_path: Path, monkeypatch):
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(main_module, "OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    (tmp_path / "jobs").mkdir()
+
+    class FakeVersionManager:
+        def runtime_info(self, slot=None):
+            return {
+                "slot": "A", "commit": "deadbeef", "path": str(tmp_path),
+                "patches_signature": "sig",
+            }
+
+        def expected_patches_signature(self):
+            return "sig"
+
+    monkeypatch.setattr(
+        main_module, "heretic_version_managers",
+        {"master": FakeVersionManager(), "ara": FakeVersionManager()},
+    )
+    launches = []
+
+    class FakeProcess:
+        pid = 4242
+
+        def __init__(self, command, **kwargs):
+            launches.append(kwargs)
+            kwargs["stdout"].write(CUSTOM_CODE_LOG.encode("utf-8"))
+
+        def wait(self):
+            return 1
+
+    monkeypatch.setattr(main_module.subprocess, "Popen", FakeProcess)
+
+    manager = main_module.JobManager()
+    job = manager.create(main_module.JobRequest(model="org/model"))
+    for _ in range(100):
+        if job.status in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+
+    assert job.status == "failed"
+    # Heretic gets no terminal, which is why the consent has to be a setting.
+    assert launches[0]["stdin"] == main_module.subprocess.DEVNULL
+    # The job page shows the log, so the explanation has to land there.
+    log = (tmp_path / "jobs" / job.id / "run.log").read_text(encoding="utf-8")
+    assert "WebUI 提示" in log and "信任模型 repo 的自訂程式碼" in log
+    assert "信任模型 repo 的自訂程式碼" in job.error
+    assert job.log_size == (tmp_path / "jobs" / job.id / "run.log").stat().st_size
 
 
 def test_log_confirms_trial_snapshot_requirement(tmp_path: Path):

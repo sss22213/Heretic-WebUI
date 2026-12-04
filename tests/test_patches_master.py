@@ -157,6 +157,99 @@ def test_disable_thinking_setting_defaults_to_off(patched):
     assert isinstance(defaults[0], ast.Constant) and defaults[0].value is False
 
 
+def _settings_field(patched, name: str) -> ast.AnnAssign:
+    fields = [
+        node for node in _class(patched.config, "Settings").body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == name
+    ]
+    assert len(fields) == 1, f"setting {name} not found"
+    return fields[0]
+
+
+def _keyword(call: ast.Call, name: str) -> ast.expr:
+    values = [keyword.value for keyword in call.keywords if keyword.arg == name]
+    assert len(values) == 1, f"keyword {name} not found"
+    return values[0]
+
+
+def test_trust_remote_code_setting_is_opt_in_and_never_stored(patched):
+    field = _settings_field(patched, "trust_remote_code")
+    assert isinstance(field.annotation, ast.Name) and field.annotation.id == "bool"
+    assert isinstance(field.value, ast.Call)
+    default = _keyword(field.value, "default")
+    assert isinstance(default, ast.Constant) and default.value is False
+    # Excluded settings are left out of stored studies and reproduce.json and
+    # are taken from the current invocation, so consent cannot be inherited.
+    exclude = _keyword(field.value, "exclude")
+    assert isinstance(exclude, ast.Constant) and exclude.value is True
+
+
+def test_trust_setting_reaches_every_load_in_model_init(patched):
+    init = _method(_class(patched.model, "Model"), "__init__")
+
+    def assigns_trusted_models(statement: ast.stmt) -> bool:
+        return isinstance(statement, ast.Assign) and any(
+            _is_attribute(target, "self", "trusted_models")
+            for target in statement.targets
+        )
+
+    def is_trust_guard(statement: ast.stmt) -> bool:
+        return isinstance(statement, ast.If) and _is_attribute(
+            statement.test, "settings", "trust_remote_code"
+        )
+
+    def loads(statement: ast.stmt, owner: str) -> list[ast.Call]:
+        return [
+            call for call in ast.walk(statement)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "from_pretrained"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == owner
+        ]
+
+    # The set is created exactly once (a later reset would drop the consent)
+    # and seeded from the setting before the first load, which is the
+    # tokenizer: that is where a repository's custom code first runs.
+    created = [index for index, s in enumerate(init.body) if assigns_trusted_models(s)]
+    guards = [index for index, s in enumerate(init.body) if is_trust_guard(s)]
+    tokenizer = [index for index, s in enumerate(init.body) if loads(s, "AutoTokenizer")]
+    assert len(created) == 1 and len(guards) == 1 and len(tokenizer) == 1
+    assert created[0] < guards[0] < tokenizer[0]
+
+    trusted: set[str] = set()
+    for value in (False, True):
+        owner = SimpleNamespace(trusted_models=trusted)
+        _run(
+            [init.body[guards[0]]],
+            {
+                "self": owner,
+                "settings": SimpleNamespace(model="org/model", trust_remote_code=value),
+            },
+        )
+        assert trusted == ({"org/model"} if value else set())
+
+    # Tokenizer and processor take the same consent the model loads use;
+    # without it they still pass None, which keeps the interactive prompt.
+    calls = [
+        call for statement in init.body
+        for owner in ("AutoTokenizer", "AutoProcessor")
+        for call in loads(statement, owner)
+    ]
+    assert len(calls) == 2
+    for call in calls:
+        expression = ast.Expression(body=copy.deepcopy(_keyword(call, "trust_remote_code")))
+        code = compile(ast.fix_missing_locations(expression), "<patched>", "eval")
+        for members, expected in (({"org/model"}, True), (set(), None)):
+            namespace = {
+                "self": SimpleNamespace(trusted_models=members),
+                "settings": SimpleNamespace(model="org/model"),
+            }
+            assert eval(code, namespace) is expected
+
+
 def test_generate_renders_with_thinking_kwargs(patched):
     model = _class(patched.model, "Model")
 

@@ -1,0 +1,69 @@
+diff --git a/src/heretic/config.py b/src/heretic/config.py
+index 737a8bd..71f82fe 100644
+--- a/src/heretic/config.py
++++ b/src/heretic/config.py
+@@ -208,6 +208,19 @@ class Settings(BaseSettings):
+         description="Hugging Face commit hash of the model.",
+     )
+ 
++    trust_remote_code: bool = Field(
++        default=False,
++        description=(
++            "Whether to run the custom code that the model repository ships (such as "
++            "its tokenizer) without asking. Transformers otherwise asks on the terminal, "
++            "which a run without one cannot answer. Only enable this for repositories "
++            "whose code you have inspected."
++        ),
++        # Consent covers this invocation only: it must come neither from the
++        # settings stored with a study nor from somebody else's reproduce.json.
++        exclude=True,
++    )
++
+     evaluate_model: str | None = Field(
+         default=None,
+         description=(
+diff --git a/src/heretic/model.py b/src/heretic/model.py
+index 562a8fc..f503b75 100644
+--- a/src/heretic/model.py
++++ b/src/heretic/model.py
+@@ -152,12 +152,21 @@ class Model:
+         print()
+         print(f"Loading model [bold]{settings.model}[/]...")
+ 
++        # Consent given up front in the settings stands in for answering the
++        # prompt Transformers shows for repositories that ship custom code.
++        self.trusted_models = set()
++        if settings.trust_remote_code:
++            self.trusted_models.add(settings.model)
++
+         # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
+         # according to the documentation.
+         self.tokenizer = cast(
+             PreTrainedTokenizerBase,
+             AutoTokenizer.from_pretrained(
+                 settings.model,
++                trust_remote_code=True
++                if settings.model in self.trusted_models
++                else None,
+                 **self.revision_kwargs,
+             ),
+         )
+@@ -167,6 +176,9 @@ class Model:
+         if get_model_class(settings.model) == AutoModelForImageTextToText:
+             self.processor = AutoProcessor.from_pretrained(
+                 settings.model,
++                trust_remote_code=True
++                if settings.model in self.trusted_models
++                else None,
+                 **self.revision_kwargs,
+             )
+ 
+@@ -191,8 +203,6 @@ class Model:
+             else None
+         )
+ 
+-        self.trusted_models = set()
+-
+         for dtype in settings.dtypes:
+             print(f"* Trying dtype [bold]{dtype}[/]...")
+ 
