@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import math
 import os
@@ -2186,6 +2187,138 @@ def test_lora_merge_publishes_output_atomically(tmp_path: Path, monkeypatch):
     assert (outputs / "merged-out" / "model.safetensors").read_bytes() == b"merged"
     assert not (outputs / f".merge-{task.id}").exists()
     assert "合併完成" in (data / "lora_tasks" / task.id / "run.log").read_text(encoding="utf-8")
+
+
+def _write_safetensors(path: Path, tensors: dict[str, list[int]], metadata: dict | None = None) -> None:
+    """A valid Safetensors file with zeroed float32 tensors of the given shapes."""
+    header: dict = {}
+    offset = 0
+    for name, shape in tensors.items():
+        size = 4 * math.prod(shape)
+        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    if metadata is not None:
+        header["__metadata__"] = metadata
+    blob = json.dumps(header).encode("utf-8")
+    path.write_bytes(len(blob).to_bytes(8, "little") + blob + bytes(offset))
+
+
+def test_patch_merge_plans_only_named_linear_updates(tmp_path: Path):
+    base = tmp_path / "base"
+    base.mkdir()
+    _write_safetensors(
+        base / "model-00001-of-00002.safetensors",
+        {"model.layers.0.attn.o_proj.weight": [8, 6], "model.embed.weight": [10, 6]},
+        metadata={"format": "pt"},
+    )
+    _write_safetensors(
+        base / "model-00002-of-00002.safetensors",
+        {"model.layers.1.mlp.down_proj.weight": [6, 4], "model.layers.1.mlp.experts.down_proj": [2, 6, 4]},
+    )
+    header = lora_merge.read_safetensors_header(base / "model-00001-of-00002.safetensors")
+    assert set(header) == {"model.layers.0.attn.o_proj.weight", "model.embed.weight"}
+
+    # Without an index the weight files themselves say what they hold.
+    files = lora_merge.base_tensor_files(base)
+    assert files["model.layers.1.mlp.down_proj.weight"].name == "model-00002-of-00002.safetensors"
+    # With one, it is authoritative (and saves reading every header).
+    (base / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {name: path.name for name, path in files.items()}})
+    )
+    assert lora_merge.base_tensor_files(base) == files
+
+    prefix = "base_model.model."
+    adapter = {
+        f"{prefix}model.layers.0.attn.o_proj.lora_A.weight": [3, 6],
+        f"{prefix}model.layers.0.attn.o_proj.lora_B.weight": [8, 3],
+        f"{prefix}model.layers.1.mlp.down_proj.lora_A.weight": [3, 4],
+        f"{prefix}model.layers.1.mlp.down_proj.lora_B.weight": [6, 3],
+    }
+    plan = lora_merge.plan_patches(adapter, files)
+    assert {path.name: sorted(targets) for path, targets in plan.items()} == {
+        "model-00001-of-00002.safetensors": ["model.layers.0.attn.o_proj.weight"],
+        "model-00002-of-00002.safetensors": ["model.layers.1.mlp.down_proj.weight"],
+    }
+    a_key, b_key = plan[base / "model-00001-of-00002.safetensors"]["model.layers.0.attn.o_proj.weight"]
+    assert a_key.endswith("lora_A.weight") and b_key.endswith("lora_B.weight")
+
+    def planning_fails(changes: dict, match: str) -> None:
+        shapes = {**adapter, **changes}
+        shapes = {key: value for key, value in shapes.items() if value is not None}
+        with pytest.raises(lora_merge.PatchUnsupported, match=match):
+            lora_merge.plan_patches(shapes, files)
+
+    # Anything that is not W + B @ A on a stored tensor needs the loaded model.
+    planning_fails({f"{prefix}model.embed.lora_embedding_A": [3, 10]}, "以外的權重")
+    planning_fails({f"{prefix}model.layers.0.attn.o_proj.lora_B.weight": None}, "缺少")
+    planning_fails(
+        {f"{prefix}model.missing.lora_A.weight": [3, 6], f"{prefix}model.missing.lora_B.weight": [8, 3]},
+        "找不到 model.missing.weight",
+    )
+    planning_fails({f"{prefix}model.layers.0.attn.o_proj.lora_B.weight": [8, 2]}, "rank")
+    # A transposed or differently sized weight would be silently corrupted.
+    planning_fails(
+        {
+            f"{prefix}model.layers.0.attn.o_proj.lora_A.weight": [3, 8],
+            f"{prefix}model.layers.0.attn.o_proj.lora_B.weight": [6, 3],
+        },
+        "形狀",
+    )
+
+
+def test_patch_merge_refuses_adapter_features_it_cannot_apply():
+    plain = SimpleNamespace(
+        use_dora=False, fan_in_fan_out=False, lora_bias=False, modules_to_save=None,
+        alpha_pattern={}, layer_replication=None, rank_pattern={"o_proj": 4},
+    )
+    # A rank_pattern is fine: the rank is read off each pair of factors.
+    lora_merge.check_patchable(plain)
+    for feature, value in (
+        ("use_dora", True), ("fan_in_fan_out", True), ("lora_bias", True),
+        ("modules_to_save", ["lm_head"]), ("alpha_pattern", {"o_proj": 8}),
+    ):
+        config = SimpleNamespace(**{**vars(plain), feature: value})
+        with pytest.raises(lora_merge.PatchUnsupported):
+            lora_merge.check_patchable(config)
+
+
+def test_merge_patches_weight_files_only_when_the_model_cannot_be_loaded(tmp_path: Path, monkeypatch):
+    base = tmp_path / "base"
+    base.mkdir()
+    _write_safetensors(base / "model.safetensors", {"w": [1000, 250]})
+    weights = (base / "model.safetensors").stat().st_size
+
+    monkeypatch.setattr(lora_merge, "available_memory", lambda: weights * 10)
+    assert lora_merge.choose_strategy(base) == "load"
+    # Loading needs the weights in RAM with room to spare.
+    monkeypatch.setattr(lora_merge, "available_memory", lambda: weights)
+    assert lora_merge.choose_strategy(base) == "patch"
+    # Not knowing keeps the long-standing behaviour.
+    monkeypatch.setattr(lora_merge, "available_memory", lambda: None)
+    assert lora_merge.choose_strategy(base) == "load"
+
+    calls = []
+    monkeypatch.setattr(lora_merge, "patch_merge", lambda *args: calls.append(("patch", args)))
+    monkeypatch.setattr(lora_merge, "load_merge", lambda *args: calls.append(("load", args)))
+    monkeypatch.setattr(lora_merge, "choose_strategy", lambda base: "patch")
+    arguments = (base, tmp_path / "adapter", tmp_path / "out", 1.5)
+    lora_merge.merge(*arguments)
+    lora_merge.merge(*arguments, strategy="load")
+    lora_merge.merge(*arguments, strategy="patch")
+    assert calls == [("patch", arguments), ("load", arguments), ("patch", arguments)]
+
+    # The CLI leaves the choice to the merge unless told otherwise.
+    seen = {}
+    monkeypatch.setattr(
+        lora_merge, "merge", lambda *args, **options: seen.update(args=args, options=options)
+    )
+    monkeypatch.setattr(sys, "argv", ["lora_merge", "--base", "/b", "--adapter", "/a", "--output", "/o"])
+    assert lora_merge.main() == 0 and seen["options"] == {}
+    monkeypatch.setattr(
+        sys, "argv",
+        ["lora_merge", "--base", "/b", "--adapter", "/a", "--output", "/o", "--strategy", "patch"],
+    )
+    assert lora_merge.main() == 0 and seen["options"] == {"strategy": "patch"}
 
 
 def test_inspect_adapter_reports_rank_and_alpha(tmp_path: Path):

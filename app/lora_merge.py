@@ -4,6 +4,10 @@
 Runs as a subprocess (`python -u -m app.lora_merge`) so the heavy
 torch/transformers/peft imports and the multi-GB weight load never happen
 inside the web worker process.
+
+Two ways to merge: loading the whole base model and letting PEFT merge it,
+or, for base models too large for RAM, rewriting just the stored tensors the
+adapter changes.
 """
 
 from __future__ import annotations
@@ -11,9 +15,21 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import sys
 from pathlib import Path
+
+# The share of available RAM a base model's weights may take for the merge to
+# load the whole model; beyond it only patching the weight files can work.
+LOAD_MERGE_RAM_FRACTION = 0.9
+# How PEFT names the two factors of a LoRA update on a linear module.
+LORA_KEY = re.compile(r"^base_model\.model\.(?P<module>.+)\.lora_(?P<side>[AB])\.weight$")
+INDEX_FILE = "model.safetensors.index.json"
+
+
+class PatchUnsupported(Exception):
+    """The adapter cannot be merged by rewriting weight files alone."""
 
 
 def auxiliary_files(base: Path, output: Path) -> list[Path]:
@@ -105,7 +121,170 @@ def load_base_model(base: Path):
     raise RuntimeError(f"無法載入基底模型：{last_error}")
 
 
-def merge(base: Path, adapter: Path, output: Path, lora_alpha: float | None = None) -> None:
+def read_safetensors_header(path: Path) -> dict:
+    """Tensor names, shapes and dtypes of a Safetensors file, without its data."""
+    with path.open("rb") as file:
+        size = int.from_bytes(file.read(8), "little")
+        header = json.loads(file.read(size))
+    header.pop("__metadata__", None)
+    return header
+
+
+def weight_files(base: Path) -> list[Path]:
+    return sorted(path for path in base.glob("*.safetensors") if path.is_file())
+
+
+def base_tensor_files(base: Path) -> dict[str, Path]:
+    """Which weight file of the base model holds each tensor."""
+    index = base / INDEX_FILE
+    if index.is_file():
+        weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        return {name: base / filename for name, filename in weight_map.items()}
+    return {
+        name: path for path in weight_files(base) for name in read_safetensors_header(path)
+    }
+
+
+def plan_patches(
+    adapter_shapes: dict[str, list[int]], tensor_files: dict[str, Path]
+) -> dict[Path, dict[str, tuple[str, str]]]:
+    """Map each weight file to the tensors in it that the adapter changes.
+
+    Every entry is `tensor name -> (lora_A key, lora_B key)`. A LoRA update on
+    a linear module is the only thing that can be applied to a stored tensor
+    by name; anything else in the adapter needs the model to be loaded.
+    """
+    factors: dict[str, dict[str, str]] = {}
+    for key in adapter_shapes:
+        match = LORA_KEY.match(key)
+        if match is None:
+            raise PatchUnsupported(f"adapter 含有線性層 LoRA 以外的權重：{key}")
+        factors.setdefault(match["module"], {})[match["side"]] = key
+    plan: dict[Path, dict[str, tuple[str, str]]] = {}
+    for module, sides in factors.items():
+        if set(sides) != {"A", "B"}:
+            raise PatchUnsupported(f"adapter 的 {module} 缺少 lora_A 或 lora_B")
+        target = f"{module}.weight"
+        path = tensor_files.get(target)
+        if path is None:
+            raise PatchUnsupported(f"基底模型的權重檔內找不到 {target}")
+        rank, fan_in = adapter_shapes[sides["A"]]
+        fan_out, rank_b = adapter_shapes[sides["B"]]
+        if rank != rank_b:
+            raise PatchUnsupported(f"adapter 的 {module} 兩個因子的 rank 不一致")
+        if read_safetensors_header(path)[target]["shape"] != [fan_out, fan_in]:
+            raise PatchUnsupported(f"{target} 的形狀與 adapter 不符")
+        plan.setdefault(path, {})[target] = (sides["A"], sides["B"])
+    return plan
+
+
+def check_patchable(config) -> None:
+    """Refuse adapter features whose merge is more than W + scaling * B @ A."""
+    reasons = {
+        "DoRA": getattr(config, "use_dora", False),
+        "fan_in_fan_out": getattr(config, "fan_in_fan_out", False),
+        "lora_bias": getattr(config, "lora_bias", False),
+        "modules_to_save": getattr(config, "modules_to_save", None),
+        "alpha_pattern": getattr(config, "alpha_pattern", None),
+        "layer_replication": getattr(config, "layer_replication", None),
+    }
+    used = [name for name, value in reasons.items() if value]
+    if used:
+        raise PatchUnsupported(f"adapter 使用了 {'、'.join(used)}，無法直接改寫權重檔")
+
+
+def patch_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | None = None) -> None:
+    """Merge by rewriting only the stored tensors the adapter changes.
+
+    The model is never built, so memory stays at one weight file, and every
+    other tensor (including ones Transformers would drop or re-lay-out when
+    saving, such as Qwen4's MTP head and fused experts) is copied untouched.
+    """
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    config = adapter_config(adapter, lora_alpha)
+    check_patchable(config)
+    adapter_file = adapter / "adapter_model.safetensors"
+    shapes = {name: entry["shape"] for name, entry in read_safetensors_header(adapter_file).items()}
+    plan = plan_patches(shapes, base_tensor_files(base))
+    factors = load_file(adapter_file)
+    files = weight_files(base)
+    changed = sum(len(targets) for targets in plan.values())
+    print(
+        f"直接改寫權重檔：{changed} 個張量分佈在 {len(plan)} / {len(files)} 個檔案，其餘原樣複製",
+        flush=True,
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    for path in files:
+        targets = plan.get(path)
+        if not targets:
+            print(f"複製：{path.name}", flush=True)
+            shutil.copy2(path, output / path.name)
+            continue
+        print(f"改寫：{path.name}（{len(targets)} 個張量）", flush=True)
+        with safe_open(path, framework="pt") as file:
+            metadata = file.metadata()
+        tensors = load_file(path)
+        for name, (a_key, b_key) in targets.items():
+            weight = tensors[name]
+            a, b = factors[a_key].float(), factors[b_key].float()
+            # The rank comes from the factors, which is what a rank_pattern changes.
+            scaling = lora_scaling(a.shape[0], config.lora_alpha, config.use_rslora)
+            # Summed in float32 and rounded once, like a merge on the loaded model
+            # would if it did not accumulate in the weights' own precision.
+            tensors[name] = (weight.float() + scaling * (b @ a)).to(weight.dtype)
+        save_file(tensors, output / path.name, metadata=metadata)
+        del tensors
+    index = base / INDEX_FILE
+    if index.is_file():
+        shutil.copy2(index, output / INDEX_FILE)
+    for path in auxiliary_files(base, output):
+        print(f"複製附屬檔案：{path.name}", flush=True)
+        shutil.copy2(path, output / path.name)
+    print("合併完成", flush=True)
+
+
+def available_memory() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def choose_strategy(base: Path) -> str:
+    """Load the model when its weights fit in RAM, patch the files when not."""
+    weights = sum(path.stat().st_size for path in weight_files(base))
+    available = available_memory()
+    if available is not None and weights > available * LOAD_MERGE_RAM_FRACTION:
+        print(
+            f"基底模型權重 {weights / 1024**3:.1f} GiB，超過可用 RAM {available / 1024**3:.1f} GiB "
+            "能載入的範圍，改用直接改寫權重檔的方式合併",
+            flush=True,
+        )
+        return "patch"
+    return "load"
+
+
+def merge(
+    base: Path,
+    adapter: Path,
+    output: Path,
+    lora_alpha: float | None = None,
+    strategy: str = "auto",
+) -> None:
+    if strategy == "auto":
+        strategy = choose_strategy(base)
+    if strategy == "patch":
+        patch_merge(base, adapter, output, lora_alpha)
+    else:
+        load_merge(base, adapter, output, lora_alpha)
+
+
+def load_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | None = None) -> None:
     from peft import PeftModel
 
     config = adapter_config(adapter, lora_alpha)
@@ -132,11 +311,17 @@ def main() -> int:
         "--lora-alpha", type=float, default=None,
         help="覆寫 adapter 的 lora_alpha（有效縮放 = lora_alpha / r）；省略則沿用 adapter_config.json",
     )
+    parser.add_argument(
+        "--strategy", choices=("auto", "load", "patch"), default="auto",
+        help="load：載入整個模型後合併；patch：只改寫受影響的權重檔張量；auto：依可用 RAM 決定",
+    )
     args = parser.parse_args()
     if args.lora_alpha is not None and args.lora_alpha <= 0:
         parser.error("--lora-alpha 必須大於 0")
+    # The default goes unsaid so the merge decides for itself.
+    options = {} if args.strategy == "auto" else {"strategy": args.strategy}
     try:
-        merge(args.base, args.adapter, args.output, args.lora_alpha)
+        merge(args.base, args.adapter, args.output, args.lora_alpha, **options)
     except Exception as exc:  # noqa: BLE001 - report to the task log
         print(f"合併失敗：{exc}", flush=True)
         return 1
