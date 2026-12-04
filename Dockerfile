@@ -44,6 +44,26 @@ RUN python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir -r /app/requirements-web.txt \
     && python -m pip install --no-cache-dir -r /app/requirements-eval.txt
 
+# Qwen4 MoE models need Transformers 5.26, which in turn needs
+# huggingface-hub 2.x. Heretic (and requirements-web.txt) still pin
+# huggingface-hub 1.x, so pip cannot resolve the two together; the newer pair
+# is installed over those pins instead, and pip reports the conflict with
+# heretic-llm without failing. huggingface-hub 2.x downloads through httpx2,
+# which can only decode Brotli responses with brotli>=1.2: the base image
+# ships 1.1, and pip leaves an optional dependency alone, so every compressed
+# download would fail without the explicit upgrade.
+# Upstream Heretic is archived, so its pin will not move; this step stays for
+# as long as the image needs a Transformers release newer than that pin allows.
+RUN python -m pip install --no-cache-dir \
+        "transformers[kernels]>=5.26,<6" "huggingface-hub>=2.4,<3" "brotli>=1.2"
+
+# Packages imported by the custom code some model repositories ship. Before
+# running such code Transformers checks that everything the file imports is
+# installed, including imports only an optional code path uses: Qwen4's
+# tokenizer needs tiktoken (which Heretic already installs) and names xgrammar
+# in a hook for another serving stack.
+RUN python -m pip install --no-cache-dir "xgrammar>=0.2,<0.3"
+
 COPY app /app/app
 COPY patches /app/patches
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -53,8 +73,14 @@ RUN mkdir -p /data/jobs /data/checkpoints /outputs /models \
     && chown -R appuser:appuser /app /data /outputs /models \
     && chmod +x /usr/local/bin/entrypoint.sh
 
+# Transformers 5.26 swaps layers for Hub kernels on every model load unless
+# told otherwise. Those compile through Triton, which needs a C compiler this
+# runtime image does not have, and each load asks the Hub which kernel
+# publishers to trust, so a rate-limited or offline Hub fails the load too.
+# Heretic hooks and rewrites the stock PyTorch modules anyway.
 ENV APP_DATA_DIR=/data \
     APP_OUTPUT_DIR=/outputs \
+    USE_HUB_KERNELS=NO \
     HF_HOME=/data/huggingface \
     LLAMA_CPP_DIR=/opt/llama.cpp \
     PUID=1000 \
