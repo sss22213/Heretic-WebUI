@@ -11,9 +11,11 @@ import ast
 import collections.abc
 import contextlib
 import copy
+import dataclasses
 import functools
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,7 @@ from typing import Any
 
 import pytest
 
+from app import lora_merge
 from app.heretic_version import HereticVersionManager
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,6 +76,9 @@ def patched(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
         model=ast.parse((source / "model.py").read_text(encoding="utf-8")),
         main=ast.parse((source / "main.py").read_text(encoding="utf-8")),
         low_vram=ast.parse((source / "low_vram.py").read_text(encoding="utf-8")),
+        abliteration=ast.parse(
+            (source / "modifiers" / "abliteration.py").read_text(encoding="utf-8")
+        ),
     )
 
 
@@ -647,6 +653,7 @@ def test_low_vram_forward_only_takes_the_routed_path_for_the_layout_it_computes(
         {
             "Module": object, "Callable": collections.abc.Callable, "Any": Any,
             "PACKED_ATTRIBUTE": "_packed_parameters",
+            "ABLATION_ATTRIBUTE": "_ablation",
             "_unpack": lambda module, name: f"all of {name}",
             "_routed_forward": lambda module, *args, **kwargs: ("routed", args, kwargs),
         },
@@ -833,3 +840,308 @@ def test_continue_keeps_invocation_automation_keys(patched):
     for key in ("model", "n_trials", "disable_thinking", "response_prefix"):
         assert getattr(settings, key) == stored[key], key
     assert settings.save_directory == "/outputs/reexport"
+
+
+class _Array:
+    """Just enough of a tensor for the arithmetic of an ablation: rows and vectors as lists."""
+
+    def __init__(self, values, dtype="bf16", device="cpu"):
+        self.values = values
+        self.dtype = dtype
+        self.device = device
+
+    def _like(self, values):
+        return _Array(values, self.dtype, self.device)
+
+    def float(self):
+        return _Array(self.values, "float32", self.device)
+
+    def to(self, dtype=None, device=None):
+        return _Array(self.values, dtype or self.dtype, device or self.device)
+
+    def cpu(self):
+        return _Array(self.values, self.dtype, "cpu")
+
+    def unsqueeze(self, dim):
+        assert dim == -1
+        return self._like([[value] for value in self.values])
+
+    def __matmul__(self, vector):
+        return self._like([sum(a * b for a, b in zip(row, vector.values)) for row in self.values])
+
+    def __mul__(self, other):
+        if isinstance(other, _Array):
+            # A column times a vector.
+            return self._like([[row[0] * value for value in other.values] for row in self.values])
+        return self._like([[value * other for value in row] for row in self.values])
+
+    __rmul__ = __mul__
+
+    def __sub__(self, other):
+        return self._like(
+            [[a - b for a, b in zip(row, other_row)] for row, other_row in zip(self.values, other.values)]
+        )
+
+
+class _PlainExperts:
+    has_gate = True
+    has_bias = False
+    is_transposed = False
+    has_post_expert_norm = False
+    _is_expert_parallel = False
+
+    def __init__(self, names=("gate_up_proj", "down_proj")):
+        self._packed_parameters = {
+            name: (_Array([[0]], "uint8", "cuda:0"), "scales", (4, 2, 2), "bf16") for name in names
+        }
+
+
+def _ablation_namespace(patched, **overrides):
+    functions = [
+        _function(patched.low_vram, name)
+        for name in (
+            "_has_plain_gated_layout", "_forward", "packed_experts", "ablate_experts",
+            "restore_experts", "save_expert_ablations",
+        )
+    ]
+    return _run(
+        functions,
+        {
+            "Module": object, "Tensor": _Array, "Callable": collections.abc.Callable, "Any": Any,
+            "PACKED_ATTRIBUTE": "_packed_parameters", "ABLATION_ATTRIBUTE": "_ablation",
+            "EXPERT_ABLATION_FILE": "expert_ablation.safetensors",
+            "torch": SimpleNamespace(float32="float32", tensor=lambda value, dtype: (value, dtype)),
+            "os": os, "print": lambda *args, **kwargs: None,
+            **overrides,
+        },
+    )
+
+
+def test_low_vram_ablation_removes_the_direction_from_the_experts_output(patched):
+    output = _Array([[2.0, 4.0, 6.0], [1.0, -1.0, 0.5]])
+    namespace = _ablation_namespace(
+        patched, _routed_forward=lambda module, *args, **kwargs: output,
+    )
+    forward, ablate, restore = (
+        namespace[name] for name in ("_forward", "ablate_experts", "restore_experts")
+    )
+
+    module = _PlainExperts()
+    # Nothing ablated: the routed output as it is.
+    assert forward(module, None, "hidden") is output
+
+    ablate(module, _Array([0.0, 1.0, 0.0], "float64"), 0.75)
+    direction, weight = module.__dict__["_ablation"]
+    # Kept in float32 on the device of the packed weights.
+    assert (direction.dtype, direction.device, weight) == ("float32", "cuda:0", 0.75)
+    result = forward(module, None, "hidden")
+    # Only the component along the direction shrinks, to 1 - weight of itself,
+    # and the output keeps its data type.
+    assert result.values == [pytest.approx([2.0, 1.0, 6.0]), pytest.approx([1.0, -0.25, 0.5])]
+    assert result.dtype == "bf16"
+
+    restore(module)
+    assert "_ablation" not in module.__dict__ and forward(module, None, "hidden") is output
+    # Restoring what was never ablated is fine.
+    restore(module)
+
+
+def test_low_vram_only_offers_experts_whose_output_is_a_sum_of_projections(patched):
+    packed_experts = _ablation_namespace(patched)["packed_experts"]
+
+    plain = _PlainExperts()
+    with_bias = _PlainExperts()
+    with_bias.has_bias = True
+    ungated = _PlainExperts(("up_proj", "down_proj"))
+    not_packed = SimpleNamespace(has_gate=True)
+    layer = SimpleNamespace(modules=lambda: [not_packed, with_bias, plain, ungated])
+    # A bias or a norm after each expert would not go through the output
+    # projection, so removing a direction from the sum would be a different edit.
+    assert packed_experts(layer) == [plain]
+
+
+def test_low_vram_saves_expert_ablations_under_checkpoint_names(patched, tmp_path):
+    saved = []
+    namespace = _ablation_namespace(
+        patched, save_file=lambda tensors, path: saved.append((tensors, path)),
+    )
+    ablate, save = namespace["ablate_experts"], namespace["save_expert_ablations"]
+
+    untouched, ablated = _PlainExperts(), _PlainExperts()
+    base_model = SimpleNamespace(
+        named_modules=lambda: [
+            ("", SimpleNamespace()),
+            ("model.layers.0.mlp.experts", untouched),
+            ("model.layers.1.mlp.experts", ablated),
+        ]
+    )
+    # PEFT wraps the model and prefixes every name; the file uses the model's own.
+    peft_model = SimpleNamespace(get_base_model=lambda: base_model)
+
+    # Without an ablation there is no file: the adapter is complete by itself.
+    save(peft_model, str(tmp_path))
+    assert not saved
+
+    ablate(ablated, _Array([0.0, 1.0], "float64", "cpu"), 1.25)
+    save(peft_model, str(tmp_path))
+    ((tensors, path),) = saved
+    assert path == str(tmp_path / "expert_ablation.safetensors")
+    assert set(tensors) == {
+        "model.layers.1.mlp.experts.down_proj.direction",
+        "model.layers.1.mlp.experts.down_proj.weight",
+    }
+    direction = tensors["model.layers.1.mlp.experts.down_proj.direction"]
+    assert (direction.device, direction.dtype) == ("cpu", "float32")
+    assert tensors["model.layers.1.mlp.experts.down_proj.weight"] == (1.25, "float32")
+
+    # The WebUI's merge is what reads this file: same file name, and entries it
+    # resolves to the experts' tensor in the checkpoint.
+    (file_name,) = [
+        node.value.value for node in patched.low_vram.body
+        if isinstance(node, ast.Assign) and node.targets[0].id == "EXPERT_ABLATION_FILE"
+    ]
+    assert file_name == lora_merge.EXPERT_ABLATION_FILE == "expert_ablation.safetensors"
+    assert {lora_merge.ABLATION_KEY.match(key)["tensor"] for key in tensors} == {
+        "model.layers.1.mlp.experts.down_proj"
+    }
+
+    # A model that is not wrapped is named as it is.
+    saved.clear()
+    save(base_model, str(tmp_path))
+    assert set(saved[0][0]) == set(tensors)
+
+
+def _abliteration_method(patched, name):
+    return _method(_class(patched.abliteration, "Abliteration"), name)
+
+
+def _fake_abliteration_model(layer_count, packed_layers):
+    layers = [SimpleNamespace(index=index) for index in range(layer_count)]
+    model = SimpleNamespace(
+        get_layers=lambda: layers,
+        get_modifiable_components=lambda: ["attn.o_proj", "mlp.down_proj"],
+        reset_model=lambda: True,
+    )
+    experts = {index: f"experts {index}" for index in packed_layers}
+    packed = lambda layer: [experts[layer.index]] if layer.index in experts else []
+    return model, SimpleNamespace(get_model=lambda: model), packed
+
+
+def test_abliteration_ablates_packed_experts_with_their_own_weight_kernel(patched):
+    ablated = []
+    model, ctx, packed = _fake_abliteration_model(6, packed_layers=range(6))
+    namespace = _run(
+        [_abliteration_method(patched, "_ablate_packed_experts")],
+        {
+            "Context": object, "Parameters": object, "Tensor": object,
+            "EXPERTS_COMPONENT": "mlp.experts.down_proj",
+            "packed_experts": packed,
+            "ablate_experts": lambda experts, direction, weight: ablated.append(
+                (experts, direction, round(weight, 6))
+            ),
+        },
+    )
+    ablate = namespace["_ablate_packed_experts"]
+    # One direction per layer, after the one for the embeddings.
+    modifier = SimpleNamespace(residual_directions=[f"direction {index}" for index in range(7)])
+    kernel = SimpleNamespace(
+        max_weight=1.2, max_weight_position=3.0, min_weight=0.4, min_weight_distance=2.0,
+    )
+    parameters = SimpleNamespace(weight_distributions={"mlp.experts.down_proj": kernel})
+
+    for layer_index in range(6):
+        ablate(modifier, ctx, parameters, layer_index, None)
+    # Full weight at the peak, falling linearly to the minimum weight at the
+    # distance limit, nothing beyond it; each layer with its own direction.
+    assert ablated == [
+        ("experts 1", "direction 2", 0.4),
+        ("experts 2", "direction 3", 0.8),
+        ("experts 3", "direction 4", 1.2),
+        ("experts 4", "direction 5", 0.8),
+        ("experts 5", "direction 6", 0.4),
+    ]
+
+    # A global direction is used for every layer.
+    ablated.clear()
+    ablate(modifier, ctx, parameters, 3, "global direction")
+    assert ablated == [("experts 3", "global direction", 1.2)]
+
+    # A weight of zero leaves the experts alone, and so does a trial recorded
+    # before packed experts were a component.
+    ablated.clear()
+    kernel.max_weight = kernel.min_weight = 0.0
+    ablate(modifier, ctx, parameters, 3, None)
+    ablate(modifier, ctx, SimpleNamespace(weight_distributions={}), 3, None)
+    assert not ablated
+
+
+def test_abliteration_searches_expert_weights_only_when_experts_are_packed(patched):
+    statements = [
+        _class(patched.abliteration, "WeightDistribution"),
+        _class(patched.abliteration, "Parameters"),
+        _abliteration_method(patched, "suggest_parameters"),
+    ]
+
+    def suggested(packed_layers):
+        model, ctx, packed = _fake_abliteration_model(40, packed_layers)
+        namespace = _run(
+            copy.deepcopy(statements),
+            {
+                "dataclass": dataclasses.dataclass, "asdict": dataclasses.asdict,
+                "Serializable": object, "Any": Any, "Context": object, "Trial": object,
+                "EXPERTS_COMPONENT": "mlp.experts.down_proj", "packed_experts": packed,
+            },
+        )
+        ranges = {}
+
+        def suggest_float(name, low, high):
+            ranges[name] = (low, high)
+            return high
+
+        trial = SimpleNamespace(
+            suggest_categorical=lambda name, choices: "per layer", suggest_float=suggest_float,
+        )
+        parameters = namespace["suggest_parameters"](None, ctx, trial)
+        return parameters, ranges
+
+    parameters, ranges = suggested(packed_layers=[])
+    assert sorted(parameters.weight_distributions) == ["attn.o_proj", "mlp.down_proj"]
+    assert not any(name.startswith("mlp.experts") for name in ranges)
+
+    parameters, ranges = suggested(packed_layers=[12])
+    assert sorted(parameters.weight_distributions) == [
+        "attn.o_proj", "mlp.down_proj", "mlp.experts.down_proj",
+    ]
+    # Like the MLP, the experts can be switched off entirely by the optimizer.
+    assert ranges["mlp.experts.down_proj.max_weight"] == (-0.25, 1.5)
+    assert ranges["mlp.down_proj.max_weight"] == (-0.25, 1.5)
+    assert ranges["attn.o_proj.max_weight"] == (0.8, 1.5)
+    assert set(vars(parameters.weight_distributions["mlp.experts.down_proj"])) == {
+        "max_weight", "max_weight_position", "min_weight", "min_weight_distance",
+    }
+
+
+def test_abliteration_reset_takes_the_ablation_off_the_experts(patched):
+    restored = []
+    model, ctx, packed = _fake_abliteration_model(4, packed_layers=[1, 3])
+    namespace = _run(
+        [_abliteration_method(patched, "reset_model")],
+        {"Context": object, "packed_experts": packed, "restore_experts": restored.append},
+    )
+    namespace["reset_model"](SimpleNamespace(lora_rank=3), ctx)
+    assert restored == ["experts 1", "experts 3"]
+
+
+def test_adapter_export_saves_the_expert_ablations_with_it(patched):
+    branches = [
+        node for node in ast.walk(patched.main)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "strategy == ExportStrategy.ADAPTER"
+    ]
+    saving = [
+        [ast.unparse(statement) for statement in branch.body] for branch in branches
+        if any("save_pretrained" in ast.unparse(statement) for statement in branch.body)
+    ]
+    assert len(saving) == 1
+    calls = [statement.split("(")[0] for statement in saving[0]]
+    assert calls.index("save_expert_ablations") == calls.index("model.model.save_pretrained") + 1
+    assert "save_expert_ablations(model.model, save_directory)" in saving[0]

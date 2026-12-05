@@ -1,0 +1,272 @@
+diff --git a/src/heretic/low_vram.py b/src/heretic/low_vram.py
+index f85ef84..281211d 100644
+--- a/src/heretic/low_vram.py
++++ b/src/heretic/low_vram.py
+@@ -9,7 +9,10 @@ Two parts of such a model take most of its memory without any modifier touching
+   parameter instead of one linear module per expert, and bitsandbytes only replaces
+   linear modules, so with 4-bit quantization they stay in full precision. Here each
+   such parameter is packed into 4-bit blocks the moment it is loaded, and a forward
+-  pass unpacks the experts its tokens are routed to.
++  pass unpacks the experts its tokens are routed to. PEFT cannot wrap such a
++  parameter either, so a modifier ablates a direction from the output of the packed
++  experts instead, and the ablation is saved next to the adapter for whatever merges
++  the adapter to apply to the stored weights.
+ 
+ * Parameters the model itself declares too large for an accelerator
+   (`_no_placement_params`, such as Qwen4's per-layer n-gram table). Transformers keeps
+@@ -32,6 +35,7 @@ from typing import Any
+ 
+ import torch
+ from safetensors import safe_open
++from safetensors.torch import save_file
+ from torch import Tensor
+ from torch.nn import Module, Parameter
+ from transformers import AutoConfig, PreTrainedModel
+@@ -55,6 +59,18 @@ UNPACKED_BYTES = 2**29
+ # in one matrix product. Experts with more tokens than fit get a product of their own.
+ PADDED_ROWS = 2**15
+ 
++# Instance attribute holding the direction a packed experts module removes from its
++# output, and the weight it removes it with.
++ABLATION_ATTRIBUTE = "_ablation"
++
++# The name under which packed routed experts take part in the weight distributions
++# of a modifier, next to the components of Model.get_layer_modules.
++EXPERTS_COMPONENT = "mlp.experts.down_proj"
++
++# Written into the directory of a saved adapter: for each ablated output projection
++# of packed experts, `<parameter>.direction` and `<parameter>.weight`.
++EXPERT_ABLATION_FILE = "expert_ablation.safetensors"
++
+ 
+ def fused_parameter_names(module: Module) -> tuple[str, ...]:
+     """Returns the direct parameters of `module` holding one weight matrix per expert."""
+@@ -156,7 +172,16 @@ def _has_plain_gated_layout(module: Module) -> bool:
+ 
+ def _forward(module: Module, original_forward: Callable, *args: Any, **kwargs: Any) -> Any:
+     if _has_plain_gated_layout(module):
+-        return _routed_forward(module, *args, **kwargs)
++        output = _routed_forward(module, *args, **kwargs)
++        ablation = module.__dict__.get(ABLATION_ATTRIBUTE)
++
++        if ablation is not None:
++            direction, weight = ablation
++            # In float32, like the merge that writes the same edit into the weights.
++            wide = output.float()
++            output = (wide - weight * (wide @ direction).unsqueeze(-1) * direction).to(output.dtype)
++
++        return output
+ 
+     # Any other layout: all weights in full precision under the parameters' names
+     # is what the module's own forward pass expects to find.
+@@ -172,6 +197,63 @@ def _forward(module: Module, original_forward: Callable, *args: Any, **kwargs: A
+             module.__dict__.pop(name, None)
+ 
+ 
++def packed_experts(layer: Module) -> list[Module]:
++    """
++    Returns the modules of a transformer layer that hold packed experts whose output
++    can be ablated: the output of the plain gated layout is a weighted sum of what the
++    experts' bias-free output projections return, so removing a direction from it is
++    removing that direction from every one of those projections.
++    """
++    return [
++        module
++        for module in layer.modules()
++        if PACKED_ATTRIBUTE in module.__dict__ and _has_plain_gated_layout(module)
++    ]
++
++
++def ablate_experts(module: Module, direction: Tensor, weight: float):
++    """
++    Makes `module` (one of `packed_experts`) remove `weight` times the component of
++    its output along the unit vector `direction`. For every expert this is the output
++    projection W replaced by W - weight * v v^T W.
++    """
++    blocks = next(iter(module.__dict__[PACKED_ATTRIBUTE].values()))[0]
++    module.__dict__[ABLATION_ATTRIBUTE] = (
++        direction.to(device=blocks.device, dtype=torch.float32),
++        weight,
++    )
++
++
++def restore_experts(module: Module):
++    module.__dict__.pop(ABLATION_ATTRIBUTE, None)
++
++
++def save_expert_ablations(model: Module, directory: str):
++    """
++    Writes the ablations of the packed experts of `model` into the directory of its
++    saved adapter. The adapter alone does not contain them.
++    """
++    # Names as in the checkpoint of the model, not as wrapped by PEFT.
++    get_base_model = getattr(model, "get_base_model", None)
++    base_model = get_base_model() if callable(get_base_model) else model
++    tensors = {}
++
++    for name, module in base_model.named_modules():
++        ablation = module.__dict__.get(ABLATION_ATTRIBUTE)
++
++        if ablation is not None:
++            direction, weight = ablation
++            tensors[f"{name}.down_proj.direction"] = direction.cpu()
++            tensors[f"{name}.down_proj.weight"] = torch.tensor(weight, dtype=torch.float32)
++
++    if tensors:
++        save_file(tensors, os.path.join(directory, EXPERT_ABLATION_FILE))
++        print(
++            f"* Saved the ablation of [bold]{len(tensors) // 2}[/] routed expert parameters "
++            f"to [bold]{EXPERT_ABLATION_FILE}[/]; merging the adapter has to apply it too"
++        )
++
++
+ def _routed_forward(
+     module: Module,
+     hidden_states: Tensor,
+diff --git a/src/heretic/main.py b/src/heretic/main.py
+index b0e4985..682cdc7 100644
+--- a/src/heretic/main.py
++++ b/src/heretic/main.py
+@@ -88,6 +88,7 @@ from .config import (
+     QuantizationMethod,
+ )
+ from .evaluator import Evaluator
++from .low_vram import save_expert_ablations
+ from .model import Model, get_model_class
+ from .modifier import load_and_init_modifiers
+ from .plugin import Context, is_builtin_plugin
+@@ -1094,6 +1095,7 @@ def run():
+                                     save_directory,
+                                     max_shard_size=settings.max_shard_size,
+                                 )
++                                save_expert_ablations(model.model, save_directory)
+                             else:
+                                 print("Saving merged model...")
+                                 merged_model = model.get_merged_model()
+diff --git a/src/heretic/modifiers/abliteration.py b/src/heretic/modifiers/abliteration.py
+index c2f1bc8..4ed3ca8 100644
+--- a/src/heretic/modifiers/abliteration.py
++++ b/src/heretic/modifiers/abliteration.py
+@@ -20,6 +20,12 @@ from pydantic import (
+ from torch import Tensor
+ 
+ from heretic.config import DatasetSpecification, SingleDatasetSpecification
++from heretic.low_vram import (
++    EXPERTS_COMPONENT,
++    ablate_experts,
++    packed_experts,
++    restore_experts,
++)
+ from heretic.modifier import Context, Modifier, Serializable
+ from heretic.utils import format_dataset_specification, print
+ 
+@@ -224,6 +230,14 @@ class Abliteration(Modifier[Parameters]):
+         # so we don't need to do anything manually.
+         model.apply_lora(self.lora_rank)
+ 
++        packed_count = sum(len(packed_experts(layer)) for layer in model.get_layers())
++
++        if packed_count > 0:
++            print(
++                f"* The packed routed experts of [bold]{packed_count}[/] layers "
++                f"are ablated as [bold]{EXPERTS_COMPONENT}[/]"
++            )
++
+     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+         model = ctx.get_model()
+ 
+@@ -255,7 +269,16 @@ class Abliteration(Modifier[Parameters]):
+ 
+         weight_distributions = {}
+ 
+-        for component in model.get_modifiable_components():
++        components = model.get_modifiable_components()
++
++        # Routed experts held in packed form (see low_vram.py) are not among the
++        # modules of a layer, because PEFT cannot wrap them. They write to the
++        # residual stream like the other components do, so they get a weight
++        # distribution of their own.
++        if any(packed_experts(layer) for layer in model.get_layers()):
++            components.append(EXPERTS_COMPONENT)
++
++        for component in components:
+             # The parameter ranges are based on experiments with various models
+             # and much wider ranges. They are not set in stone and might have to be
+             # adjusted for future models.
+@@ -267,7 +290,9 @@ class Abliteration(Modifier[Parameters]):
+             # removing refusals and tends to damage model intelligence more than
+             # ablating the attention output, so on many models the optimum is to leave
+             # it (mostly) untouched. See issue #202.
+-            max_weight_lower_bound = -0.25 if component == "mlp.down_proj" else 0.8
++            max_weight_lower_bound = (
++                -0.25 if component in ("mlp.down_proj", EXPERTS_COMPONENT) else 0.8
++            )
+             max_weight = max(
+                 0.0,
+                 trial.suggest_float(
+@@ -328,6 +353,13 @@ class Abliteration(Modifier[Parameters]):
+         # Note that some implementations of abliteration also orthogonalize
+         # the embedding matrix, but it's unclear if that has any benefits.
+         for layer_index in range(len(model.get_layers())):
++            self._ablate_packed_experts(
++                ctx,
++                parameters,
++                layer_index,
++                residual_direction,
++            )
++
+             for component, modules in model.get_layer_modules(layer_index).items():
+                 weight_distribution = parameters.weight_distributions[component]
+ 
+@@ -459,8 +491,51 @@ class Abliteration(Modifier[Parameters]):
+                     weight_A.data = lora_A.to(weight_A.dtype)
+                     weight_B.data = lora_B.to(weight_B.dtype)
+ 
++    def _ablate_packed_experts(
++        self,
++        ctx: Context,
++        parameters: Parameters,
++        layer_index: int,
++        residual_direction: Tensor | None,
++    ) -> None:
++        model = ctx.get_model()
++
++        # Trials recorded before packed experts became a component don't have it.
++        weight_distribution = parameters.weight_distributions.get(EXPERTS_COMPONENT)
++
++        if weight_distribution is None:
++            return
++
++        # The same weight kernel as for the other components.
++        distance = abs(layer_index - weight_distribution.max_weight_position)
++
++        if distance > weight_distribution.min_weight_distance:
++            return
++
++        weight = weight_distribution.max_weight + (
++            distance / weight_distribution.min_weight_distance
++        ) * (weight_distribution.min_weight - weight_distribution.max_weight)
++
++        if weight == 0:
++            return
++
++        if residual_direction is None:
++            layer_residual_direction = self.residual_directions[layer_index + 1]
++        else:
++            layer_residual_direction = residual_direction
++
++        # The experts' output is ablated rather than their weights, which is plain
++        # directional ablation of every expert (delta W = -lambda * v * (v^T W)).
++        # Row normalization needs the weights themselves and is not applied.
++        for experts in packed_experts(model.get_layers()[layer_index]):
++            ablate_experts(experts, layer_residual_direction, weight)
++
+     def reset_model(self, ctx: Context) -> None:
+         model = ctx.get_model()
+         fast_path = model.reset_model()
+         if not fast_path:
+             model.apply_lora(self.lora_rank)
++
++        for layer in model.get_layers():
++            for experts in packed_experts(layer):
++                restore_experts(experts)

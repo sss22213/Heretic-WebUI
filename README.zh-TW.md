@@ -69,7 +69,7 @@ Gemma 4 需要 Transformers 5。映像不會直接安裝 llama.cpp 的通用 req
 
 匯入時需指定 Ollama 內已有、且與 adapter 訓練時相同的基底模型。若 `adapter_config.json` 含有 `base_model_name_or_path`，介面會自動帶入供確認。WebUI 會把 adapter 上傳至 Ollama blob API，再以 `/api/create` 的 `from` 與 `adapters` 建立新模型。Ollama 官方目前支援 Llama、Mistral 與部分 Gemma Safetensors adapter，也可使用 GGUF adapter；基底模型不符或不同量化方式的 QLoRA 可能產生不正常結果。
 
-Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系列），其他 Safetensors adapter 匯入時會回報 `unsupported architecture`。此時可改用「合併為完整模型」表單：以 PEFT 在 CPU 上將 LoRA 合併進本機基底 output，產生新的完整模型寫入 `./outputs`，再走一般的「模型與 Ollama」流程匯入（含 GGUF 轉換）。介面會自動比對 adapter 的 `base_model_name_or_path` 與本機 outputs、帶入建議基底，並在 adapter 需要合併時顯示提示；基底欄位也可直接輸入 `/models` 內的本機模型路徑，或 Hugging Face model ID（`org/repo`）：合併時會先把基底下載至 HF 快取（支援續傳、使用已儲存的 token）再進行合併；找不到相符的本機 output 時，介面會自動帶入 adapter 記錄的 HF 基底。Ollama 模型（GGUF）無法作為合併基底，輸入 Ollama 標籤會顯示說明錯誤。合併期間約需相當於基底模型大小的 RAM 與磁碟空間。基底模型的權重大到可用 RAM 載不下時，合併會改成只改寫 adapter 影響到的張量、其餘權重檔原樣複製，不論模型多大都只需要幾 GB 的 RAM。
+Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系列），其他 Safetensors adapter 匯入時會回報 `unsupported architecture`。此時可改用「合併為完整模型」表單：以 PEFT 在 CPU 上將 LoRA 合併進本機基底 output，產生新的完整模型寫入 `./outputs`，再走一般的「模型與 Ollama」流程匯入（含 GGUF 轉換）。介面會自動比對 adapter 的 `base_model_name_or_path` 與本機 outputs、帶入建議基底，並在 adapter 需要合併時顯示提示；基底欄位也可直接輸入 `/models` 內的本機模型路徑，或 Hugging Face model ID（`org/repo`）：合併時會先把基底下載至 HF 快取（支援續傳、使用已儲存的 token）再進行合併；找不到相符的本機 output 時，介面會自動帶入 adapter 記錄的 HF 基底。Ollama 模型（GGUF）無法作為合併基底，輸入 Ollama 標籤會顯示說明錯誤。合併期間約需相當於基底模型大小的 RAM 與磁碟空間。基底模型的權重大到可用 RAM 載不下時，合併會改成只改寫 adapter 影響到的張量、其餘權重檔原樣複製，不論模型多大都只需要幾 GB 的 RAM。附有 `expert_ablation.safetensors` 的 adapter（低 VRAM MoE 模式的輸出）一律用這種方式合併，並把 routed experts 的消融一併寫進權重檔；覆寫 `lora_alpha` 時這部分的強度會同比例調整。
 
 刪除 LoRA 只會移除 `/data/loras/<name>` 的本機 adapter，不會自動刪除已建立的 Ollama 模型。正在下載或匯入的 LoRA 會拒絕刪除。
 
@@ -116,6 +116,7 @@ docker compose up --build -d
 | `0003-keep-invocation-automation-keys.patch` | 從既有 checkpoint 繼續時（例如重新匯出 Pareto front 上的其他 trial），`trial_index`、`checkpoint_action`、`model_action`、`export_strategy`、`max_shard_size` 以這次執行的值為準，不會被 checkpoint 內存的值蓋掉。 |
 | `0004-trust-remote-code-setting.patch` | 補回 Heretic 2.x 拿掉的 `trust_remote_code` 設定（2.x 改成在終端機互動詢問，沒有終端機的任務無法回答）。任務表單開啟「信任模型 repo 的自訂程式碼」時，tokenizer、processor 與模型載入都會執行 repo 內附的程式碼；此設定不會存進 checkpoint 或 `reproduce.json`。 |
 | `0005-low-vram-moe-loading.patch` | 新增 `low_vram_moe` 設定，給 routed experts 以三維張量融合存放的 MoE 模型（Qwen4 系列）使用。bitsandbytes 無法量化這種張量，所以這類模型需要遠超過消費級顯卡的 VRAM。開啟後 experts 在載入時壓成 4-bit，forward 時只還原當下 token 實際被分派到的 experts，模型自己排除在裝置配置之外的參數（Qwen4 的逐層 n-gram 查表）則留在系統 RAM。這樣載入的模型 Heretic 會拒絕合併，請改匯出 adapter。 |
+| `0006-ablate-packed-routed-experts.patch` | 讓 Abliteration 連 0005 壓成 4-bit 的 routed experts 一起消融。PEFT 包不了三維融合張量，所以改成在 experts 的輸出上移除拒絕方向（數學上等同把每個 expert 的 `down_proj` 換成 `W − w·v·vᵀ·W`，不做 row normalization），權重強度是獨立的 `mlp.experts.down_proj` 搜尋參數。這部分不在 LoRA 內，匯出 adapter 時另存成 `expert_ablation.safetensors`，由 WebUI 的合併寫回權重檔。 |
 
 這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 
@@ -149,7 +150,7 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 ## 選項說明
 
 - `bnb_4bit`：降低載入與分析所需 VRAM；完整模型匯出仍可能需要大量系統 RAM。
-- `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化，必須選 `adapter` 匯出，且只支援一般任務（master channel）。Heretic 在這類模型上只修改注意力輸出與 shared expert，不會修改 routed experts，拒絕率的降幅因此有限（Qwen4-35B-A3B 實測 400 個 trial 最低 39/100）。
+- `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化，必須選 `adapter` 匯出，且只支援一般任務（master channel）。routed experts 也會一起消融（上游 Heretic 在這類模型上只改注意力輸出與 shared expert）；這部分 LoRA 存不了，會另存在 adapter 目錄的 `expert_ablation.safetensors`，所以匯出的 adapter 必須經「合併為完整模型」才是完整結果，不能單獨當 LoRA 使用。
 - `merge`：輸出可直接由 Transformers 載入的完整模型。
 - `adapter`：只輸出 abliteration LoRA，磁碟與合併 RAM 需求較低。
 - `Trials`：Heretic 的 Optuna 最佳化次數。上游預設為 200。

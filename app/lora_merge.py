@@ -8,6 +8,11 @@ inside the web worker process.
 Two ways to merge: loading the whole base model and letting PEFT merge it,
 or, for base models too large for RAM, rewriting just the stored tensors the
 adapter changes.
+
+An adapter exported from Heretic's low-VRAM MoE mode comes with a second
+file: the directions ablated from the fused routed experts, which a LoRA
+cannot express. Those are written into the experts' stored tensors, which
+only the second way does.
 """
 
 from __future__ import annotations
@@ -26,6 +31,11 @@ LOAD_MERGE_RAM_FRACTION = 0.9
 # How PEFT names the two factors of a LoRA update on a linear module.
 LORA_KEY = re.compile(r"^base_model\.model\.(?P<module>.+)\.lora_(?P<side>[AB])\.weight$")
 INDEX_FILE = "model.safetensors.index.json"
+# Heretic's low-VRAM MoE mode writes this next to the adapter (see low_vram.py
+# in patches/heretic/0005): for every ablated output projection of fused routed
+# experts, the unit vector `<tensor>.direction` and the scalar `<tensor>.weight`.
+EXPERT_ABLATION_FILE = "expert_ablation.safetensors"
+ABLATION_KEY = re.compile(r"^(?P<tensor>.+)\.(?P<part>direction|weight)$")
 
 
 class PatchUnsupported(Exception):
@@ -178,6 +188,73 @@ def plan_patches(
     return plan
 
 
+def plan_expert_ablations(
+    ablation_shapes: dict[str, list[int]], tensor_files: dict[str, Path]
+) -> dict[Path, dict[str, str]]:
+    """Map each weight file to the expert tensors in it that get a direction ablated.
+
+    Every entry is `tensor name -> name the ablation is recorded under`. The
+    ablation is recorded for the fused output projection of a layer's experts,
+    (experts, output, input), which is how the model holds it and how Qwen's
+    own checkpoints store it. A checkpoint saved by Transformers stores one
+    (output, input) matrix per expert instead, and each of them gets the same
+    direction. The direction lives in the output space.
+    """
+    parts: dict[str, set[str]] = {}
+    for key in ablation_shapes:
+        match = ABLATION_KEY.match(key)
+        if match is None:
+            raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 含有無法辨識的項目：{key}")
+        parts.setdefault(match["tensor"], set()).add(match["part"])
+    plan: dict[Path, dict[str, str]] = {}
+    for target, found in parts.items():
+        if found != {"direction", "weight"}:
+            raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 缺少 direction 或 weight")
+        direction = ablation_shapes[f"{target}.direction"]
+        if len(direction) != 1 or ablation_shapes[f"{target}.weight"] != []:
+            raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 形狀不正確")
+        if target in tensor_files:
+            stored = {target: 3}
+        else:
+            module, _, parameter = target.rpartition(".")
+            per_expert = re.compile(
+                re.escape(module) + r"\.\d+\." + re.escape(parameter) + r"\.weight$"
+            )
+            stored = {name: 2 for name in tensor_files if per_expert.match(name)}
+        if not stored:
+            raise PatchUnsupported(f"基底模型的權重檔內找不到 {target}")
+        for name, dimensions in stored.items():
+            path = tensor_files[name]
+            shape = read_safetensors_header(path)[name]["shape"]
+            if len(shape) != dimensions or shape[-2] != direction[0]:
+                raise PatchUnsupported(f"{name} 的形狀與 routed experts 的消融方向不符")
+            plan.setdefault(path, {})[name] = target
+    return plan
+
+
+def ablate_experts(weight, direction, strength: float):
+    """W - strength * v v^T W for the output projection W of one expert or of a stack of them."""
+    import torch
+
+    wide = weight.float()
+    v = direction.float()
+    # How much of the direction each expert writes per input.
+    along = torch.einsum("o,...oi->...i", v, wide)
+    return (wide - strength * v[:, None] * along[..., None, :]).to(weight.dtype)
+
+
+def strength_factor(adapter: Path, lora_alpha: float | None) -> float:
+    """How much weaker or stronger than exported an overridden lora_alpha makes the edit.
+
+    The override scales the LoRA update linearly; the expert ablation is part of
+    the same edit and follows it.
+    """
+    if lora_alpha is None:
+        return 1.0
+    stored = json.loads((adapter / "adapter_config.json").read_text(encoding="utf-8"))["lora_alpha"]
+    return lora_alpha / stored
+
+
 def check_patchable(config) -> None:
     """Refuse adapter features whose merge is more than W + scaling * B @ A."""
     reasons = {
@@ -207,22 +284,33 @@ def patch_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | Non
     check_patchable(config)
     adapter_file = adapter / "adapter_model.safetensors"
     shapes = {name: entry["shape"] for name, entry in read_safetensors_header(adapter_file).items()}
-    plan = plan_patches(shapes, base_tensor_files(base))
+    tensor_files = base_tensor_files(base)
+    plan = plan_patches(shapes, tensor_files)
     factors = load_file(adapter_file)
+    ablation_file = adapter / EXPERT_ABLATION_FILE
+    ablations = load_file(ablation_file) if ablation_file.is_file() else {}
+    ablation_plan = plan_expert_ablations(
+        {name: list(tensor.shape) for name, tensor in ablations.items()}, tensor_files
+    )
+    factor = strength_factor(adapter, lora_alpha)
     files = weight_files(base)
     changed = sum(len(targets) for targets in plan.values())
+    ablated = sum(len(targets) for targets in ablation_plan.values())
     print(
-        f"直接改寫權重檔：{changed} 個張量分佈在 {len(plan)} / {len(files)} 個檔案，其餘原樣複製",
+        f"直接改寫權重檔：{changed} 個線性層張量"
+        + (f"與 {ablated} 個 routed experts 張量" if ablated else "")
+        + f"分佈在 {len(plan.keys() | ablation_plan.keys())} / {len(files)} 個檔案，其餘原樣複製",
         flush=True,
     )
     output.mkdir(parents=True, exist_ok=True)
     for path in files:
-        targets = plan.get(path)
-        if not targets:
+        targets = plan.get(path, {})
+        expert_targets = ablation_plan.get(path, {})
+        if not targets and not expert_targets:
             print(f"複製：{path.name}", flush=True)
             shutil.copy2(path, output / path.name)
             continue
-        print(f"改寫：{path.name}（{len(targets)} 個張量）", flush=True)
+        print(f"改寫：{path.name}（{len(targets) + len(expert_targets)} 個張量）", flush=True)
         with safe_open(path, framework="pt") as file:
             metadata = file.metadata()
         tensors = load_file(path)
@@ -234,6 +322,12 @@ def patch_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | Non
             # Summed in float32 and rounded once, like a merge on the loaded model
             # would if it did not accumulate in the weights' own precision.
             tensors[name] = (weight.float() + scaling * (b @ a)).to(weight.dtype)
+        for name, target in expert_targets.items():
+            tensors[name] = ablate_experts(
+                tensors[name],
+                ablations[f"{target}.direction"],
+                factor * ablations[f"{target}.weight"].item(),
+            )
         save_file(tensors, output / path.name, metadata=metadata)
         del tensors
     index = base / INDEX_FILE
@@ -255,8 +349,15 @@ def available_memory() -> int | None:
     return None
 
 
-def choose_strategy(base: Path) -> str:
-    """Load the model when its weights fit in RAM, patch the files when not."""
+def choose_strategy(base: Path, adapter: Path) -> str:
+    """Load the model when its weights fit in RAM, patch the files when not.
+
+    An adapter that comes with an expert ablation is always patched in: its
+    model stores tensors that loading and saving again would drop or re-lay out.
+    """
+    if (adapter / EXPERT_ABLATION_FILE).is_file():
+        print(f"adapter 附有 {EXPERT_ABLATION_FILE}，以直接改寫權重檔的方式合併", flush=True)
+        return "patch"
     weights = sum(path.stat().st_size for path in weight_files(base))
     available = available_memory()
     if available is not None and weights > available * LOAD_MERGE_RAM_FRACTION:
@@ -277,7 +378,7 @@ def merge(
     strategy: str = "auto",
 ) -> None:
     if strategy == "auto":
-        strategy = choose_strategy(base)
+        strategy = choose_strategy(base, adapter)
     if strategy == "patch":
         patch_merge(base, adapter, output, lora_alpha)
     else:
@@ -285,6 +386,11 @@ def merge(
 
 
 def load_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | None = None) -> None:
+    if (adapter / EXPERT_ABLATION_FILE).is_file():
+        raise RuntimeError(
+            f"adapter 附有 {EXPERT_ABLATION_FILE}（routed experts 的消融），"
+            "只能用直接改寫權重檔的方式合併（--strategy patch）"
+        )
     from peft import PeftModel
 
     config = adapter_config(adapter, lora_alpha)

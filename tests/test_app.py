@@ -72,6 +72,7 @@ from app.lora_manager import (
     suggest_merge_base,
 )
 from app import lora_merge
+from app import main as app_main
 from app.lora_merge import auxiliary_files, model_class_name
 from app.eval_manager import (
     EvalManager,
@@ -2266,6 +2267,101 @@ def test_patch_merge_plans_only_named_linear_updates(tmp_path: Path):
     )
 
 
+def test_patch_merge_plans_expert_ablations_for_both_ways_experts_are_stored(tmp_path: Path):
+    base = tmp_path / "base"
+    base.mkdir()
+    fused = "model.layers.0.mlp.experts.down_proj"
+    separate = "model.layers.1.mlp.experts.down_proj"
+    _write_safetensors(
+        base / "model-00001-of-00002.safetensors",
+        # The way the model holds them, and the way Qwen's checkpoints store them.
+        {fused: [3, 6, 4], "model.layers.0.mlp.experts.gate_up_proj": [3, 8, 6]},
+    )
+    _write_safetensors(
+        base / "model-00002-of-00002.safetensors",
+        # The way Transformers saves them: one matrix per expert.
+        {
+            **{f"model.layers.1.mlp.experts.{n}.down_proj.weight": [6, 4] for n in (0, 1, 10)},
+            "model.layers.1.mlp.experts.0.gate_proj.weight": [4, 6],
+            "model.layers.1.mlp.shared_expert.down_proj.weight": [6, 4],
+        },
+    )
+    files = lora_merge.base_tensor_files(base)
+    ablations = {
+        f"{fused}.direction": [6], f"{fused}.weight": [],
+        f"{separate}.direction": [6], f"{separate}.weight": [],
+    }
+    plan = lora_merge.plan_expert_ablations(ablations, files)
+    assert {path.name: targets for path, targets in plan.items()} == {
+        "model-00001-of-00002.safetensors": {fused: fused},
+        "model-00002-of-00002.safetensors": {
+            f"model.layers.1.mlp.experts.{n}.down_proj.weight": separate for n in (0, 1, 10)
+        },
+    }
+    # No ablation file, nothing to do.
+    assert lora_merge.plan_expert_ablations({}, files) == {}
+
+    def planning_fails(changes: dict, match: str) -> None:
+        shapes = {**ablations, **changes}
+        shapes = {key: value for key, value in shapes.items() if value is not None}
+        with pytest.raises(lora_merge.PatchUnsupported, match=match):
+            lora_merge.plan_expert_ablations(shapes, files)
+
+    planning_fails({"something.else": [6]}, "無法辨識")
+    planning_fails({f"{fused}.weight": None}, "缺少")
+    planning_fails({f"{fused}.weight": [1]}, "形狀不正確")
+    planning_fails({f"{fused}.direction": [6, 1]}, "形狀不正確")
+    missing = "model.layers.9.mlp.experts.down_proj"
+    planning_fails({f"{missing}.direction": [6], f"{missing}.weight": []}, f"找不到 {missing}")
+    # The direction lives in the output space of the projection.
+    planning_fails({f"{fused}.direction": [4]}, "不符")
+    planning_fails({f"{separate}.direction": [4]}, "不符")
+
+
+def test_merge_strength_override_scales_the_expert_ablation_too(tmp_path: Path):
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"r": 3, "lora_alpha": 3}))
+    assert lora_merge.strength_factor(tmp_path, None) == 1.0
+    assert lora_merge.strength_factor(tmp_path, 1.5) == 0.5
+    assert lora_merge.strength_factor(tmp_path, 6) == 2.0
+
+
+def test_adapter_with_an_expert_ablation_is_only_usable_merged(tmp_path: Path, monkeypatch):
+    manager = LoRAManager(tmp_path / "data")
+    directory = manager.root / "qwen4"
+    directory.mkdir(parents=True)
+    (directory / "adapter_config.json").write_text(json.dumps({"r": 3, "lora_alpha": 3}))
+    (directory / "adapter_model.safetensors").write_bytes(b"weights")
+    assert inspect_adapter(directory)["expert_ablation"] is False
+
+    (directory / lora_merge.EXPERT_ABLATION_FILE).write_bytes(b"ablation")
+    details = inspect_adapter(directory)
+    assert details["expert_ablation"] is True
+    # Ollama's adapter importer gets the files it understands, which the
+    # ablation is not among; importing the adapter alone would drop it.
+    assert details["files"] == ["adapter_config.json", "adapter_model.safetensors"]
+    with pytest.raises(ValueError, match="請先合併"):
+        manager.start_import("qwen4", "qwen4-test", "qwen4:35b", "http://localhost:11434")
+    # A download from the Hub brings the ablation along.
+    assert lora_merge.EXPERT_ABLATION_FILE in LoRAManager.DOWNLOAD_PATTERNS
+
+    # The listing says so even for an architecture Ollama takes adapters for.
+    monkeypatch.setattr(
+        app_main.lora_manager, "list",
+        lambda: [
+            {"name": "qwen4", "format": "safetensors", "base_model": "org/base", "expert_ablation": True},
+            {"name": "plain", "format": "safetensors", "base_model": "org/base", "expert_ablation": False},
+        ],
+    )
+    monkeypatch.setattr(
+        app_main.ollama_manager, "list_outputs",
+        lambda: [{"name": "base", "architectures": ["LlamaForCausalLM"]}],
+    )
+    monkeypatch.setattr(app_main, "suggest_merge_base", lambda base_model, outputs: "base")
+    monkeypatch.setattr(app_main, "adapter_supported_by_ollama", lambda architectures: True)
+    listed = {item["name"]: item["ollama_adapter_supported"] for item in app_main.list_loras()}
+    assert listed == {"qwen4": False, "plain": True}
+
+
 def test_patch_merge_refuses_adapter_features_it_cannot_apply():
     plain = SimpleNamespace(
         use_dora=False, fan_in_fan_out=False, lora_bias=False, modules_to_save=None,
@@ -2288,20 +2384,32 @@ def test_merge_patches_weight_files_only_when_the_model_cannot_be_loaded(tmp_pat
     _write_safetensors(base / "model.safetensors", {"w": [1000, 250]})
     weights = (base / "model.safetensors").stat().st_size
 
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
     monkeypatch.setattr(lora_merge, "available_memory", lambda: weights * 10)
-    assert lora_merge.choose_strategy(base) == "load"
+    assert lora_merge.choose_strategy(base, adapter) == "load"
     # Loading needs the weights in RAM with room to spare.
     monkeypatch.setattr(lora_merge, "available_memory", lambda: weights)
-    assert lora_merge.choose_strategy(base) == "patch"
+    assert lora_merge.choose_strategy(base, adapter) == "patch"
     # Not knowing keeps the long-standing behaviour.
     monkeypatch.setattr(lora_merge, "available_memory", lambda: None)
-    assert lora_merge.choose_strategy(base) == "load"
+    assert lora_merge.choose_strategy(base, adapter) == "load"
+
+    # An expert ablation next to the adapter is only ever written into the
+    # weight files: loading and saving the model would not apply it.
+    with_experts = tmp_path / "with-experts"
+    with_experts.mkdir()
+    (with_experts / lora_merge.EXPERT_ABLATION_FILE).write_bytes(b"")
+    monkeypatch.setattr(lora_merge, "available_memory", lambda: weights * 10)
+    assert lora_merge.choose_strategy(base, with_experts) == "patch"
+    with pytest.raises(RuntimeError, match="--strategy patch"):
+        lora_merge.load_merge(base, with_experts, tmp_path / "out")
 
     calls = []
     monkeypatch.setattr(lora_merge, "patch_merge", lambda *args: calls.append(("patch", args)))
     monkeypatch.setattr(lora_merge, "load_merge", lambda *args: calls.append(("load", args)))
-    monkeypatch.setattr(lora_merge, "choose_strategy", lambda base: "patch")
-    arguments = (base, tmp_path / "adapter", tmp_path / "out", 1.5)
+    monkeypatch.setattr(lora_merge, "choose_strategy", lambda base, adapter: "patch")
+    arguments = (base, adapter, tmp_path / "out", 1.5)
     lora_merge.merge(*arguments)
     lora_merge.merge(*arguments, strategy="load")
     lora_merge.merge(*arguments, strategy="patch")

@@ -1643,9 +1643,12 @@ def list_loras():
         item["suggested_base"] = suggested
         architectures = outputs[suggested]["architectures"] if suggested else []
         # None means "no local base found, support unknown" — the UI only
-        # nudges toward merging when this is definitively False.
+        # nudges toward merging when this is definitively False. An adapter
+        # with an expert ablation is only complete once merged, whatever the
+        # architecture.
         item["ollama_adapter_supported"] = (
-            adapter_supported_by_ollama(architectures) if architectures else None
+            False if item.get("expert_ablation")
+            else adapter_supported_by_ollama(architectures) if architectures else None
         )
     return items
 

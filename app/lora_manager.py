@@ -17,6 +17,7 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 
+from .lora_merge import EXPERT_ABLATION_FILE
 from .ollama_import import OllamaClient, complete_safetensors_directory, format_bytes
 
 
@@ -102,6 +103,9 @@ def inspect_adapter(directory: Path) -> dict:
         "base_model": base_model,
         "r": rank,
         "lora_alpha": lora_alpha,
+        # Part of the edit that only merging applies (see lora_merge.py).
+        "expert_ablation": bool(config_paths)
+        and (directory / config_paths[0].parent / EXPERT_ABLATION_FILE).is_file(),
         "files": [path.as_posix() for path in files],
         "size": sum((directory / path).stat().st_size for path in files),
     }
@@ -137,6 +141,7 @@ class LoRAManager:
         "adapter_model*.safetensors", "**/adapter_model*.safetensors",
         "adapter_model*.bin", "**/adapter_model*.bin",
         "adapter_model*.json", "**/adapter_model*.json",
+        EXPERT_ABLATION_FILE, f"**/{EXPERT_ABLATION_FILE}",
         "README*", "LICENSE*",
     ]
 
@@ -331,6 +336,11 @@ class LoRAManager:
         if directory.parent != self.root.resolve() or not directory.is_dir():
             raise ValueError("找不到 LoRA")
         details = inspect_adapter(directory)
+        if details["expert_ablation"]:
+            raise ValueError(
+                "這個 adapter 附有 routed experts 的消融檔，Ollama 的 adapter 匯入不會套用它；"
+                "請先合併為完整模型"
+            )
         task = self._new_task(
             "import", name, model_name=model_name, base_model=base_model,
             base_url=base_url.rstrip("/"), bytes_total=details["size"],
