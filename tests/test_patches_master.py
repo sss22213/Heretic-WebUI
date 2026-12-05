@@ -11,9 +11,12 @@ import ast
 import collections.abc
 import contextlib
 import copy
+import functools
 import json
+import math
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -523,8 +526,168 @@ def test_low_vram_packed_weights_are_kept_out_of_parameters_and_buffers(patched)
     assert "_parameters.pop(name" in source
     assert "register_buffer" not in source and "register_parameter" not in source
     assert "_is_hf_initialized = True" in source
-    assert "register_forward_pre_hook(_unpack)" in source
-    assert "register_forward_hook(_discard, always_call=True)" in source
+
+
+class _FakeTensor:
+    def __init__(self, shape, dtype="bf16"):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+
+    def detach(self):
+        return self
+
+    def reshape(self, *shape):
+        total = math.prod(self.shape)
+        known = math.prod(size for size in shape if size != -1)
+        return _FakeTensor([total // known if size == -1 else size for size in shape], self.dtype)
+
+    def to(self, dtype):
+        return _FakeTensor(self.shape, dtype)
+
+
+def _forward_stub(*args, **kwargs):
+    raise AssertionError("packing must not run a forward pass")
+
+
+def _packing_namespace(patched, monkeypatch, quantized):
+    def quantize_4bit(value, blocksize, quant_type):
+        quantized.append((value.shape, blocksize, quant_type))
+        total = math.prod(value.shape)
+        return (
+            _FakeTensor((total // 2, 1), "uint8"),
+            SimpleNamespace(absmax=_FakeTensor((total // blocksize,), "float32")),
+        )
+
+    monkeypatch.setitem(sys.modules, "bitsandbytes", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "bitsandbytes.functional", SimpleNamespace(quantize_4bit=quantize_4bit)
+    )
+    constants = [
+        node for node in patched.low_vram.body
+        if isinstance(node, ast.Assign)
+        and node.targets[0].id in ("PACKED_ATTRIBUTE", "BLOCK_SIZE", "QUANT_TYPE")
+    ]
+    assert len(constants) == 3
+    return _run(
+        [*constants, _function(patched.low_vram, "_pack")],
+        {"Module": object, "Tensor": _FakeTensor, "partial": functools.partial, "_forward": _forward_stub},
+    )
+
+
+class _FakeExperts:
+    def __init__(self, names):
+        self._parameters = dict.fromkeys(names, "placeholder")
+
+    def forward(self):
+        return "own forward"
+
+
+def test_low_vram_packs_each_expert_into_rows_of_its_own(patched, monkeypatch):
+    quantized = []
+    namespace = _packing_namespace(patched, monkeypatch, quantized)
+    pack, attribute = namespace["_pack"], namespace["PACKED_ATTRIBUTE"]
+
+    module = _FakeExperts(["gate_up_proj", "down_proj"])
+    own_forward = module.forward
+    pack(module, "gate_up_proj", _FakeTensor((16, 64, 32)))
+    pack(module, "down_proj", _FakeTensor((16, 32, 32)))
+
+    # One call per parameter, with one row per expert and without the second
+    # quantization of the scales, which could not be undone for single experts.
+    assert quantized == [((16, 64 * 32), 64, "nf4"), ((16, 32 * 32), 64, "nf4")]
+    blocks, scales, shape, dtype = module.__dict__[attribute]["gate_up_proj"]
+    assert blocks.shape == (16, 64 * 32 // 2)
+    # A scale per block of 64 weights, held in the data type of the weights.
+    assert (scales.shape, scales.dtype) == ((16, 32), "bf16")
+    assert (shape, dtype) == ((16, 64, 32), "bf16")
+    assert module.__dict__[attribute]["down_proj"][0].shape == (16, 32 * 32 // 2)
+    # Gone as parameters, and the forward pass is replaced exactly once,
+    # wrapping the module's own.
+    assert module._parameters == {} and module._is_hf_initialized is True
+    assert module.forward.func is _forward_stub
+    assert module.forward.args == (module, own_forward)
+
+
+def test_low_vram_refuses_experts_whose_blocks_would_span_two_experts(patched, monkeypatch):
+    quantized = []
+    pack = _packing_namespace(patched, monkeypatch, quantized)["_pack"]
+    module = _FakeExperts(["down_proj"])
+    with pytest.raises(Exception, match="do not divide into blocks of 64"):
+        pack(module, "down_proj", _FakeTensor((16, 10, 10)))
+    # Nothing was touched.
+    assert not quantized and module._parameters == {"down_proj": "placeholder"}
+
+
+def test_low_vram_forward_only_takes_the_routed_path_for_the_layout_it_computes(patched):
+    events = []
+
+    class Experts:
+        has_gate = True
+        has_bias = False
+        is_transposed = False
+        has_post_expert_norm = False
+        _is_expert_parallel = False
+
+        def __init__(self, names):
+            self._packed_parameters = dict.fromkeys(names, "packed")
+
+    def own_forward(*args, **kwargs):
+        events.append(("own forward", args, kwargs, sorted(
+            name for name in module.__dict__ if name.endswith("_proj")
+        )))
+        if kwargs.get("fail"):
+            raise RuntimeError("forward failed")
+        return "own result"
+
+    namespace = _run(
+        [
+            _function(patched.low_vram, "_has_plain_gated_layout"),
+            _function(patched.low_vram, "_forward"),
+        ],
+        {
+            "Module": object, "Callable": collections.abc.Callable, "Any": Any,
+            "PACKED_ATTRIBUTE": "_packed_parameters",
+            "_unpack": lambda module, name: f"all of {name}",
+            "_routed_forward": lambda module, *args, **kwargs: ("routed", args, kwargs),
+        },
+    )
+    forward = namespace["_forward"]
+
+    module = Experts(["gate_up_proj", "down_proj"])
+    assert forward(module, own_forward, "hidden", "index", "weights") == (
+        "routed", ("hidden", "index", "weights"), {},
+    )
+    assert not events
+
+    # Biases, transposed weights, a missing gate, a norm after each expert or
+    # expert parallelism are not what the routed pass computes: the module's
+    # own forward pass runs instead, with all weights unpacked for its duration.
+    for attribute, value in (
+        ("has_bias", True), ("is_transposed", True), ("has_gate", False),
+        ("has_post_expert_norm", True), ("_is_expert_parallel", True),
+    ):
+        module = Experts(["gate_up_proj", "down_proj"])
+        setattr(module, attribute, value)
+        events.clear()
+        assert forward(module, own_forward, "hidden") == "own result"
+        assert events == [("own forward", ("hidden",), {}, ["down_proj", "gate_up_proj"])]
+        assert "gate_up_proj" not in module.__dict__ and "down_proj" not in module.__dict__
+
+    # So are other parameter names, and classes Transformers did not describe.
+    module = Experts(["up_proj", "down_proj"])
+    assert forward(module, own_forward, "hidden") == "own result"
+
+    class Undescribed:
+        def __init__(self):
+            self._packed_parameters = dict.fromkeys(["gate_up_proj", "down_proj"], "packed")
+
+    module = Undescribed()
+    assert forward(module, own_forward, "hidden") == "own result"
+
+    # The unpacked weights do not outlive a failed forward pass either.
+    with pytest.raises(RuntimeError):
+        forward(module, own_forward, "hidden", fail=True)
+    assert "gate_up_proj" not in module.__dict__ and "down_proj" not in module.__dict__
 
 
 def test_generate_renders_with_thinking_kwargs(patched):

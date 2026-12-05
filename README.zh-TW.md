@@ -115,7 +115,7 @@ docker compose up --build -d
 | `0002-evaluate-without-thinking.patch` | 新增 `disable_thinking` 設定：擷取方向、評分，以及自動偵測 Chain-of-Thought response prefix 時，都以 `enable_thinking=False` 套用 chat template。 |
 | `0003-keep-invocation-automation-keys.patch` | 從既有 checkpoint 繼續時（例如重新匯出 Pareto front 上的其他 trial），`trial_index`、`checkpoint_action`、`model_action`、`export_strategy`、`max_shard_size` 以這次執行的值為準，不會被 checkpoint 內存的值蓋掉。 |
 | `0004-trust-remote-code-setting.patch` | 補回 Heretic 2.x 拿掉的 `trust_remote_code` 設定（2.x 改成在終端機互動詢問，沒有終端機的任務無法回答）。任務表單開啟「信任模型 repo 的自訂程式碼」時，tokenizer、processor 與模型載入都會執行 repo 內附的程式碼；此設定不會存進 checkpoint 或 `reproduce.json`。 |
-| `0005-low-vram-moe-loading.patch` | 新增 `low_vram_moe` 設定，給 routed experts 以三維張量融合存放的 MoE 模型（Qwen4 系列）使用。bitsandbytes 無法量化這種張量，所以這類模型需要遠超過消費級顯卡的 VRAM。開啟後 experts 在載入時壓成 4-bit、每次 forward 才還原，模型自己排除在裝置配置之外的參數（Qwen4 的逐層 n-gram 查表）則留在系統 RAM。這樣載入的模型 Heretic 會拒絕合併，請改匯出 adapter。 |
+| `0005-low-vram-moe-loading.patch` | 新增 `low_vram_moe` 設定，給 routed experts 以三維張量融合存放的 MoE 模型（Qwen4 系列）使用。bitsandbytes 無法量化這種張量，所以這類模型需要遠超過消費級顯卡的 VRAM。開啟後 experts 在載入時壓成 4-bit，forward 時只還原當下 token 實際被分派到的 experts，模型自己排除在裝置配置之外的參數（Qwen4 的逐層 n-gram 查表）則留在系統 RAM。這樣載入的模型 Heretic 會拒絕合併，請改匯出 adapter。 |
 
 這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 
@@ -149,7 +149,7 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 ## 選項說明
 
 - `bnb_4bit`：降低載入與分析所需 VRAM；完整模型匯出仍可能需要大量系統 RAM。
-- `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化，必須選 `adapter` 匯出，且只支援一般任務（master channel）。
+- `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化，必須選 `adapter` 匯出，且只支援一般任務（master channel）。Heretic 在這類模型上只修改注意力輸出與 shared expert，不會修改 routed experts，拒絕率的降幅因此有限（Qwen4-35B-A3B 實測 400 個 trial 最低 39/100）。
 - `merge`：輸出可直接由 Transformers 載入的完整模型。
 - `adapter`：只輸出 abliteration LoRA，磁碟與合併 RAM 需求較低。
 - `Trials`：Heretic 的 Optuna 最佳化次數。上游預設為 200。

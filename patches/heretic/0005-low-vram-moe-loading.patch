@@ -23,10 +23,10 @@ index 71f82fe..2e23a17 100644
          description="Device map to pass to Accelerate when loading the model.",
 diff --git a/src/heretic/low_vram.py b/src/heretic/low_vram.py
 new file mode 100644
-index 0000000..6d9b556
+index 0000000..f85ef84
 --- /dev/null
 +++ b/src/heretic/low_vram.py
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,580 @@
 +# SPDX-License-Identifier: AGPL-3.0-or-later
 +
 +"""
@@ -37,8 +37,8 @@ index 0000000..6d9b556
 +* The routed experts. Recent Transformers keeps all experts of a layer in one 3-D
 +  parameter instead of one linear module per expert, and bitsandbytes only replaces
 +  linear modules, so with 4-bit quantization they stay in full precision. Here each
-+  such parameter is packed into 4-bit blocks the moment it is loaded, and unpacked for
-+  the duration of the forward pass of its module.
++  such parameter is packed into 4-bit blocks the moment it is loaded, and a forward
++  pass unpacks the experts its tokens are routed to.
 +
 +* Parameters the model itself declares too large for an accelerator
 +  (`_no_placement_params`, such as Qwen4's per-layer n-gram table). Transformers keeps
@@ -56,6 +56,7 @@ index 0000000..6d9b556
 +import re
 +from collections.abc import Callable, Iterator
 +from contextlib import contextmanager
++from functools import partial
 +from typing import Any
 +
 +import torch
@@ -67,9 +68,21 @@ index 0000000..6d9b556
 +
 +from .utils import print
 +
-+# Instance attribute mapping the name of each packed parameter to its 4-bit blocks,
-+# their quantization state and the shape of the original parameter.
++# Instance attribute mapping the name of each packed parameter to its 4-bit blocks
++# and their scales, both with one row per expert, and to the shape and data type of
++# the original parameter.
 +PACKED_ATTRIBUTE = "_packed_parameters"
++
++# Same scheme as Heretic's bitsandbytes configuration for linear modules.
++BLOCK_SIZE = 64
++QUANT_TYPE = "nf4"
++
++# Upper bound on the full-precision expert weights a forward pass holds at a time.
++UNPACKED_BYTES = 2**29
++
++# Upper bound on the rows of the padded batch that computes experts with few tokens
++# in one matrix product. Experts with more tokens than fit get a product of their own.
++PADDED_ROWS = 2**15
 +
 +
 +def fused_parameter_names(module: Module) -> tuple[str, ...]:
@@ -90,13 +103,19 @@ index 0000000..6d9b556
 +    from bitsandbytes.functional import quantize_4bit
 +
 +    shape = tuple(value.shape)
++    num_experts = shape[0]
 +
-+    # Same scheme as Heretic's bitsandbytes configuration for linear modules.
-+    packed, state = quantize_4bit(
-+        value.detach().reshape(-1, shape[-1]),
-+        blocksize=64,
-+        compress_statistics=True,
-+        quant_type="nf4",
++    if (shape[1] * shape[2]) % BLOCK_SIZE != 0:
++        # A block would then span two experts, and neither could be unpacked alone.
++        raise Exception(
++            f"low_vram_moe cannot pack {name}: the {shape[1]}x{shape[2]} weights of an expert "
++            f"do not divide into blocks of {BLOCK_SIZE}."
++        )
++
++    blocks, state = quantize_4bit(
++        value.detach().reshape(num_experts, -1),
++        blocksize=BLOCK_SIZE,
++        quant_type=QUANT_TYPE,
 +    )
 +
 +    # The weights no longer exist as a parameter: nothing must count, move, save
@@ -112,24 +131,151 @@ index 0000000..6d9b556
 +    # memory, expecting the model's initialization to fill it in again.
 +    if PACKED_ATTRIBUTE not in module.__dict__:
 +        module.__dict__[PACKED_ATTRIBUTE] = {}
-+        module.register_forward_pre_hook(_unpack)
-+        module.register_forward_hook(_discard, always_call=True)
++        # An instance attribute takes precedence over the method of the class.
++        module.forward = partial(_forward, module, module.forward)
 +
-+    module.__dict__[PACKED_ATTRIBUTE][name] = (packed, state, shape)
++    module.__dict__[PACKED_ATTRIBUTE][name] = (
++        blocks.reshape(num_experts, -1),
++        # The scale of a block is the largest magnitude in it, which is one of the
++        # weights, so their data type holds it exactly.
++        state.absmax.to(value.dtype).reshape(num_experts, -1),
++        shape,
++        value.dtype,
++    )
 +
 +
-+def _unpack(module: Module, args: Any):
++def _unpack(module: Module, name: str, experts: Tensor | None = None) -> Tensor:
++    """Returns the weights of the given experts (by default all) in full precision."""
 +    from bitsandbytes.functional import dequantize_4bit
 +
-+    for name, (packed, state, shape) in module.__dict__[PACKED_ATTRIBUTE].items():
-+        # A plain attribute under the parameter's name is all the module's own
-+        # forward pass needs to find its weights.
-+        module.__dict__[name] = dequantize_4bit(packed, state).reshape(shape)
++    blocks, scales, shape, dtype = module.__dict__[PACKED_ATTRIBUTE][name]
++
++    if experts is not None:
++        blocks = blocks[experts]
++        scales = scales[experts]
++
++    weights = torch.empty((blocks.shape[0], *shape[1:]), dtype=dtype, device=blocks.device)
++
++    dequantize_4bit(
++        blocks.reshape(-1, 1),
++        absmax=scales.reshape(-1).float(),
++        out=weights,
++        blocksize=BLOCK_SIZE,
++        quant_type=QUANT_TYPE,
++    )
++
++    return weights
 +
 +
-+def _discard(module: Module, args: Any, output: Any):
-+    for name in module.__dict__[PACKED_ATTRIBUTE]:
-+        module.__dict__.pop(name, None)
++def _has_plain_gated_layout(module: Module) -> bool:
++    """
++    Whether each expert of `module` is the pair of bias-free matrices that
++    `_routed_forward` computes. The attributes are the ones Transformers gives
++    every experts class it can compute in more than one way.
++    """
++    return (
++        set(module.__dict__[PACKED_ATTRIBUTE]) == {"gate_up_proj", "down_proj"}
++        and getattr(module, "has_gate", False)
++        and not getattr(module, "has_bias", True)
++        and not getattr(module, "is_transposed", True)
++        and not getattr(module, "has_post_expert_norm", True)
++        and not getattr(module, "_is_expert_parallel", True)
++    )
++
++
++def _forward(module: Module, original_forward: Callable, *args: Any, **kwargs: Any) -> Any:
++    if _has_plain_gated_layout(module):
++        return _routed_forward(module, *args, **kwargs)
++
++    # Any other layout: all weights in full precision under the parameters' names
++    # is what the module's own forward pass expects to find.
++    names = list(module.__dict__[PACKED_ATTRIBUTE])
++
++    for name in names:
++        module.__dict__[name] = _unpack(module, name)
++
++    try:
++        return original_forward(*args, **kwargs)
++    finally:
++        for name in names:
++            module.__dict__.pop(name, None)
++
++
++def _routed_forward(
++    module: Module,
++    hidden_states: Tensor,
++    top_k_index: Tensor,
++    top_k_weights: Tensor,
++) -> Tensor:
++    """
++    Computes what the module's own forward pass computes, unpacking only the experts
++    that tokens are routed to. Generating one token for a batch of prompts uses a
++    fraction of the experts of a layer, and unpacking them is most of the work.
++    """
++    num_tokens, num_top_k = top_k_index.shape
++
++    # One row per pair of a token and an expert it is routed to, ordered by expert.
++    expert_ids, order = torch.sort(top_k_index.reshape(-1), stable=True)
++    routed, group, counts = torch.unique_consecutive(
++        expert_ids,
++        return_inverse=True,
++        return_counts=True,
++    )
++    starts = torch.cumsum(counts, dim=0) - counts
++    # The position of each row among the rows of its expert.
++    position = torch.arange(group.numel(), device=group.device) - starts[group]
++    inputs = hidden_states[order // num_top_k]
++    outputs = torch.empty_like(inputs)
++
++    counts = counts.tolist()
++    starts = starts.tolist()
++
++    packed = module.__dict__[PACKED_ATTRIBUTE]
++    expert_bytes = sum(
++        torch.Size(shape[1:]).numel() * dtype.itemsize for _, _, shape, dtype in packed.values()
++    )
++    chunk_size = max(1, UNPACKED_BYTES // expert_bytes)
++
++    for first in range(0, len(counts), chunk_size):
++        chunk_counts = counts[first : first + chunk_size]
++        rows: Any = slice(starts[first], starts[first] + sum(chunk_counts))
++        gate_up = _unpack(module, "gate_up_proj", routed[first : first + chunk_size])
++        down = _unpack(module, "down_proj", routed[first : first + chunk_size])
++
++        # All experts with few rows go through one padded batch: thousands of small
++        # matrix products per generated token would cost more than their arithmetic.
++        # An expert with more rows than the batch has room for gets its own product.
++        limit = PADDED_ROWS // len(chunk_counts)
++        width = max((count for count in chunk_counts if count <= limit), default=0)
++
++        if width > 0:
++            if max(chunk_counts) > limit:
++                few = torch.tensor(
++                    [count <= limit for count in chunk_counts],
++                    device=group.device,
++                )
++                rows = few[group[rows] - first].nonzero().squeeze(1) + rows.start
++
++            expert = group[rows] - first
++            batch = inputs.new_zeros(len(chunk_counts), width, inputs.shape[-1])
++            batch[expert, position[rows]] = inputs[rows]
++            batch = torch.bmm(batch, gate_up.transpose(1, 2))
++            batch = torch.bmm(module._apply_gate(batch), down.transpose(1, 2))
++            outputs[rows] = batch[expert, position[rows]]
++
++        for index, count in enumerate(chunk_counts):
++            if count > limit:
++                rows = slice(starts[first + index], starts[first + index] + count)
++                outputs[rows] = module._apply_gate(inputs[rows] @ gate_up[index].T) @ down[index].T
++
++    in_token_order = torch.empty_like(outputs)
++    in_token_order[order] = outputs
++
++    return (
++        (in_token_order.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1))
++        .sum(dim=1)
++        .to(hidden_states.dtype)
++    )
 +
 +
 +@contextmanager
@@ -440,9 +586,9 @@ index 0000000..6d9b556
 +            # loaded in full before they could be packed.
 +            _pack(module, parameter_name, parameter.to(device))
 +
-+        for packed, state, shape in module.__dict__.get(PACKED_ATTRIBUTE, {}).values():
-+            packed_bytes += packed.numel() * packed.element_size()
-+            full_bytes += torch.Size(shape).numel() * state.dtype.itemsize
++        for blocks, scales, shape, dtype in module.__dict__.get(PACKED_ATTRIBUTE, {}).values():
++            packed_bytes += blocks.numel() + scales.numel() * scales.element_size()
++            full_bytes += torch.Size(shape).numel() * dtype.itemsize
 +            packed_count += 1
 +
 +    if packed_count:
