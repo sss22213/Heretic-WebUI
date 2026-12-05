@@ -46,7 +46,7 @@ GGUF 產物暫存在 `outputs/.gguf/<output-name>/`。轉換先寫入 `.partial`
 
 Qwen3.5/3.6 VL 等多模態 output 會以純文字方式轉換：轉換器會略過視覺塔張量，產出的 Ollama 模型不支援影像輸入。若 `config.json` 宣告了多 token 預測層（`mtp_num_hidden_layers`），轉換會自動加上 `--no-mtp` — Heretic 經 Transformers 讀寫後會遺失 `mtp.*` 權重，若 GGUF 仍宣告該層將無法載入。
 
-Docker image 在建置時會從 llama.cpp 編譯 `llama-quantize` 並安裝轉換器依賴。預設固定在已確認支援 `Gemma4UnifiedForConditionalGeneration` 與 `Qwen3_5ForConditionalGeneration` 的 commit `e3546c7948e3af463d0b401e6421d5a4c2faf565`；也可用 build argument 指定其他 llama.cpp branch、tag 或 commit：
+Docker image 在建置時會從 llama.cpp 編譯 `llama-quantize` 並安裝轉換器依賴。預設固定在已確認支援 `Gemma4UnifiedForConditionalGeneration`、`Qwen3_5ForConditionalGeneration` 與 `Qwen4MoeForConditionalGeneration` 的 commit `fac2b1567e5ad734819fb2d30287d7e64721255d`（tag `b13016`）。這個版本新轉出的 GGUF 需要較新的 Ollama 才載得進去：Qwen3.5 系列（含 3.6／3.8）需要 0.40.18 以上，Qwen4 需要 0.40.21 以上；Ollama 版本不足時，匯入會在開始轉換前就停下來說明（先前已轉好的 GGUF 不受影響）。Qwen4 另外需要原始 repo 的 `tokenizer-compat/` 資料夾在 output 內，合併時以 Hugging Face model ID 當基底就會一併帶入；也可用 build argument 指定其他 llama.cpp branch、tag 或 commit：
 
 ```bash
 docker compose build --build-arg LLAMA_CPP_REF=master webui

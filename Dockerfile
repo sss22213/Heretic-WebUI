@@ -2,7 +2,7 @@
 FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime AS llama-cpp-builder
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG LLAMA_CPP_REF=e3546c7948e3af463d0b401e6421d5a4c2faf565
+ARG LLAMA_CPP_REF=fac2b1567e5ad734819fb2d30287d7e64721255d
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake git \
     && rm -rf /var/lib/apt/lists/*

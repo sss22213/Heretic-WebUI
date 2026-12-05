@@ -139,7 +139,7 @@ Conversion writes to `.partial` files and renames them atomically after success.
 
 Multimodal outputs such as the Qwen3.5/3.6 VL family are converted text-only: vision tower tensors are skipped by the converter and image input is not available in the resulting Ollama model. When `config.json` advertises multi-token-prediction layers (`mtp_num_hidden_layers`), the conversion automatically passes `--no-mtp`, because Heretic's Transformers round-trip drops the `mtp.*` head tensors and a GGUF that still declares them cannot be loaded.
 
-The Docker image builds `llama-quantize` from llama.cpp. The default llama.cpp revision is pinned to commit `e3546c7948e3af463d0b401e6421d5a4c2faf565`, which has been verified with `Gemma4UnifiedForConditionalGeneration` and `Qwen3_5ForConditionalGeneration`. Override it with:
+The Docker image builds `llama-quantize` from llama.cpp. The default llama.cpp revision is pinned to commit `fac2b1567e5ad734819fb2d30287d7e64721255d` (tag `b13016`), which has been verified with `Gemma4UnifiedForConditionalGeneration`, `Qwen3_5ForConditionalGeneration` and `Qwen4MoeForConditionalGeneration`. GGUFs freshly converted by this revision need a recent Ollama to load: 0.40.18 or later for the Qwen3.5 family (including 3.6 and 3.8) and 0.40.21 or later for Qwen4; with an older Ollama the import stops before converting and says so (GGUFs converted earlier are unaffected). Qwen4 also needs the original repository's `tokenizer-compat/` folder in the output, which merging with a Hugging Face model ID as the base brings along. Override it with:
 
 ```bash
 docker compose build --build-arg LLAMA_CPP_REF=master webui

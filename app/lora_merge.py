@@ -31,6 +31,7 @@ LOAD_MERGE_RAM_FRACTION = 0.9
 # How PEFT names the two factors of a LoRA update on a linear module.
 LORA_KEY = re.compile(r"^base_model\.model\.(?P<module>.+)\.lora_(?P<side>[AB])\.weight$")
 INDEX_FILE = "model.safetensors.index.json"
+OTHER_WEIGHT_SUFFIXES = {".bin", ".pth", ".pt", ".gguf", ".onnx", ".h5", ".msgpack", ".ot"}
 # Heretic's low-VRAM MoE mode writes this next to the adapter (see low_vram.py
 # in patches/heretic/0005): for every ablated output projection of fused routed
 # experts, the unit vector `<tensor>.direction` and the scalar `<tensor>.weight`.
@@ -43,22 +44,35 @@ class PatchUnsupported(Exception):
 
 
 def auxiliary_files(base: Path, output: Path) -> list[Path]:
-    """Base-model files to copy alongside the merged weights.
+    """Base-model files to copy alongside the merged weights, relative to the base.
 
     save_pretrained only writes config and weights; tokenizer, processor and
     chat template files must come from the base model. Weight shards and
-    files already produced by save_pretrained are excluded.
+    files already produced by save_pretrained are excluded. Subfolders come
+    along (Qwen4 keeps the tokenizer files that llama.cpp converts from in
+    tokenizer-compat/), without the weights in other formats some repos keep
+    in one.
     """
     results = []
-    for path in sorted(base.iterdir()):
-        if not path.is_file() or path.name.startswith("."):
+    for path in sorted(base.rglob("*")):
+        relative = path.relative_to(base)
+        if not path.is_file() or any(part.startswith(".") for part in relative.parts):
             continue
-        if path.suffix == ".safetensors" or path.name == "model.safetensors.index.json":
+        if path.suffix == ".safetensors" or relative.name == INDEX_FILE:
             continue
-        if (output / path.name).exists():
+        if len(relative.parts) > 1 and path.suffix in OTHER_WEIGHT_SUFFIXES:
             continue
-        results.append(path)
+        if (output / relative).exists():
+            continue
+        results.append(relative)
     return results
+
+
+def copy_auxiliary_files(base: Path, output: Path) -> None:
+    for relative in auxiliary_files(base, output):
+        print(f"複製附屬檔案：{relative}", flush=True)
+        (output / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(base / relative, output / relative)
 
 
 def model_class_name(base: Path) -> str | None:
@@ -333,9 +347,7 @@ def patch_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | Non
     index = base / INDEX_FILE
     if index.is_file():
         shutil.copy2(index, output / INDEX_FILE)
-    for path in auxiliary_files(base, output):
-        print(f"複製附屬檔案：{path.name}", flush=True)
-        shutil.copy2(path, output / path.name)
+    copy_auxiliary_files(base, output)
     print("合併完成", flush=True)
 
 
@@ -402,9 +414,7 @@ def load_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | None
     output.mkdir(parents=True, exist_ok=True)
     print(f"寫入合併後模型：{output}", flush=True)
     model.save_pretrained(output, safe_serialization=True)
-    for path in auxiliary_files(base, output):
-        print(f"複製附屬檔案：{path.name}", flush=True)
-        shutil.copy2(path, output / path.name)
+    copy_auxiliary_files(base, output)
     print("合併完成", flush=True)
 
 

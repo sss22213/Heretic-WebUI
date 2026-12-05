@@ -50,6 +50,7 @@ from app.ollama_import import (
     OllamaImportManager,
     complete_safetensors_directory,
     conversion_extra_args,
+    conversion_source_error,
     gguf_artifact_paths,
     gguf_file_name_error,
     model_has_vision,
@@ -59,6 +60,7 @@ from app.ollama_import import (
     model_architectures,
     normalize_extra_special_tokens,
     ollama_compatibility_error,
+    ollama_gguf_version_error,
     ollama_model_name_error,
     parse_modelfile,
     resolve_import_format,
@@ -1756,11 +1758,84 @@ def test_auto_import_uses_gguf_for_broken_safetensors_architectures():
     assert resolve_import_format("auto", gemma4) == "gguf"
     assert resolve_import_format("auto", qwen35) == "gguf"
     assert resolve_import_format("auto", ["Qwen3_5MoeForConditionalGeneration"]) == "gguf"
+    assert resolve_import_format("auto", ["Qwen4MoeForConditionalGeneration"]) == "gguf"
     assert resolve_import_format("auto", ["Qwen3ForCausalLM"]) == "safetensors"
     assert resolve_import_format("safetensors", gemma4) == "safetensors"
     assert resolve_import_format("gguf", []) == "gguf"
     with pytest.raises(ValueError, match="匯入格式"):
         resolve_import_format("invalid", gemma4)
+
+
+def test_qwen4_conversion_needs_the_compat_tokenizer(tmp_path: Path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["Qwen4MoeForConditionalGeneration"]})
+    )
+    (tmp_path / "tiktoken.model").write_bytes(b"vocab")
+    assert "tokenizer-compat" in conversion_source_error(tmp_path)
+
+    (tmp_path / "tokenizer-compat").mkdir()
+    (tmp_path / "tokenizer-compat" / "tokenizer.json").write_text("{}")
+    assert conversion_source_error(tmp_path) is None
+
+    (tmp_path / "tokenizer-compat" / "tokenizer.json").unlink()
+    (tmp_path / "tokenizer.json").write_text("{}")
+    assert conversion_source_error(tmp_path) is None
+
+    # Other architectures ship tokenizer.json or a sentencepiece model themselves.
+    (tmp_path / "tokenizer.json").unlink()
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"]}))
+    assert conversion_source_error(tmp_path) is None
+
+
+def test_fresh_gguf_conversions_need_an_ollama_that_can_load_them():
+    qwen4 = ["Qwen4MoeForConditionalGeneration"]
+    qwen35 = ["Qwen3_5ForConditionalGeneration"]
+
+    assert "0.40.21" in ollama_gguf_version_error("0.32.13", qwen4)
+    assert "0.40.21" in ollama_gguf_version_error("0.40.20", qwen4)
+    assert ollama_gguf_version_error("0.40.21", qwen4) is None
+    assert ollama_gguf_version_error("0.41.0-rc1", qwen4) is None
+    assert "0.40.18" in ollama_gguf_version_error("0.40.17", qwen35)
+    assert ollama_gguf_version_error("0.40.18", qwen35) is None
+    assert ollama_gguf_version_error("0.32.13", ["Gemma4UnifiedForConditionalGeneration"]) is None
+    # An unparseable version must not block the import.
+    assert ollama_gguf_version_error("未知", qwen4) is None
+    assert ollama_gguf_version_error("", qwen4) is None
+
+
+def test_qwen4_without_compat_tokenizer_fails_before_converting(tmp_path: Path, monkeypatch):
+    output_root = tmp_path / "outputs"
+    source = output_root / "qwen4"
+    source.mkdir(parents=True)
+    (source / "config.json").write_text(
+        json.dumps({"architectures": ["Qwen4MoeForConditionalGeneration"]})
+    )
+    (source / "model.safetensors").write_bytes(b"source-weights")
+    tools = tmp_path / "llama.cpp"
+    quantizer = tools / "build" / "bin" / "llama-quantize"
+    quantizer.parent.mkdir(parents=True)
+    (tools / "convert_hf_to_gguf.py").write_text(
+        f"from pathlib import Path\nPath({str(tmp_path / 'converted')!r}).touch()\n"
+    )
+    quantizer.write_text("#!/bin/sh\nexit 0\n")
+    quantizer.chmod(0o755)
+    monkeypatch.setattr("app.ollama_import.LLAMA_CPP_DIR", tools)
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    item = OllamaImport(
+        id="qwen4-test", status="running", output_name="qwen4", model_name="qwen4-heretic",
+        base_url="http://ollama:11434", quantize="q4_K_M",
+        created_at="2026-01-01T00:00:00+00:00", resolved_format="gguf",
+    )
+    manager.current = item
+    manager._persist(item)
+
+    with pytest.raises(RuntimeError, match="tokenizer-compat"):
+        manager._ensure_gguf(item, source, "0.40.21")
+    (source / "tokenizer-compat").mkdir()
+    (source / "tokenizer-compat" / "tokenizer.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="0.40.21"):
+        manager._ensure_gguf(item, source, "0.32.13")
+    assert not (tmp_path / "converted").exists()
 
 
 def test_extra_special_token_list_is_normalized_without_mutating_input():
@@ -2105,6 +2180,24 @@ def test_merge_auxiliary_files_exclude_weights_hidden_and_existing(tmp_path: Pat
     (output / "config.json").write_text("{}")
 
     assert [path.name for path in auxiliary_files(base, output)] == ["tokenizer.json"]
+
+    # Subfolders come along with their place in the tree, except weights in
+    # other formats and anything hidden.
+    (base / "tokenizer-compat").mkdir()
+    (base / "tokenizer-compat" / "merges.txt").write_text("a b")
+    (base / "onnx").mkdir()
+    (base / "onnx" / "model.onnx").write_bytes(b"w")
+    (base / "onnx" / "extra.safetensors").write_bytes(b"w")
+    (base / ".cache").mkdir()
+    (base / ".cache" / "state.json").write_text("{}")
+    assert auxiliary_files(base, output) == [
+        Path("tokenizer-compat/merges.txt"), Path("tokenizer.json"),
+    ]
+    lora_merge.copy_auxiliary_files(base, output)
+    assert (output / "tokenizer-compat" / "merges.txt").read_text() == "a b"
+    assert (output / "tokenizer.json").is_file() and not (output / "onnx").exists()
+    # What is already there is left alone.
+    assert auxiliary_files(base, output) == []
     assert model_class_name(base) is None
     (base / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
     assert model_class_name(base) == "Qwen3_5ForConditionalGeneration"

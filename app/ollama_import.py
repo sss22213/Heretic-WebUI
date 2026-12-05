@@ -32,10 +32,23 @@ PROJECTOR_DISK_RESERVE = 3 * 1024**3
 # Ollama 0.31.2's converter emits block_count including the MTP layer without
 # the mtp.* tensors (missing tensor 'blk.64.attn_norm.weight') and a projector
 # blob its CLIP loader rejects, so the created model cannot load.
+# Qwen4: only Ollama 0.40.21+ runs it, and from 0.34.1 Ollama no longer builds
+# GGUFs from safetensors, so llama.cpp has to do the conversion.
 GGUF_REQUIRED_ARCHITECTURES = {
     "Gemma4UnifiedForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+}
+# Oldest Ollama whose bundled llama.cpp loads the GGUF this image's llama.cpp
+# writes. Qwen4: the qwen4 manifests in Ollama's library carry
+# "requires": "0.40.21". Qwen3.5 family: the converter now writes the merged
+# attn_qkv_gate / ssm_beta_alpha tensors (llama.cpp #32102), which Ollama
+# first bundles in 0.40.18.
+GGUF_MIN_OLLAMA_VERSION = {
+    "Qwen4MoeForConditionalGeneration": (0, 40, 21),
+    "Qwen3_5ForConditionalGeneration": (0, 40, 18),
+    "Qwen3_5MoeForConditionalGeneration": (0, 40, 18),
 }
 QUANTIZED_SIZE_RATIOS = {
     "q2_K": 0.2,
@@ -101,6 +114,44 @@ def ollama_compatibility_error(version: str, architectures: list[str]) -> str | 
             "請更新至支援此架構的 Ollama，或改用 GGUF 匯入格式（由 WebUI 內建的 llama.cpp 轉換）。"
         )
     return None
+
+
+def ollama_gguf_version_error(version: str, architectures: list[str]) -> str | None:
+    """Why this Ollama cannot load the GGUF llama.cpp will produce, if it cannot."""
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not match:
+        return None
+    current = tuple(int(part) for part in match.groups())
+    for architecture in architectures:
+        minimum = GGUF_MIN_OLLAMA_VERSION.get(architecture)
+        if minimum and current < minimum:
+            required = ".".join(str(part) for part in minimum)
+            return (
+                f"Ollama {version} 無法載入 {architecture} 的 GGUF，"
+                f"請先將 Ollama 更新至 {required} 以上再匯入。"
+            )
+    return None
+
+
+def conversion_source_error(source: Path) -> str | None:
+    """Why llama.cpp cannot write a loadable GGUF from this directory, if it cannot.
+
+    Qwen4 keeps a tiktoken tokenizer at the root and the BPE merges and chat
+    template under tokenizer-compat/. Without that folder the converter still
+    exits 0, but the GGUF has no merges and no runtime can load it ("cannot
+    find tokenizer merges in model file").
+    """
+    if "Qwen4MoeForConditionalGeneration" not in model_architectures(source):
+        return None
+    if (source / "tokenizer.json").is_file():
+        return None
+    if (source / "tokenizer-compat" / "tokenizer.json").is_file():
+        return None
+    return (
+        "此 Qwen4 模型缺少 tokenizer-compat/tokenizer.json，llama.cpp 轉出的 GGUF 會沒有 "
+        "BPE merges 而無法載入。合併時以 Hugging Face model ID（例如 Qwen/Qwen4-35B-A3B）"
+        "當基底就會帶入這個資料夾；現有的 output 可把原始 repo 的 tokenizer-compat/ 放進去後再匯入。"
+    )
 
 
 # Ollama rejects a name whose namespace, model or tag component exceeds
@@ -911,7 +962,9 @@ class OllamaImportManager:
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
-    def _ensure_gguf(self, item: OllamaImport, source: Path) -> Path:
+    def _ensure_gguf(
+        self, item: OllamaImport, source: Path, ollama_version: str | None = None
+    ) -> Path:
         bf16_path, final_path = gguf_artifact_paths(self.output_dir, item.output_name, item.quantize)
         final_path.parent.mkdir(parents=True, exist_ok=True)
         if final_path.is_file() and final_path.stat().st_size > 0:
@@ -934,6 +987,14 @@ class OllamaImportManager:
         source_size = sum(path.stat().st_size for path in importable_files(source))
         missing_bf16 = not bf16_path.is_file() or bf16_path.stat().st_size == 0
         missing_final = not final_path.is_file() or final_path.stat().st_size == 0
+        if missing_bf16:
+            # Only a fresh conversion is checked: a GGUF kept from an earlier
+            # llama.cpp still has the tensor layout older Ollama releases load.
+            blocker = conversion_source_error(source) or ollama_gguf_version_error(
+                ollama_version or "", model_architectures(source)
+            )
+            if blocker:
+                raise RuntimeError(blocker)
         required = 0
         if missing_bf16:
             required += source_size
@@ -1145,7 +1206,7 @@ class OllamaImportManager:
                     gguf_path = self._ensure_repo_gguf(item, hf_token)
                     upload = [gguf_path]
                 else:
-                    gguf_path = self._ensure_gguf(item, directory)
+                    gguf_path = self._ensure_gguf(item, directory, version)
                     upload = [gguf_path]
                     if item.attach_projector:
                         projector = self._ensure_projector(item, directory)
