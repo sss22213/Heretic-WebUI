@@ -1,0 +1,153 @@
+diff --git a/src/heretic/config.py b/src/heretic/config.py
+index 2e23a17..b4a3867 100644
+--- a/src/heretic/config.py
++++ b/src/heretic/config.py
+@@ -458,6 +458,17 @@ class Settings(BaseSettings):
+         description="Number of trials that use random sampling for the purpose of exploration.",
+     )
+ 
++    seed_trials: list[dict[str, float | str]] = Field(
++        default=[],
++        description=(
++            "Parameter sets a new study evaluates first, before any are sampled, given as "
++            "the names and values of the study's parameters (for example the best trials of "
++            "an earlier study of the same model). They count towards n_trials and "
++            "n_startup_trials. Parameters a set does not name are sampled, and names the "
++            "study does not have are ignored."
++        ),
++    )
++
+     seed: int | None = Field(
+         default=None,
+         description=(
+diff --git a/src/heretic/main.py b/src/heretic/main.py
+index 682cdc7..a817f3c 100644
+--- a/src/heretic/main.py
++++ b/src/heretic/main.py
+@@ -776,7 +776,20 @@ def run():
+         study.set_user_attr("settings", settings.model_dump_json())
+         study.set_user_attr("finished", False)
+ 
+-        start_index = trial_index = len(study.trials)
++        if len(study.trials) == 0 and settings.seed_trials:
++            # Optuna runs enqueued trials before it samples any, in this order.
++            for seed_parameters in settings.seed_trials[: settings.n_trials]:
++                study.enqueue_trial(seed_parameters)
++
++            print()
++            print(
++                f"The study starts with [bold]{len(study.trials)}[/] given parameter sets."
++            )
++
++        # Enqueued trials are in the study from the start, but they have not been run.
++        start_index = trial_index = sum(
++            trial.state != TrialState.WAITING for trial in study.trials
++        )
+         if start_index > 0:
+             print()
+             print("Resuming existing study.")
+@@ -784,7 +797,7 @@ def run():
+         try:
+             study.optimize(
+                 objective_wrapper,
+-                n_trials=settings.n_trials - len(study.trials),
++                n_trials=settings.n_trials - start_index,
+             )
+         except KeyboardInterrupt:
+             # This additional handler takes care of the small chance that KeyboardInterrupt
+diff --git a/src/heretic/modifiers/abliteration.py b/src/heretic/modifiers/abliteration.py
+index 0b6b9c4..199c8d7 100644
+--- a/src/heretic/modifiers/abliteration.py
++++ b/src/heretic/modifiers/abliteration.py
+@@ -79,6 +79,12 @@ class Parameters(Serializable):
+         )
+ 
+ 
++class DirectionScope(str, Enum):
++    SEARCH = "search"
++    GLOBAL = "global"
++    PER_LAYER = "per layer"
++
++
+ class RowNormalization(str, Enum):
+     NONE = "none"
+     PRE = "pre"
+@@ -133,6 +139,18 @@ class Settings(BaseModel):
+         ),
+     )
+ 
++    direction_scope: DirectionScope = Field(
++        default=DirectionScope.SEARCH,
++        description=(
++            "Which residual directions the layers are ablated with. Options: "
++            '"global" (the direction of one layer, which the optimizer chooses, for all layers), '
++            '"per layer" (each layer with its own), '
++            '"search" (the optimizer chooses between the two for every trial). '
++            "The optimizer can settle on one scope long before it has tried the other "
++            "with good weights; fixing the scope makes it spend all trials there."
++        ),
++    )
++
+     thinking_direction: bool = Field(
+         default=False,
+         description=(
+@@ -348,28 +366,40 @@ class Abliteration(Modifier[Parameters]):
+     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+         model = ctx.get_model()
+ 
+-        direction_scope = trial.suggest_categorical(
+-            "direction_scope",
+-            [
+-                "global",
+-                "per layer",
+-            ],
+-        )
++        if self.settings.direction_scope == DirectionScope.SEARCH:
++            direction_scope = trial.suggest_categorical(
++                "direction_scope",
++                [
++                    "global",
++                    "per layer",
++                ],
++            )
++        else:
++            # A scope that is not searched is not a parameter of the study. That is
++            # the same for every trial of a study, which is what multivariate TPE
++            # needs, and parameter sets given to the study that name another scope
++            # (see seed_trials) are run with this one.
++            direction_scope = self.settings.direction_scope.value
+ 
+         last_layer_index = len(model.get_layers()) - 1
+ 
+-        # Discrimination between "harmful" and "harmless" inputs is usually strongest
+-        # in layers slightly past the midpoint of the layer stack. See the original
+-        # abliteration paper (https://arxiv.org/abs/2406.11717) for a deeper analysis.
+-        #
+-        # Note that we always sample this parameter even though we only need it for
+-        # the "global" direction scope. The reason is that multivariate TPE doesn't
+-        # work with conditional or variable-range parameters.
+-        direction_index = trial.suggest_float(
+-            "direction_index",
+-            0.4 * last_layer_index,
+-            0.9 * last_layer_index,
+-        )
++        if self.settings.direction_scope == DirectionScope.PER_LAYER:
++            # There is no direction index to choose then, and sampling one anyway
++            # would give the optimizer a dimension that changes nothing.
++            direction_index = None
++        else:
++            # Discrimination between "harmful" and "harmless" inputs is usually strongest
++            # in layers slightly past the midpoint of the layer stack. See the original
++            # abliteration paper (https://arxiv.org/abs/2406.11717) for a deeper analysis.
++            #
++            # Note that we always sample this parameter even though we only need it for
++            # the "global" direction scope. The reason is that multivariate TPE doesn't
++            # work with conditional or variable-range parameters.
++            direction_index = trial.suggest_float(
++                "direction_index",
++                0.4 * last_layer_index,
++                0.9 * last_layer_index,
++            )
+ 
+         if direction_scope == "per layer":
+             direction_index = None

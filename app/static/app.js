@@ -105,9 +105,26 @@ function renderJobs() {
   list.querySelectorAll('.job-item').forEach((item) => item.addEventListener('click', () => selectJob(item.dataset.id)));
 }
 
+// Jobs whose study a new master job can start from: they have a study of
+// their own (a re-export continues its source's) with master's parameters.
+function renderSeedSources() {
+  const select = $('#seedSource');
+  const sources = state.jobs.filter((job) => job.heretic_channel !== 'ara' && !job.request.reexport_source && job.status !== 'queued');
+  // The job list is polled; rebuilding an open dropdown would close it.
+  const signature = sources.map((job) => job.id).join(',');
+  if (select.dataset.sources === signature) return;
+  const chosen = select.value;
+  select.innerHTML = `<option value="" data-i18n="seedNone">${escapeHtml(t('seedNone'))}</option>` + sources.map((job) => {
+    const name = job.output_directory.split('/').pop();
+    return `<option value="${escapeHtml(job.id)}">${escapeHtml(`${name} · ${job.request.model} · ${job.request.n_trials} trials`)}</option>`;
+  }).join('');
+  select.dataset.sources = signature;
+  select.value = sources.some((job) => job.id === chosen) ? chosen : '';
+}
+
 async function refreshJobs() {
   try {
-    state.jobs = await api('/api/jobs'); renderJobs();
+    state.jobs = await api('/api/jobs'); renderJobs(); renderSeedSources();
     if (state.selectedId) updateSelected();
   } catch (error) { toast(`任務清單更新失敗：${error?.message || error}`); }
 }
@@ -647,6 +664,7 @@ function formPayload(form) {
   if (!values.output_name) delete values.output_name;
   if (!values.hf_token) delete values.hf_token;
   if (!values.response_prefix) delete values.response_prefix;
+  if (!values.seed_source) delete values.seed_source;
   if (!values.good_config || !values.good_config.trim()) delete values.good_config;
   if (!values.bad_config || !values.bad_config.trim()) delete values.bad_config;
   return values;

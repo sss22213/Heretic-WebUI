@@ -75,6 +75,7 @@ from app.lora_manager import (
 )
 from app import lora_merge
 from app import main as app_main
+from app import study_journal
 from app.lora_merge import auxiliary_files, model_class_name
 from app.eval_manager import (
     EvalManager,
@@ -487,7 +488,13 @@ def test_decode_prefix_escapes_keeps_unknown_sequences():
     "form_id,channel_only",
     [
         ("jobForm", {"ara_lora_rank", "use_ara", "use_ara_lora", "use_piqa"}),
-        ("araJobForm", {"offload_outputs_to_cpu", "low_vram_moe", "thinking_direction"}),
+        (
+            "araJobForm",
+            {
+                "offload_outputs_to_cpu", "low_vram_moe", "thinking_direction",
+                "direction_scope", "seed_source",
+            },
+        ),
     ],
 )
 def test_job_forms_only_name_real_request_fields(form_id: str, channel_only: set[str]):
@@ -504,8 +511,219 @@ def test_job_forms_only_name_real_request_fields(form_id: str, channel_only: set
     never_loaded = {
         "hf_token", "heretic_channel", "output_name",
         "reexport_source", "reexport_front_index", "reexport_trial_number",
+        # Read from the seed source when the job is created.
+        "seed_trials",
     }
     assert set(JobRequest.model_fields) - never_loaded - channel_only == names - never_loaded
+
+
+def test_direction_scope_is_searched_unless_the_job_fixes_it():
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m"), Path("/tmp/o"), "abc123"))
+    # Heretic's own behaviour: the config reads as it did before the setting.
+    assert "direction_scope" not in parsed["modifier"]["Abliteration"]
+    assert "seed_trials" not in parsed
+    for chosen, written in (("per_layer", "per layer"), ("global", "global")):
+        request = JobRequest(model="org/m", direction_scope=chosen)
+        parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+        # The modifier's own name for it, in the modifier's table.
+        assert parsed["modifier"]["Abliteration"]["direction_scope"] == written
+        assert "direction_scope" not in parsed
+    with pytest.raises(ValidationError):
+        JobRequest(model="org/m", direction_scope="per layer")
+    # The ara branch searches no direction scope.
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", direction_scope="global")
+
+
+def test_seed_trials_are_written_as_the_study_parameters_they_are():
+    seeds = [
+        {
+            "direction_scope": "per layer", "direction_index": 32.050485051487556,
+            "attn.o_proj.max_weight": 1.4660252994526086, "mlp.down_proj.max_weight": -0.1,
+        },
+        {"mlp.experts.down_proj.min_weight_distance": 18},
+    ]
+    request = JobRequest(model="org/m", seed_source="a" * 12, seed_trials=seeds)
+    text = render_config(request, Path("/tmp/o"), "abc123")
+    parsed = tomllib.loads(text)
+    # A top-level setting of Heretic, each set with its dotted names intact
+    # and every float exactly as the source study recorded it.
+    assert parsed["seed_trials"] == [
+        seeds[0], {"mlp.experts.down_proj.min_weight_distance": 18.0},
+    ]
+    assert "seed_trials" not in parsed["modifier"]["Abliteration"]
+    # Where they came from is the WebUI's business, not Heretic's.
+    assert "seed_source" not in text
+    # The scorer tables before them are left as they were.
+    assert parsed["scorer"]["KeywordRate"]["prompts"]["dataset"] == "mlabonne/harmful_behaviors"
+
+    def rejected(sets, match="起始 trial"):
+        with pytest.raises(ValidationError, match=match):
+            JobRequest(model="org/m", seed_trials=sets)
+
+    # Names and choices end up in the config as strings.
+    rejected([{'x"\ny = 1': 1.0}])
+    rejected([{"direction_scope": 'per layer"\n'}])
+    rejected([{"x": float("nan")}])
+    rejected([{}])
+    with pytest.raises(ValidationError):
+        JobRequest(model="org/m", seed_trials=[{"x": 1.0}] * 9)
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", seed_trials=[{"x": 1.0}])
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", seed_source="a" * 12)
+
+
+def _study_journal(path: Path, trials: list[tuple], directions=(1, 1)) -> None:
+    """A journal as Optuna writes it: one trial per (state, values, scope index, weight)."""
+    scope = json.dumps(
+        {"name": "CategoricalDistribution", "attributes": {"choices": ["global", "per layer"]}}
+    )
+    number = json.dumps(
+        {"name": "FloatDistribution", "attributes": {"step": None, "low": 0.8, "high": 1.5, "log": False}}
+    )
+    operations: list[dict] = [
+        {"op_code": 0, "worker_id": "w", "study_name": "heretic", "directions": list(directions)},
+        {"op_code": 2, "worker_id": "w", "study_id": 0, "user_attr": {"finished": False}},
+    ]
+    for trial_id, (state, values, scope_index, weight) in enumerate(trials):
+        operations += [
+            {"op_code": 4, "worker_id": "w", "study_id": 0, "datetime_start": "2026-12-06T02:54:41+00:00"},
+            {
+                "op_code": 5, "worker_id": "w", "trial_id": trial_id, "param_name": "direction_scope",
+                "param_value_internal": scope_index, "distribution": scope,
+            },
+            {
+                "op_code": 5, "worker_id": "w", "trial_id": trial_id,
+                "param_name": "attn.o_proj.max_weight",
+                "param_value_internal": weight, "distribution": number,
+            },
+            {"op_code": 8, "worker_id": "w", "trial_id": trial_id, "user_attr": {"index": trial_id + 1}},
+        ]
+        if state is not None:
+            operations.append(
+                {"op_code": 6, "worker_id": "w", "trial_id": trial_id, "state": state, "values": values}
+            )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The last line of a running study's journal may still be half written.
+    path.write_text(
+        "".join(json.dumps(operation) + "\n" for operation in operations) + '{"op_code": 6, "tri',
+        encoding="utf-8",
+    )
+
+
+def test_study_journal_gives_the_best_trials_of_a_study(tmp_path: Path):
+    journal = tmp_path / "study.jsonl"
+    _study_journal(
+        journal,
+        [
+            (1, [0.48, 0.17], 1, 1.0),    # beaten on both scores by the next one
+            (1, [0.27, 0.07], 0, 1.47),
+            (1, [0.60, 0.03], 1, 0.9),
+            (1, [0.27, 0.07], 1, 1.2),    # the same scores again
+            (3, None, 0, 1.5),            # failed
+            (None, None, 0, 1.1),         # still running
+            (1, [0.14, 0.12], 0, 1.3),
+        ],
+    )
+    directions, trials = study_journal.read_trials(journal)
+    assert directions == [1, 1] and len(trials) == 7
+    assert trials[4]["state"] == 3 and trials[5]["state"] is None
+    assert trials[1]["params"] == {"direction_scope": "global", "attn.o_proj.max_weight": 1.47}
+
+    front = study_journal.pareto_front(directions, trials)
+    # Fewest refusals first.
+    assert [trial["number"] for trial in front] == [6, 1, 2]
+    assert study_journal.seed_trials(journal, 2) == [
+        {"direction_scope": "global", "attn.o_proj.max_weight": 1.3},
+        {"direction_scope": "global", "attn.o_proj.max_weight": 1.47},
+    ]
+    assert len(study_journal.seed_trials(journal, 8)) == 3
+
+    # An objective that is maximized is better when it is larger.
+    _study_journal(journal, [(1, [0.9, 0.1], 0, 1.0), (1, [0.5, 0.1], 0, 1.1)], directions=(2, 1))
+    directions, trials = study_journal.read_trials(journal)
+    assert [trial["number"] for trial in study_journal.pareto_front(directions, trials)] == [0]
+
+    # Nothing finished, nothing to start from.
+    _study_journal(journal, [(None, None, 0, 1.0), (3, None, 0, 1.0)])
+    assert study_journal.seed_trials(journal, 8) == []
+
+
+def test_create_job_takes_its_seed_trials_from_the_source_study(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    created = []
+
+    def fake_create(self, request):
+        created.append(request)
+        return main_module.Job(
+            id="f" * 12, status="queued", request=request.model_dump(),
+            output_directory=str(tmp_path / "out"), created_at=main_module.utc_now(),
+        )
+
+    monkeypatch.setattr(main_module.JobManager, "create", fake_create)
+    client = TestClient(main_module.app)
+
+    def source_job(job_id: str, trials: list | None, **request) -> None:
+        source_request = main_module.JobRequest(**{"model": "org/m", **request})
+        job = main_module.Job(
+            id=job_id, status="completed", request=source_request.model_dump(),
+            output_directory=str(tmp_path / "out" / job_id),
+            created_at=main_module.utc_now(), heretic_channel=source_request.heretic_channel,
+        )
+        monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+        (tmp_path / "jobs" / job_id).mkdir(parents=True)
+        (tmp_path / "jobs" / job_id / "config.toml").write_text(
+            render_config(source_request, tmp_path / "out", job_id), encoding="utf-8"
+        )
+        if trials is not None:
+            _study_journal(tmp_path / "checkpoints" / job_id / "org--m.jsonl", trials)
+
+    def post(source: str, **extra):
+        return client.post("/api/jobs", json={"model": "org/m", "seed_source": source, **extra})
+
+    finished = [(1, [0.27 + n / 100, 0.07 - n / 1000], 0, 1.4 - n / 100) for n in range(12)]
+    source_job("a" * 12, finished)
+    response = post("a" * 12, direction_scope="per_layer")
+    assert response.status_code == 202
+    (request,) = created
+    # The best of the study, no more than a new study should spend on them,
+    # and stored with the job so a retry renders the same config.
+    assert len(request.seed_trials) == main_module.SEED_TRIAL_LIMIT == 8
+    assert request.seed_trials[0] == {"direction_scope": "global", "attn.o_proj.max_weight": 1.4}
+    assert response.json()["request"]["seed_trials"] == request.seed_trials
+    assert request.direction_scope == "per_layer"
+
+    # Without a source nothing is read, and sets sent along are used as they are.
+    created.clear()
+    assert client.post("/api/jobs", json={"model": "org/m", "seed_trials": [{"x": 1.0}]}).status_code == 202
+    assert created[0].seed_trials == [{"x": 1.0}]
+
+    created.clear()
+    assert post("9" * 12).status_code == 404
+    # Positions and distances count layers of the model that was searched.
+    source_job("b" * 12, finished, model="org/other")
+    response = post("b" * 12)
+    assert response.status_code == 409 and "org/other" in response.json()["detail"]
+    # The ara branch searches other parameters.
+    source_job("c" * 12, finished, heretic_channel="ara")
+    assert post("c" * 12).status_code == 409
+    source_job("d" * 12, None)
+    assert "checkpoint" in post("d" * 12).json()["detail"]
+    source_job("e" * 12, [(None, None, 0, 1.0)])
+    response = post("e" * 12)
+    assert response.status_code == 409 and "trial" in response.json()["detail"]
+    assert not created
+
+    # A re-export has no study of its own: it reads the one it continued.
+    source_job("1" * 12, None, reexport_source="a" * 12, reexport_front_index=0, reexport_trial_number=2)
+    assert post("1" * 12).status_code == 202
+    assert created[0].seed_trials == request.seed_trials
 
 
 def test_split_range_resolves_only_what_it_can_compare():

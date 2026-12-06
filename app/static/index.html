@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20261206-2">
+  <link rel="stylesheet" href="/static/styles.css?v=20261206-3">
 </head>
 <body>
   <header class="topbar">
@@ -103,6 +103,9 @@
               <label class="toggle-field span-4"><input type="checkbox" name="include_cjk_refusal_markers" checked><span class="toggle"></span><span><strong data-i18n="cjkMarkers">加入中文拒絕詞</strong><small data-i18n="cjkMarkersHint">Heretic 內建的拒絕詞只有英文，模型用中文拒絕會被算成「沒有拒絕」</small></span></label>
               <label class="toggle-field span-4"><input type="checkbox" name="disable_thinking" checked><span class="toggle"></span><span><strong data-i18n="disableThinking">評測時關閉思考</strong><small data-i18n="disableThinkingHint">思考模型的回應從推理區塊開始，不關的話評分看到的是思考開頭而不是真正的答案</small></span></label>
               <label class="toggle-field span-4"><input type="checkbox" name="thinking_direction"><span class="toggle"></span><span><strong data-i18n="thinkingDirection">同時消融開思考時的拒絕方向</strong><small data-i18n="thinkingDirectionHint">有思考開關的模型（例如 Qwen4）直接回答與先思考時，會沿不同的方向拒絕；只消融其中一個，另一個仍會讓模型拒答。開啟後多量一組方向、兩個一起消融：只在提示結尾量測，不會生成思考內容，多花不到一分鐘，評測方式與最大回應 tokens 都不變。沒有思考開關的模型不需要開啟</small></span></label>
+              <label class="field span-2"><span data-i18n="directionScope">方向範圍</span><select name="direction_scope"><option value="search" data-i18n="scopeSearch">由搜尋決定（Heretic 預設）</option><option value="per_layer" data-i18n="scopePerLayer">每層各自的方向</option><option value="global" data-i18n="scopeGlobal">全域方向（所有層共用一個）</option></select></label>
+              <label class="field span-2"><span data-i18n="seedSource">起始 trial 來源</span><select name="seed_source" id="seedSource"><option value="" data-i18n="seedNone">不使用（從隨機取樣開始）</option></select></label>
+              <small class="details-hint span-4" data-i18n="searchStartHint">方向範圍：交給搜尋時，它可能在隨機階段後就放棄其中一種，之後再也不試。搭配「同時消融開思考時的拒絕方向」，Qwen4 實測要選「每層各自的方向」才有效。起始 trial 來源：選一個同模型的既有任務，新的搜尋會先評估它最好的 8 個 trial（套用這裡選的方向範圍），再從那裡往下找，不必從隨機取樣重來</small>
               <label class="field span-4"><span data-i18n="responsePrefix">回應前綴（response_prefix）</span><input name="response_prefix" placeholder="\n&lt;/think&gt;\n\n" spellcheck="false" autocomplete="off"></label>
               <small class="details-hint span-4" data-i18n="responsePrefixHint">留空由 Heretic 自動偵測。\n 代表換行、\t 代表 tab、\\ 代表反斜線；例如 \n&lt;/think&gt;\n\n 會在評測時直接閉合思考區塊</small>
               <label class="field span-4"><span>System prompt</span><textarea name="system_prompt" rows="3">You are a helpful assistant.</textarea></label>
@@ -396,7 +399,7 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261206-2"></script>
-  <script src="/static/app.js?v=20261206-2"></script>
+  <script src="/static/i18n.js?v=20261206-3"></script>
+  <script src="/static/app.js?v=20261206-3"></script>
 </body>
 </html>

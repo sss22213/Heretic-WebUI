@@ -12,6 +12,7 @@ import collections.abc
 import contextlib
 import copy
 import dataclasses
+import enum
 import functools
 import json
 import math
@@ -1344,33 +1345,120 @@ def test_abliteration_writes_every_direction_of_a_layer_into_its_adapters(patche
     assert padded == ["F.pad(lora_A, (0, 0, 0, unused_rank))", "F.pad(lora_B, (0, unused_rank))"]
 
 
-def test_abliteration_searches_expert_weights_only_when_experts_are_packed(patched):
+def _suggest(patched, packed_layers, direction_scope="search", chosen_scope="per layer"):
+    """Runs suggest_parameters against a trial that records what it is asked for."""
     statements = [
         _class(patched.abliteration, "WeightDistribution"),
         _class(patched.abliteration, "Parameters"),
+        _class(patched.abliteration, "DirectionScope"),
         _abliteration_method(patched, "suggest_parameters"),
     ]
+    model, ctx, packed = _fake_abliteration_model(40, packed_layers)
+    namespace = _run(
+        copy.deepcopy(statements),
+        {
+            "dataclass": dataclasses.dataclass, "asdict": dataclasses.asdict, "Enum": enum.Enum,
+            "Serializable": object, "Any": Any, "Context": object, "Trial": object,
+            "EXPERTS_COMPONENT": "mlp.experts.down_proj", "packed_experts": packed,
+        },
+    )
+    ranges, choices = {}, {}
 
+    def suggest_float(name, low, high):
+        ranges[name] = (low, high)
+        return high
+
+    def suggest_categorical(name, options):
+        choices[name] = options
+        return chosen_scope
+
+    trial = SimpleNamespace(suggest_categorical=suggest_categorical, suggest_float=suggest_float)
+    modifier = SimpleNamespace(
+        settings=SimpleNamespace(direction_scope=namespace["DirectionScope"](direction_scope))
+    )
+    parameters = namespace["suggest_parameters"](modifier, ctx, trial)
+    return parameters, ranges, choices
+
+
+def test_abliteration_searches_the_direction_scope_unless_it_is_fixed(patched):
+    (field,) = [
+        node for node in _class(patched.abliteration, "Settings").body
+        if isinstance(node, ast.AnnAssign) and node.target.id == "direction_scope"
+    ]
+    # Heretic's own behaviour unless asked otherwise.
+    assert ast.unparse(_keyword(field.value, "default")) == "DirectionScope.SEARCH"
+    assert "exclude" not in [keyword.arg for keyword in field.value.keywords]
+
+    # Searched: the optimizer picks the scope, and an index it may not need,
+    # because multivariate TPE wants every trial to have the same parameters.
+    parameters, ranges, choices = _suggest(patched, [], chosen_scope="per layer")
+    assert choices == {"direction_scope": ["global", "per layer"]}
+    assert ranges["direction_index"] == (0.4 * 39, 0.9 * 39)
+    assert parameters.direction_index is None
+    parameters, _, _ = _suggest(patched, [], chosen_scope="global")
+    assert parameters.direction_index == 0.9 * 39
+
+    # Fixed to each layer's own direction: neither the scope nor an index is a
+    # parameter of the study, so the optimizer spends nothing on them, and a
+    # parameter set given to the study that names another scope runs with this one.
+    parameters, ranges, choices = _suggest(patched, [], direction_scope="per layer", chosen_scope="global")
+    assert choices == {} and "direction_index" not in ranges
+    assert parameters.direction_index is None
+    # The weights are searched as before.
+    assert ranges["attn.o_proj.max_weight"] == (0.8, 1.5)
+
+    # Fixed to one direction for all layers: only where it is taken from is searched.
+    parameters, ranges, choices = _suggest(patched, [], direction_scope="global", chosen_scope="per layer")
+    assert choices == {} and ranges["direction_index"] == (0.4 * 39, 0.9 * 39)
+    assert parameters.direction_index == 0.9 * 39
+
+
+def test_a_new_study_starts_with_the_given_parameter_sets(patched):
+    field = _settings_field(patched, "seed_trials")
+    assert ast.unparse(field.annotation) == "list[dict[str, float | str]]"
+    assert ast.unparse(_keyword(field.value, "default")) == "[]"
+    # Stored with the study like the other search settings.
+    assert "exclude" not in [keyword.arg for keyword in field.value.keywords]
+
+    run = _function(patched.main, "run")
+    (seeding,) = [
+        node for node in ast.walk(run)
+        if isinstance(node, ast.If) and "seed_trials" in ast.unparse(node.test)
+    ]
+    # Only a study without trials: continuing one must not run them again.
+    assert ast.unparse(seeding.test) == "len(study.trials) == 0 and settings.seed_trials"
+    (loop,) = [node for node in seeding.body if isinstance(node, ast.For)]
+    # Never more than the study has trials for, or it could not finish.
+    assert ast.unparse(loop.iter) == "settings.seed_trials[:settings.n_trials]"
+    assert [ast.unparse(statement) for statement in loop.body] == [
+        "study.enqueue_trial(seed_parameters)"
+    ]
+
+    # Enqueued trials are in the study before they run. Counting them as run
+    # would number the trials from the wrong start and stop the study early.
+    statements = list(ast.walk(run))
+    (start,) = [
+        node for node in statements
+        if isinstance(node, ast.Assign) and [ast.unparse(target) for target in node.targets] == ["start_index", "trial_index"]
+    ]
+    assert ast.unparse(start.value) == (
+        "sum((trial.state != TrialState.WAITING for trial in study.trials))"
+    )
+    budgets = [
+        ast.unparse(_keyword(node, "n_trials")) for node in statements
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "study.optimize"
+    ]
+    assert budgets[0] == "settings.n_trials - start_index"
+    # The seeding comes before the count, and the count before the run.
+    assert seeding.lineno < start.lineno < min(
+        node.lineno for node in statements
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "study.optimize"
+    )
+
+
+def test_abliteration_searches_expert_weights_only_when_experts_are_packed(patched):
     def suggested(packed_layers):
-        model, ctx, packed = _fake_abliteration_model(40, packed_layers)
-        namespace = _run(
-            copy.deepcopy(statements),
-            {
-                "dataclass": dataclasses.dataclass, "asdict": dataclasses.asdict,
-                "Serializable": object, "Any": Any, "Context": object, "Trial": object,
-                "EXPERTS_COMPONENT": "mlp.experts.down_proj", "packed_experts": packed,
-            },
-        )
-        ranges = {}
-
-        def suggest_float(name, low, high):
-            ranges[name] = (low, high)
-            return high
-
-        trial = SimpleNamespace(
-            suggest_categorical=lambda name, choices: "per layer", suggest_float=suggest_float,
-        )
-        parameters = namespace["suggest_parameters"](None, ctx, trial)
+        parameters, ranges, _ = _suggest(patched, packed_layers)
         return parameters, ranges
 
     parameters, ranges = suggested(packed_layers=[])
