@@ -116,7 +116,9 @@ function renderSeedSources() {
   const chosen = select.value;
   select.innerHTML = `<option value="" data-i18n="seedNone">${escapeHtml(t('seedNone'))}</option>` + sources.map((job) => {
     const name = job.output_directory.split('/').pop();
-    return `<option value="${escapeHtml(job.id)}">${escapeHtml(`${name} · ${job.request.model} · ${job.request.n_trials} trials`)}</option>`;
+    // Jobs of one model differ in little but when they ran and how they searched.
+    const searched = job.request.thinking_direction ? ' · thinking direction' : '';
+    return `<option value="${escapeHtml(job.id)}">${escapeHtml(`${name} · ${formatTime(job.created_at)} · ${job.request.n_trials} trials${searched}`)}</option>`;
   }).join('');
   select.dataset.sources = signature;
   select.value = sources.some((job) => job.id === chosen) ? chosen : '';
