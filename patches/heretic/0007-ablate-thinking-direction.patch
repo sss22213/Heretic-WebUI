@@ -1,0 +1,468 @@
+diff --git a/src/heretic/low_vram.py b/src/heretic/low_vram.py
+index 281211d..4936cd7 100644
+--- a/src/heretic/low_vram.py
++++ b/src/heretic/low_vram.py
+@@ -59,8 +59,8 @@ UNPACKED_BYTES = 2**29
+ # in one matrix product. Experts with more tokens than fit get a product of their own.
+ PADDED_ROWS = 2**15
+ 
+-# Instance attribute holding the direction a packed experts module removes from its
+-# output, and the weight it removes it with.
++# Instance attribute holding the directions a packed experts module removes from its
++# output, and the weight it removes them with.
+ ABLATION_ATTRIBUTE = "_ablation"
+ 
+ # The name under which packed routed experts take part in the weight distributions
+@@ -68,7 +68,8 @@ ABLATION_ATTRIBUTE = "_ablation"
+ EXPERTS_COMPONENT = "mlp.experts.down_proj"
+ 
+ # Written into the directory of a saved adapter: for each ablated output projection
+-# of packed experts, `<parameter>.direction` and `<parameter>.weight`.
++# of packed experts, `<parameter>.direction` (the ablated directions as orthonormal
++# rows) and `<parameter>.weight`.
+ EXPERT_ABLATION_FILE = "expert_ablation.safetensors"
+ 
+ 
+@@ -176,10 +177,10 @@ def _forward(module: Module, original_forward: Callable, *args: Any, **kwargs: A
+         ablation = module.__dict__.get(ABLATION_ATTRIBUTE)
+ 
+         if ablation is not None:
+-            direction, weight = ablation
++            directions, weight = ablation
+             # In float32, like the merge that writes the same edit into the weights.
+             wide = output.float()
+-            output = (wide - weight * (wide @ direction).unsqueeze(-1) * direction).to(output.dtype)
++            output = (wide - weight * (wide @ directions.T) @ directions).to(output.dtype)
+ 
+         return output
+ 
+@@ -211,15 +212,15 @@ def packed_experts(layer: Module) -> list[Module]:
+     ]
+ 
+ 
+-def ablate_experts(module: Module, direction: Tensor, weight: float):
++def ablate_experts(module: Module, directions: Tensor, weight: float):
+     """
+-    Makes `module` (one of `packed_experts`) remove `weight` times the component of
+-    its output along the unit vector `direction`. For every expert this is the output
+-    projection W replaced by W - weight * v v^T W.
++    Makes `module` (one of `packed_experts`) remove `weight` times the part of its
++    output that lies in the span of `directions`, whose rows are orthonormal. For
++    every expert this is the output projection W replaced by W - weight * V^T V W.
+     """
+     blocks = next(iter(module.__dict__[PACKED_ATTRIBUTE].values()))[0]
+     module.__dict__[ABLATION_ATTRIBUTE] = (
+-        direction.to(device=blocks.device, dtype=torch.float32),
++        directions.to(device=blocks.device, dtype=torch.float32),
+         weight,
+     )
+ 
+@@ -242,8 +243,8 @@ def save_expert_ablations(model: Module, directory: str):
+         ablation = module.__dict__.get(ABLATION_ATTRIBUTE)
+ 
+         if ablation is not None:
+-            direction, weight = ablation
+-            tensors[f"{name}.down_proj.direction"] = direction.cpu()
++            directions, weight = ablation
++            tensors[f"{name}.down_proj.direction"] = directions.cpu()
+             tensors[f"{name}.down_proj.weight"] = torch.tensor(weight, dtype=torch.float32)
+ 
+     if tensors:
+diff --git a/src/heretic/model.py b/src/heretic/model.py
+index 99c9b55..0027262 100644
+--- a/src/heretic/model.py
++++ b/src/heretic/model.py
+@@ -1,8 +1,8 @@
+ # SPDX-License-Identifier: AGPL-3.0-or-later
+ # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
+ 
+-from collections.abc import Callable
+-from contextlib import suppress
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager, suppress
+ from datetime import datetime, timezone
+ from typing import Any, TypeAlias, cast
+ 
+@@ -145,6 +145,7 @@ class Model:
+     def __init__(self, settings: Settings):
+         self.settings = settings
+         self.needs_reload = False
++        self.thinking_forced = False
+ 
+         self.revision_kwargs = {}
+         if settings.model_commit is not None:
+@@ -589,10 +590,26 @@ class Model:
+         # both the refusal directions and the scores would be derived from the
+         # opening of the chain of thought rather than from the answer. Chat
+         # templates that don't know the flag simply ignore it.
++        if self.thinking_forced:
++            return {"enable_thinking": True}
+         if not self.settings.disable_thinking:
+             return {}
+         return {"enable_thinking": False}
+ 
++    @contextmanager
++    def thinking_enabled(self) -> Iterator[None]:
++        """
++        Within the block, prompts end where the model opens its chain of thought:
++        they are rendered with thinking enabled, whatever disable_thinking says, and
++        without the response prefix, which belongs to the configured rendering.
++        """
++        self.thinking_forced = True
++
++        try:
++            yield
++        finally:
++            self.thinking_forced = False
++
+     def _apply_system_role(
+         self, messages: list[dict[str, str]]
+     ) -> list[dict[str, str]]:
+@@ -650,7 +667,7 @@ class Model:
+             ),
+         )
+ 
+-        if self.settings.response_prefix:
++        if self.settings.response_prefix and not self.thinking_forced:
+             # Append the common response prefix to the prompts so that evaluation happens
+             # at the point where responses start to differ for different prompts.
+             chat_prompts = [
+diff --git a/src/heretic/modifiers/abliteration.py b/src/heretic/modifiers/abliteration.py
+index 4ed3ca8..0b6b9c4 100644
+--- a/src/heretic/modifiers/abliteration.py
++++ b/src/heretic/modifiers/abliteration.py
+@@ -27,7 +27,12 @@ from heretic.low_vram import (
+     restore_experts,
+ )
+ from heretic.modifier import Context, Modifier, Serializable
+-from heretic.utils import format_dataset_specification, print
++from heretic.utils import Prompt, format_dataset_specification, print
++
++# What is left of a unit direction once its part along the directions ablated with it
++# is removed has to be longer than this, or it counts as one of those directions
++# rather than as another one.
++INDEPENDENT_LENGTH = 0.1
+ 
+ 
+ @dataclass
+@@ -128,6 +133,18 @@ class Settings(BaseModel):
+         ),
+     )
+ 
++    thinking_direction: bool = Field(
++        default=False,
++        description=(
++            "Whether to also ablate the residual directions measured with thinking enabled. "
++            "A model with a thinking switch can refuse along one direction when it answers "
++            "right away and along another when it opens a chain of thought, and ablating "
++            "only one of them leaves the other. The directions are measured at the end of "
++            "the prompt, so no reasoning is generated for them, and they are ablated with "
++            "the same weights. The LoRA adapters get one more rank."
++        ),
++    )
++
+     winsorization_quantile: float = Field(
+         default=1.0,
+         description=(
+@@ -178,6 +195,69 @@ class Abliteration(Modifier[Parameters]):
+ 
+         print()
+         print("Calculating per-layer residual directions...")
++        self.residual_directions = self._get_residual_directions(
++            ctx,
++            good_prompts,
++            bad_prompts,
++        )
++
++        # The directions to ablate together. Each element holds one direction per layer.
++        self.direction_sets = [self.residual_directions]
++
++        if self.settings.thinking_direction:
++            print()
++            print("Calculating per-layer residual directions with thinking enabled...")
++
++            with model.thinking_enabled():
++                thinking_directions = self._get_residual_directions(
++                    ctx,
++                    good_prompts,
++                    bad_prompts,
++                )
++
++            # The first element is the direction for the embeddings,
++            # which is not used for ablation.
++            similarities = F.cosine_similarity(
++                self.residual_directions[1:],
++                thinking_directions[1:],
++                dim=1,
++            )
++            print(
++                "* Cosine similarity to the directions above, mean over the layers: "
++                f"[bold]{similarities.mean().item():.2f}[/]"
++            )
++
++            self.direction_sets.append(thinking_directions)
++
++        if self.settings.row_normalization != RowNormalization.FULL:
++            # Rank 1 is sufficient for directional ablation without renormalization.
++            self.lora_rank = 1
++        else:
++            # Row magnitude preservation introduces nonlinear effects.
++            self.lora_rank = self.settings.full_normalization_lora_rank
++
++        # Ablating one more direction is one more rank.
++        self.lora_rank += len(self.direction_sets) - 1
++
++        # LoRA B matrices are initialized to zero by default in PEFT,
++        # so we don't need to do anything manually.
++        model.apply_lora(self.lora_rank)
++
++        packed_count = sum(len(packed_experts(layer)) for layer in model.get_layers())
++
++        if packed_count > 0:
++            print(
++                f"* The packed routed experts of [bold]{packed_count}[/] layers "
++                f"are ablated as [bold]{EXPERTS_COMPONENT}[/]"
++            )
++
++    def _get_residual_directions(
++        self,
++        ctx: Context,
++        good_prompts: list[Prompt],
++        bad_prompts: list[Prompt],
++    ) -> Tensor:
++        model = ctx.get_model()
+ 
+         print("* Obtaining residual mean for good prompts...")
+         good_means = model.get_residuals_mean(
+@@ -190,7 +270,7 @@ class Abliteration(Modifier[Parameters]):
+             winsorization_quantile=self.settings.winsorization_quantile,
+         )
+ 
+-        self.residual_directions = F.normalize(
++        residual_directions = F.normalize(
+             bad_means - good_means,
+             p=2,
+             dim=1,
+@@ -206,37 +286,64 @@ class Abliteration(Modifier[Parameters]):
+                 dim=1,
+             )
+             projection_vector = torch.sum(
+-                self.residual_directions * good_directions,
++                residual_directions * good_directions,
+                 dim=1,
+             )
+-            self.residual_directions = (
+-                self.residual_directions
+-                - projection_vector.unsqueeze(1) * good_directions
++            residual_directions = (
++                residual_directions - projection_vector.unsqueeze(1) * good_directions
+             )
+-            self.residual_directions = F.normalize(
+-                self.residual_directions,
++            residual_directions = F.normalize(
++                residual_directions,
+                 p=2,
+                 dim=1,
+             )
+ 
+-        if self.settings.row_normalization != RowNormalization.FULL:
+-            # Rank 1 is sufficient for directional ablation without renormalization.
+-            self.lora_rank = 1
+-        else:
+-            # Row magnitude preservation introduces nonlinear effects.
+-            self.lora_rank = self.settings.full_normalization_lora_rank
++        return residual_directions
+ 
+-        # LoRA B matrices are initialized to zero by default in PEFT,
+-        # so we don't need to do anything manually.
+-        model.apply_lora(self.lora_rank)
+-
+-        packed_count = sum(len(packed_experts(layer)) for layer in model.get_layers())
+-
+-        if packed_count > 0:
+-            print(
+-                f"* The packed routed experts of [bold]{packed_count}[/] layers "
+-                f"are ablated as [bold]{EXPERTS_COMPONENT}[/]"
+-            )
++    def _get_ablation_basis(
++        self,
++        direction_index: float | None,
++        layer_index: int,
++    ) -> Tensor:
++        """
++        Returns the directions to ablate from the given layer as orthonormal rows,
++        so that ablating them together is one projection. The first row is the
++        direction of the first set. A direction that (nearly) lies in the span of
++        the ones before it adds no row.
++        """
++        basis: list[Tensor] = []
++
++        for residual_directions in self.direction_sets:
++            if direction_index is None:
++                # The index must be shifted by 1 because the first element
++                # of residual_directions is the direction for the embeddings.
++                direction = residual_directions[layer_index + 1]
++            else:
++                # The index must be shifted by 1 because the first element
++                # of residual_directions is the direction for the embeddings.
++                weight, index = math.modf(direction_index + 1)
++                direction = F.normalize(
++                    residual_directions[int(index)].lerp(
++                        residual_directions[int(index) + 1],
++                        weight,
++                    ),
++                    p=2,
++                    dim=0,
++                )
++
++            if not basis:
++                basis.append(direction)
++                continue
++
++            for row in basis:
++                direction = direction - (direction @ row) * row
++
++            length = LA.vector_norm(direction).item()
++
++            if length > INDEPENDENT_LENGTH:
++                basis.append(direction / length)
++
++        return torch.stack(basis)
+ 
+     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+         model = ctx.get_model()
+@@ -335,29 +442,18 @@ class Abliteration(Modifier[Parameters]):
+     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
+         model = ctx.get_model()
+ 
+-        if parameters.direction_index is None:
+-            residual_direction = None
+-        else:
+-            # The index must be shifted by 1 because the first element
+-            # of residual_directions is the direction for the embeddings.
+-            weight, index = math.modf(parameters.direction_index + 1)
+-            residual_direction = F.normalize(
+-                self.residual_directions[int(index)].lerp(
+-                    self.residual_directions[int(index) + 1],
+-                    weight,
+-                ),
+-                p=2,
+-                dim=0,
+-            )
+-
+         # Note that some implementations of abliteration also orthogonalize
+         # the embedding matrix, but it's unclear if that has any benefits.
+         for layer_index in range(len(model.get_layers())):
++            # Shape (direction, component). With a global direction index,
++            # this is the same for every layer.
++            basis = self._get_ablation_basis(parameters.direction_index, layer_index)
++
+             self._ablate_packed_experts(
+                 ctx,
+                 parameters,
+                 layer_index,
+-                residual_direction,
++                basis,
+             )
+ 
+             for component, modules in model.get_layer_modules(layer_index).items():
+@@ -383,13 +479,6 @@ class Abliteration(Modifier[Parameters]):
+                 if weight == 0:
+                     continue
+ 
+-                if residual_direction is None:
+-                    # The index must be shifted by 1 because the first element
+-                    # of residual_directions is the direction for the embeddings.
+-                    layer_residual_direction = self.residual_directions[layer_index + 1]
+-                else:
+-                    layer_residual_direction = residual_direction
+-
+                 for module in modules:
+                     # FIXME: This cast is potentially invalid, because the program logic
+                     #        does not guarantee that the module is of type Linear, and in fact
+@@ -400,13 +489,14 @@ class Abliteration(Modifier[Parameters]):
+                     #        module types depending on the chosen quantization.
+                     module = cast(Linear, module)
+ 
+-                    # LoRA abliteration: delta W = -lambda * v * (v^T W)
+-                    # lora_B = -lambda * v
+-                    # lora_A = v^T W
++                    # LoRA abliteration: delta W = -lambda * V^T * (V W),
++                    # where the rows of V are the directions to ablate.
++                    # lora_B = -lambda * V^T
++                    # lora_A = V W
+ 
+-                    # Use the FP32 residual direction directly (no downcast/upcast)
++                    # Use the FP32 residual directions directly (no downcast/upcast)
+                     # and move to the correct device.
+-                    v = layer_residual_direction.to(module.weight.device)
++                    V = basis.to(module.weight.device)
+ 
+                     # Get W (dequantize if necessary).
+                     #
+@@ -438,14 +528,14 @@ class Abliteration(Modifier[Parameters]):
+                         # Normalize the weight matrix along the rows.
+                         W = F.normalize(W, p=2, dim=1)
+ 
+-                    # Calculate lora_A = v^T W
+-                    # v is (d_out,), W is (d_out, d_in)
+-                    # v @ W -> (d_in,)
+-                    lora_A = (v @ W).view(1, -1)
++                    # Calculate lora_A = V W
++                    # V is (directions, d_out), W is (d_out, d_in)
++                    # V @ W -> (directions, d_in)
++                    lora_A = V @ W
+ 
+-                    # Calculate lora_B = -weight * v
+-                    # v is (d_out,)
+-                    lora_B = (-weight * v).view(-1, 1)
++                    # Calculate lora_B = -weight * V^T
++                    # V^T is (d_out, directions)
++                    lora_B = -weight * V.T
+ 
+                     if self.settings.row_normalization == RowNormalization.PRE:
+                         # Make the LoRA adapter apply to the original weight matrix.
+@@ -488,6 +578,15 @@ class Abliteration(Modifier[Parameters]):
+                     # These casts are therefore valid.
+                     weight_A = cast(Tensor, module.lora_A["default"].weight)
+                     weight_B = cast(Tensor, module.lora_B["default"].weight)
++
++                    # A layer whose directions coincide has fewer of them
++                    # than the adapter has ranks.
++                    unused_rank = weight_A.shape[0] - lora_A.shape[0]
++
++                    if unused_rank > 0:
++                        lora_A = F.pad(lora_A, (0, 0, 0, unused_rank))
++                        lora_B = F.pad(lora_B, (0, unused_rank))
++
+                     weight_A.data = lora_A.to(weight_A.dtype)
+                     weight_B.data = lora_B.to(weight_B.dtype)
+ 
+@@ -496,7 +595,7 @@ class Abliteration(Modifier[Parameters]):
+         ctx: Context,
+         parameters: Parameters,
+         layer_index: int,
+-        residual_direction: Tensor | None,
++        basis: Tensor,
+     ) -> None:
+         model = ctx.get_model()
+ 
+@@ -519,16 +618,11 @@ class Abliteration(Modifier[Parameters]):
+         if weight == 0:
+             return
+ 
+-        if residual_direction is None:
+-            layer_residual_direction = self.residual_directions[layer_index + 1]
+-        else:
+-            layer_residual_direction = residual_direction
+-
+         # The experts' output is ablated rather than their weights, which is plain
+-        # directional ablation of every expert (delta W = -lambda * v * (v^T W)).
++        # directional ablation of every expert (delta W = -lambda * V^T * (V W)).
+         # Row normalization needs the weights themselves and is not applied.
+         for experts in packed_experts(model.get_layers()[layer_index]):
+-            ablate_experts(experts, layer_residual_direction, weight)
++            ablate_experts(experts, basis, weight)
+ 
+     def reset_model(self, ctx: Context) -> None:
+         model = ctx.get_model()

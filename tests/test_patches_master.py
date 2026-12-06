@@ -708,8 +708,12 @@ def test_generate_renders_with_thinking_kwargs(patched):
     function = copy.deepcopy(prop)
     function.decorator_list = []
     kwargs = _run([function], {"Any": Any})[prop.name]
-    thinking_off = SimpleNamespace(settings=SimpleNamespace(disable_thinking=True))
-    thinking_on = SimpleNamespace(settings=SimpleNamespace(disable_thinking=False))
+    thinking_off = SimpleNamespace(
+        settings=SimpleNamespace(disable_thinking=True), thinking_forced=False,
+    )
+    thinking_on = SimpleNamespace(
+        settings=SimpleNamespace(disable_thinking=False), thinking_forced=False,
+    )
     assert kwargs(thinking_off) == {"enable_thinking": False}
     assert kwargs(thinking_on) == {}
 
@@ -722,6 +726,53 @@ def test_generate_renders_with_thinking_kwargs(patched):
     # The fixed-date override must survive next to the thinking flag.
     assert "strftime_now" in [keyword.arg for keyword in call.keywords]
     assert _unpacks(call, "self", "chat_template_kwargs")
+
+
+def test_thinking_can_be_forced_on_for_measuring_its_directions(patched):
+    model = _class(patched.model, "Model")
+
+    prop = copy.deepcopy(_method(model, "chat_template_kwargs"))
+    prop.decorator_list = []
+    manager = _method(model, "thinking_enabled")
+    namespace = _run(
+        [prop, copy.deepcopy(manager)],
+        {
+            "Any": Any, "Iterator": collections.abc.Iterator,
+            "contextmanager": contextlib.contextmanager,
+        },
+    )
+    kwargs, thinking_enabled = namespace["chat_template_kwargs"], namespace["thinking_enabled"]
+
+    for disable_thinking in (True, False):
+        instance = SimpleNamespace(
+            settings=SimpleNamespace(disable_thinking=disable_thinking), thinking_forced=False,
+        )
+        configured = kwargs(instance)
+        with thinking_enabled(instance):
+            # Named explicitly: a template may leave thinking off when it is not told.
+            assert kwargs(instance) == {"enable_thinking": True}
+        assert kwargs(instance) == configured
+        # The configured rendering comes back even when measuring fails.
+        with pytest.raises(RuntimeError):
+            with thinking_enabled(instance):
+                raise RuntimeError("out of memory")
+        assert instance.thinking_forced is False and kwargs(instance) == configured
+
+    # Off until a modifier asks for it.
+    init = _method(model, "__init__")
+    assert [
+        ast.unparse(statement) for statement in init.body
+        if isinstance(statement, ast.Assign)
+        and _is_attribute(statement.targets[0], "self", "thinking_forced")
+    ] == ["self.thinking_forced = False"]
+
+    # The response prefix was found for the configured rendering (it may be what
+    # closes the reasoning block), so it stays off the forced one.
+    prefix_guards = [
+        ast.unparse(node.test) for node in ast.walk(_method(model, "generate"))
+        if isinstance(node, ast.If) and "response_prefix" in ast.unparse(node.test)
+    ]
+    assert prefix_guards == ["self.settings.response_prefix and (not self.thinking_forced)"]
 
 
 def test_cot_probe_renders_like_generate(patched):
@@ -843,7 +894,7 @@ def test_continue_keeps_invocation_automation_keys(patched):
 
 
 class _Array:
-    """Just enough of a tensor for the arithmetic of an ablation: rows and vectors as lists."""
+    """Just enough of a tensor for the arithmetic of an ablation: a matrix as a list of rows."""
 
     def __init__(self, values, dtype="bf16", device="cpu"):
         self.values = values
@@ -862,18 +913,20 @@ class _Array:
     def cpu(self):
         return _Array(self.values, self.dtype, "cpu")
 
-    def unsqueeze(self, dim):
-        assert dim == -1
-        return self._like([[value] for value in self.values])
+    @property
+    def T(self):
+        return self._like([list(column) for column in zip(*self.values)])
 
-    def __matmul__(self, vector):
-        return self._like([sum(a * b for a, b in zip(row, vector.values)) for row in self.values])
+    def __matmul__(self, other):
+        return self._like(
+            [
+                [sum(a * b for a, b in zip(row, column)) for column in zip(*other.values)]
+                for row in self.values
+            ]
+        )
 
-    def __mul__(self, other):
-        if isinstance(other, _Array):
-            # A column times a vector.
-            return self._like([[row[0] * value for value in other.values] for row in self.values])
-        return self._like([[value * other for value in row] for row in self.values])
+    def __mul__(self, scalar):
+        return self._like([[value * scalar for value in row] for row in self.values])
 
     __rmul__ = __mul__
 
@@ -930,15 +983,21 @@ def test_low_vram_ablation_removes_the_direction_from_the_experts_output(patched
     # Nothing ablated: the routed output as it is.
     assert forward(module, None, "hidden") is output
 
-    ablate(module, _Array([0.0, 1.0, 0.0], "float64"), 0.75)
-    direction, weight = module.__dict__["_ablation"]
+    ablate(module, _Array([[0.0, 1.0, 0.0]], "float64"), 0.75)
+    directions, weight = module.__dict__["_ablation"]
     # Kept in float32 on the device of the packed weights.
-    assert (direction.dtype, direction.device, weight) == ("float32", "cuda:0", 0.75)
+    assert (directions.dtype, directions.device, weight) == ("float32", "cuda:0", 0.75)
     result = forward(module, None, "hidden")
     # Only the component along the direction shrinks, to 1 - weight of itself,
     # and the output keeps its data type.
     assert result.values == [pytest.approx([2.0, 1.0, 6.0]), pytest.approx([1.0, -0.25, 0.5])]
     assert result.dtype == "bf16"
+
+    # Several directions, as orthonormal rows: what lies in their span shrinks,
+    # whichever vectors span it, and the rest of the output stays.
+    ablate(module, _Array([[0.0, 0.6, 0.8], [0.0, 0.8, -0.6]]), 0.75)
+    result = forward(module, None, "hidden")
+    assert result.values == [pytest.approx([2.0, 1.0, 1.5]), pytest.approx([1.0, -0.25, 0.125])]
 
     restore(module)
     assert "_ablation" not in module.__dict__ and forward(module, None, "hidden") is output
@@ -982,7 +1041,7 @@ def test_low_vram_saves_expert_ablations_under_checkpoint_names(patched, tmp_pat
     save(peft_model, str(tmp_path))
     assert not saved
 
-    ablate(ablated, _Array([0.0, 1.0], "float64", "cpu"), 1.25)
+    ablate(ablated, _Array([[0.0, 1.0], [1.0, 0.0]], "float64", "cuda:0"), 1.25)
     save(peft_model, str(tmp_path))
     ((tensors, path),) = saved
     assert path == str(tmp_path / "expert_ablation.safetensors")
@@ -991,6 +1050,8 @@ def test_low_vram_saves_expert_ablations_under_checkpoint_names(patched, tmp_pat
         "model.layers.1.mlp.experts.down_proj.weight",
     }
     direction = tensors["model.layers.1.mlp.experts.down_proj.direction"]
+    # One row per ablated direction.
+    assert direction.values == [[0.0, 1.0], [1.0, 0.0]]
     assert (direction.device, direction.dtype) == ("cpu", "float32")
     assert tensors["model.layers.1.mlp.experts.down_proj.weight"] == (1.25, "float32")
 
@@ -1042,37 +1103,245 @@ def test_abliteration_ablates_packed_experts_with_their_own_weight_kernel(patche
         },
     )
     ablate = namespace["_ablate_packed_experts"]
-    # One direction per layer, after the one for the embeddings.
-    modifier = SimpleNamespace(residual_directions=[f"direction {index}" for index in range(7)])
+    modifier = SimpleNamespace()
     kernel = SimpleNamespace(
         max_weight=1.2, max_weight_position=3.0, min_weight=0.4, min_weight_distance=2.0,
     )
     parameters = SimpleNamespace(weight_distributions={"mlp.experts.down_proj": kernel})
 
     for layer_index in range(6):
-        ablate(modifier, ctx, parameters, layer_index, None)
+        ablate(modifier, ctx, parameters, layer_index, f"basis {layer_index}")
     # Full weight at the peak, falling linearly to the minimum weight at the
-    # distance limit, nothing beyond it; each layer with its own direction.
+    # distance limit, nothing beyond it; each layer with the directions it is given.
     assert ablated == [
-        ("experts 1", "direction 2", 0.4),
-        ("experts 2", "direction 3", 0.8),
-        ("experts 3", "direction 4", 1.2),
-        ("experts 4", "direction 5", 0.8),
-        ("experts 5", "direction 6", 0.4),
+        ("experts 1", "basis 1", 0.4),
+        ("experts 2", "basis 2", 0.8),
+        ("experts 3", "basis 3", 1.2),
+        ("experts 4", "basis 4", 0.8),
+        ("experts 5", "basis 5", 0.4),
     ]
-
-    # A global direction is used for every layer.
-    ablated.clear()
-    ablate(modifier, ctx, parameters, 3, "global direction")
-    assert ablated == [("experts 3", "global direction", 1.2)]
 
     # A weight of zero leaves the experts alone, and so does a trial recorded
     # before packed experts were a component.
     ablated.clear()
     kernel.max_weight = kernel.min_weight = 0.0
-    ablate(modifier, ctx, parameters, 3, None)
-    ablate(modifier, ctx, SimpleNamespace(weight_distributions={}), 3, None)
+    ablate(modifier, ctx, parameters, 3, "basis")
+    ablate(modifier, ctx, SimpleNamespace(weight_distributions={}), 3, "basis")
     assert not ablated
+
+
+class _Vector:
+    """A direction as a list of components, with the operations building a basis uses."""
+
+    def __init__(self, *values):
+        self.values = list(values)
+
+    def lerp(self, other, weight):
+        return _Vector(*(a + weight * (b - a) for a, b in zip(self.values, other.values)))
+
+    def __matmul__(self, other):
+        return sum(a * b for a, b in zip(self.values, other.values))
+
+    def __sub__(self, other):
+        return _Vector(*(a - b for a, b in zip(self.values, other.values)))
+
+    def __mul__(self, scalar):
+        return _Vector(*(value * scalar for value in self.values))
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, scalar):
+        return _Vector(*(value / scalar for value in self.values))
+
+    @property
+    def length(self):
+        return math.sqrt(self @ self)
+
+
+def _basis_function(patched):
+    (independent_length,) = [
+        node.value.value for node in patched.abliteration.body
+        if isinstance(node, ast.Assign) and node.targets[0].id == "INDEPENDENT_LENGTH"
+    ]
+    namespace = _run(
+        [_abliteration_method(patched, "_get_ablation_basis")],
+        {
+            "Tensor": _Vector, "math": math, "INDEPENDENT_LENGTH": independent_length,
+            "F": SimpleNamespace(normalize=lambda vector, p, dim: vector / vector.length),
+            "LA": SimpleNamespace(
+                vector_norm=lambda vector: SimpleNamespace(item=lambda: vector.length)
+            ),
+            "torch": SimpleNamespace(stack=list),
+        },
+    )
+    return namespace["_get_ablation_basis"], independent_length
+
+
+def test_abliteration_basis_is_the_one_direction_it_always_was_without_more(patched):
+    basis, _ = _basis_function(patched)
+    # One direction per layer, after the one for the embeddings.
+    directions = [_Vector(1.0, 0.0), _Vector(0.0, 1.0), _Vector(0.6, 0.8), _Vector(1.0, 0.0)]
+    modifier = SimpleNamespace(direction_sets=[directions])
+
+    # Per layer: that layer's direction itself, not a recomputed copy of it.
+    for layer_index in range(3):
+        (row,) = basis(modifier, None, layer_index)
+        assert row is directions[layer_index + 1]
+
+    # Global: interpolated between two layers and normalized, for every layer alike.
+    for layer_index in range(3):
+        (row,) = basis(modifier, 0.5, layer_index)
+        assert row.values == pytest.approx([0.3 / math.sqrt(0.9), 0.9 / math.sqrt(0.9)])
+    (row,) = basis(modifier, 1.0, 0)
+    assert row.values == pytest.approx([0.6, 0.8])
+
+
+def test_abliteration_basis_spans_every_direction_set_with_orthonormal_rows(patched):
+    basis, independent_length = _basis_function(patched)
+    answering = [_Vector(0.0, 0.0, 1.0), _Vector(1.0, 0.0, 0.0), _Vector(0.0, 1.0, 0.0)]
+    thinking = [_Vector(0.0, 0.0, 1.0), _Vector(0.6, 0.8, 0.0), _Vector(0.0, 1.0, 0.0)]
+    modifier = SimpleNamespace(direction_sets=[answering, thinking])
+
+    first, second = basis(modifier, None, 0)
+    # The first direction as it is, then what the second one adds to it.
+    assert first is answering[1]
+    assert second.values == pytest.approx([0.0, 1.0, 0.0])
+    assert second.length == pytest.approx(1.0) and first @ second == pytest.approx(0.0)
+
+    # Where both sets hold the same direction there is only one to ablate: a
+    # second row would be nothing but the rounding error of the first.
+    assert basis(modifier, None, 1) == [answering[2]]
+    # The limit is on what remains after the projection, not on the angle's sign.
+    nearly = math.sqrt(1 - (independent_length / 2) ** 2)
+    modifier.direction_sets[1] = [thinking[0], _Vector(nearly, independent_length / 2, 0.0), thinking[2]]
+    assert len(basis(modifier, None, 0)) == 1
+    clearly = math.sqrt(1 - (independent_length * 2) ** 2)
+    modifier.direction_sets[1] = [thinking[0], _Vector(clearly, independent_length * 2, 0.0), thinking[2]]
+    assert len(basis(modifier, None, 0)) == 2
+
+    # A global index interpolates within each set before the sets are combined.
+    modifier.direction_sets[1] = thinking
+    first, second = basis(modifier, 0.5, 2)
+    assert first.values == pytest.approx([math.sqrt(0.5), math.sqrt(0.5), 0.0])
+    assert first @ second == pytest.approx(0.0) and second.length == pytest.approx(1.0)
+
+
+def _run_abliteration_init(patched, **settings):
+    events = []
+
+    @contextlib.contextmanager
+    def thinking_enabled():
+        events.append("thinking on")
+        try:
+            yield
+        finally:
+            events.append("thinking off")
+
+    model = SimpleNamespace(
+        get_layers=lambda: [],
+        apply_lora=lambda rank: events.append(("lora rank", rank)),
+        thinking_enabled=thinking_enabled,
+    )
+    ctx = SimpleNamespace(get_model=lambda: model, load_prompts=lambda source: [source])
+
+    def directions(ctx, good_prompts, bad_prompts):
+        events.append("measure")
+        assert (good_prompts, bad_prompts) == (["good"], ["bad"])
+        return ["embeddings", f"measurement {events.count('measure')}"]
+
+    modifier = SimpleNamespace(
+        settings=SimpleNamespace(
+            good_prompts="good", bad_prompts="bad", full_normalization_lora_rank=3, **settings,
+        ),
+        _get_residual_directions=directions,
+    )
+    namespace = _run(
+        [_abliteration_method(patched, "init")],
+        {
+            "Context": object, "print": lambda *args, **kwargs: None,
+            "format_dataset_specification": str,
+            "RowNormalization": SimpleNamespace(FULL="full"),
+            "F": SimpleNamespace(
+                cosine_similarity=lambda a, b, dim: SimpleNamespace(
+                    mean=lambda: SimpleNamespace(item=lambda: 0.3)
+                )
+            ),
+            "packed_experts": lambda layer: [], "EXPERTS_COMPONENT": "mlp.experts.down_proj",
+        },
+    )
+    namespace["init"](modifier, ctx)
+    return modifier, events
+
+
+def test_abliteration_measures_thinking_directions_only_when_asked(patched):
+    modifier, events = _run_abliteration_init(
+        patched, thinking_direction=False, row_normalization="full",
+    )
+    # Exactly what it did before the setting existed.
+    assert events == ["measure", ("lora rank", 3)]
+    assert modifier.direction_sets == [["embeddings", "measurement 1"]]
+
+    modifier, events = _run_abliteration_init(
+        patched, thinking_direction=True, row_normalization="full",
+    )
+    # The second measurement, and only that one, sees the thinking rendering;
+    # the adapters get a rank for the direction it adds.
+    assert events == ["measure", "thinking on", "measure", "thinking off", ("lora rank", 4)]
+    assert modifier.direction_sets == [
+        ["embeddings", "measurement 1"], ["embeddings", "measurement 2"],
+    ]
+
+    # Without row magnitude preservation an ablation is exactly one rank per direction.
+    _, events = _run_abliteration_init(patched, thinking_direction=False, row_normalization="pre")
+    assert events[-1] == ("lora rank", 1)
+    _, events = _run_abliteration_init(patched, thinking_direction=True, row_normalization="none")
+    assert events[-1] == ("lora rank", 2)
+
+
+def test_thinking_direction_setting_is_off_by_default_and_stored_with_the_study(patched):
+    (field,) = [
+        node for node in _class(patched.abliteration, "Settings").body
+        if isinstance(node, ast.AnnAssign) and node.target.id == "thinking_direction"
+    ]
+    assert isinstance(field.annotation, ast.Name) and field.annotation.id == "bool"
+    default = _keyword(field.value, "default")
+    assert isinstance(default, ast.Constant) and default.value is False
+    # It decides which directions a trial's parameters ablate, so re-exporting a
+    # trial has to find it in the stored study: it may not be an excluded setting.
+    assert "exclude" not in [keyword.arg for keyword in field.value.keywords]
+
+
+def test_abliteration_writes_every_direction_of_a_layer_into_its_adapters(patched):
+    modify = _abliteration_method(patched, "modify_model")
+    assigned = {
+        node.targets[0].id: ast.unparse(node.value) for node in ast.walk(modify)
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+    }
+    # One basis per layer, shared by the packed experts and the adapters.
+    assert assigned["basis"] == "self._get_ablation_basis(parameters.direction_index, layer_index)"
+    (experts_call,) = [
+        node for node in ast.walk(modify)
+        if isinstance(node, ast.Call) and _is_attribute(node.func, "self", "_ablate_packed_experts")
+    ]
+    assert ast.unparse(experts_call.args[-1]) == "basis"
+    assert assigned["V"] == "basis.to(module.weight.device)"
+    # delta W = -weight * V^T (V W): rank one per direction.
+    assert assigned["lora_A"].startswith("V @ W") or "V @ W" in [
+        ast.unparse(node.value) for node in ast.walk(modify)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "lora_A"
+    ]
+    assert "-weight * V.T" in [
+        ast.unparse(node.value) for node in ast.walk(modify)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "lora_B"
+    ]
+    # A layer with fewer directions than the adapter has ranks leaves the rest at
+    # zero rather than assigning matrices the saved adapter's rank would not match.
+    assert assigned["unused_rank"] == "weight_A.shape[0] - lora_A.shape[0]"
+    padded = [
+        ast.unparse(node.value) for node in ast.walk(modify)
+        if isinstance(node, ast.Assign) and "F.pad" in ast.unparse(node.value)
+    ]
+    assert padded == ["F.pad(lora_A, (0, 0, 0, unused_rank))", "F.pad(lora_B, (0, unused_rank))"]
 
 
 def test_abliteration_searches_expert_weights_only_when_experts_are_packed(patched):

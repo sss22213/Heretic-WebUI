@@ -117,6 +117,7 @@ docker compose up --build -d
 | `0004-trust-remote-code-setting.patch` | 補回 Heretic 2.x 拿掉的 `trust_remote_code` 設定（2.x 改成在終端機互動詢問，沒有終端機的任務無法回答）。任務表單開啟「信任模型 repo 的自訂程式碼」時，tokenizer、processor 與模型載入都會執行 repo 內附的程式碼；此設定不會存進 checkpoint 或 `reproduce.json`。 |
 | `0005-low-vram-moe-loading.patch` | 新增 `low_vram_moe` 設定，給 routed experts 以三維張量融合存放的 MoE 模型（Qwen4 系列）使用。bitsandbytes 無法量化這種張量，所以這類模型需要遠超過消費級顯卡的 VRAM。開啟後 experts 在載入時壓成 4-bit，forward 時只還原當下 token 實際被分派到的 experts，模型自己排除在裝置配置之外的參數（Qwen4 的逐層 n-gram 查表）則留在系統 RAM。這樣載入的模型 Heretic 會拒絕合併，請改匯出 adapter。 |
 | `0006-ablate-packed-routed-experts.patch` | 讓 Abliteration 連 0005 壓成 4-bit 的 routed experts 一起消融。PEFT 包不了三維融合張量，所以改成在 experts 的輸出上移除拒絕方向（數學上等同把每個 expert 的 `down_proj` 換成 `W − w·v·vᵀ·W`，不做 row normalization），權重強度是獨立的 `mlp.experts.down_proj` 搜尋參數。這部分不在 LoRA 內，匯出 adapter 時另存成 `expert_ablation.safetensors`，由 WebUI 的合併寫回權重檔。 |
+| `0007-ablate-thinking-direction.patch` | 新增 Abliteration 設定 `thinking_direction`。以 `enable_thinking=True`、不加 response prefix 的 chat template 再量一次殘差方向，每層的方向正交化後當成一個投影一起消融（`W − w·Vᵀ·V·W`，`V` 的每一列是一個方向）：LoRA adapter 多一個 rank，壓成 4-bit 的 routed experts 也同步，`expert_ablation.safetensors` 改為每個方向存一列。已落在其他方向張成空間內的方向不會重複加入。 |
 
 這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 
@@ -151,6 +152,7 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 
 - `bnb_4bit`：降低載入與分析所需 VRAM；完整模型匯出仍可能需要大量系統 RAM。
 - `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化，必須選 `adapter` 匯出，且只支援一般任務（master channel）。routed experts 也會一起消融（上游 Heretic 在這類模型上只改注意力輸出與 shared expert）；這部分 LoRA 存不了，會另存在 adapter 目錄的 `expert_ablation.safetensors`，所以匯出的 adapter 必須經「合併為完整模型」才是完整結果，不能單獨當 LoRA 使用。
+- `同時消融開思考時的拒絕方向`：給有思考開關的模型用。這類模型直接回答與先思考時，可能沿不同的方向拒絕，只消融前者，後者仍在。開啟後會在開思考的格式下再量一次拒絕方向，每層的兩個方向用同一組權重一起消融。量測只讀提示結尾的內部狀態，不會生成思考內容：整個任務多花不到一分鐘，評分方式與最大回應 tokens 都不變。以 Qwen4-35B-A3B 實測：兩組方向的餘弦相似度平均只有 0.34；拿只消融一個方向的 400-trial 搜尋最佳權重（拒答 27/100、KL 0.069），改成每層兩個方向一起消融後是 7/100、KL 0.119。只支援一般任務（master channel）；沒有思考開關的模型不需要開啟。
 - `merge`：輸出可直接由 Transformers 載入的完整模型。
 - `adapter`：只輸出 abliteration LoRA，磁碟與合併 RAM 需求較低。
 - `Trials`：Heretic 的 Optuna 最佳化次數。上游預設為 200。

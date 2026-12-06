@@ -319,6 +319,28 @@ def test_low_vram_moe_is_opt_in_and_master_only():
         )
 
 
+def test_thinking_direction_is_opt_in_and_master_only():
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m"), Path("/tmp/o"), "abc123"))
+    # Left out entirely when off, so the config reads as it did before the setting.
+    assert "thinking_direction" not in parsed["modifier"]["Abliteration"]
+    request = JobRequest(model="org/m", thinking_direction=True)
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    # One of the modifier's settings, not a top-level one: Heretic's own Settings
+    # would silently ignore it there and ablate a single direction.
+    assert parsed["modifier"]["Abliteration"]["thinking_direction"] is True
+    assert "thinking_direction" not in parsed
+    # Which direction is measured does not depend on how the answers are scored.
+    assert parsed["disable_thinking"] is True
+    JobRequest(model="org/m", thinking_direction=True, disable_thinking=False)
+    JobRequest(
+        model="org/m", thinking_direction=True, low_vram_moe=True, export_strategy="adapter",
+    )
+
+    # The ara branch ablates no fixed direction and has no such setting.
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", thinking_direction=True)
+
+
 # The tail of a real job log: rich wraps the message at the terminal width.
 CUSTOM_CODE_LOG = """\
 ValueError: The repository Qwen/Qwen4-35B-A3B contains custom code which must be
@@ -465,7 +487,7 @@ def test_decode_prefix_escapes_keeps_unknown_sequences():
     "form_id,channel_only",
     [
         ("jobForm", {"ara_lora_rank", "use_ara", "use_ara_lora", "use_piqa"}),
-        ("araJobForm", {"offload_outputs_to_cpu", "low_vram_moe"}),
+        ("araJobForm", {"offload_outputs_to_cpu", "low_vram_moe", "thinking_direction"}),
     ],
 )
 def test_job_forms_only_name_real_request_fields(form_id: str, channel_only: set[str]):
@@ -2403,12 +2425,17 @@ def test_patch_merge_plans_expert_ablations_for_both_ways_experts_are_stored(tmp
     planning_fails({"something.else": [6]}, "無法辨識")
     planning_fails({f"{fused}.weight": None}, "缺少")
     planning_fails({f"{fused}.weight": [1]}, "形狀不正確")
-    planning_fails({f"{fused}.direction": [6, 1]}, "形狀不正確")
+    planning_fails({f"{fused}.direction": [1, 2, 6]}, "形狀不正確")
     missing = "model.layers.9.mlp.experts.down_proj"
     planning_fails({f"{missing}.direction": [6], f"{missing}.weight": []}, f"找不到 {missing}")
     # The direction lives in the output space of the projection.
     planning_fails({f"{fused}.direction": [4]}, "不符")
     planning_fails({f"{separate}.direction": [4]}, "不符")
+    planning_fails({f"{fused}.direction": [6, 2]}, "不符")
+
+    # Several directions ablated together come as one row each.
+    together = {**ablations, f"{fused}.direction": [2, 6], f"{separate}.direction": [2, 6]}
+    assert lora_merge.plan_expert_ablations(together, files) == plan
 
 
 def test_merge_strength_override_scales_the_expert_ablation_too(tmp_path: Path):

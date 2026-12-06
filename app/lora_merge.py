@@ -34,7 +34,8 @@ INDEX_FILE = "model.safetensors.index.json"
 OTHER_WEIGHT_SUFFIXES = {".bin", ".pth", ".pt", ".gguf", ".onnx", ".h5", ".msgpack", ".ot"}
 # Heretic's low-VRAM MoE mode writes this next to the adapter (see low_vram.py
 # in patches/heretic/0005): for every ablated output projection of fused routed
-# experts, the unit vector `<tensor>.direction` and the scalar `<tensor>.weight`.
+# experts, `<tensor>.direction` (the ablated directions as orthonormal rows, or
+# a single unit vector) and the scalar `<tensor>.weight`.
 EXPERT_ABLATION_FILE = "expert_ablation.safetensors"
 ABLATION_KEY = re.compile(r"^(?P<tensor>.+)\.(?P<part>direction|weight)$")
 
@@ -212,7 +213,7 @@ def plan_expert_ablations(
     (experts, output, input), which is how the model holds it and how Qwen's
     own checkpoints store it. A checkpoint saved by Transformers stores one
     (output, input) matrix per expert instead, and each of them gets the same
-    direction. The direction lives in the output space.
+    directions. They live in the output space: one vector, or one per row.
     """
     parts: dict[str, set[str]] = {}
     for key in ablation_shapes:
@@ -225,7 +226,7 @@ def plan_expert_ablations(
         if found != {"direction", "weight"}:
             raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 缺少 direction 或 weight")
         direction = ablation_shapes[f"{target}.direction"]
-        if len(direction) != 1 or ablation_shapes[f"{target}.weight"] != []:
+        if len(direction) not in (1, 2) or ablation_shapes[f"{target}.weight"] != []:
             raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 形狀不正確")
         if target in tensor_files:
             stored = {target: 3}
@@ -240,21 +241,26 @@ def plan_expert_ablations(
         for name, dimensions in stored.items():
             path = tensor_files[name]
             shape = read_safetensors_header(path)[name]["shape"]
-            if len(shape) != dimensions or shape[-2] != direction[0]:
+            if len(shape) != dimensions or shape[-2] != direction[-1]:
                 raise PatchUnsupported(f"{name} 的形狀與 routed experts 的消融方向不符")
             plan.setdefault(path, {})[name] = target
     return plan
 
 
 def ablate_experts(weight, direction, strength: float):
-    """W - strength * v v^T W for the output projection W of one expert or of a stack of them."""
+    """W - strength * V^T V W for the output projection W of one expert or of a stack of them.
+
+    The rows of V are the ablated directions, which are orthonormal. A single
+    direction may also come as a plain vector, as adapters exported before
+    there could be several store it.
+    """
     import torch
 
     wide = weight.float()
-    v = direction.float()
-    # How much of the direction each expert writes per input.
-    along = torch.einsum("o,...oi->...i", v, wide)
-    return (wide - strength * v[:, None] * along[..., None, :]).to(weight.dtype)
+    basis = direction.float().reshape(-1, direction.shape[-1])
+    # How much of each direction every expert writes per input.
+    along = torch.einsum("ko,...oi->...ki", basis, wide)
+    return (wide - strength * torch.einsum("ko,...ki->...oi", basis, along)).to(weight.dtype)
 
 
 def strength_factor(adapter: Path, lora_alpha: float | None) -> float:
