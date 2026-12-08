@@ -35,9 +35,11 @@ OTHER_WEIGHT_SUFFIXES = {".bin", ".pth", ".pt", ".gguf", ".onnx", ".h5", ".msgpa
 # Heretic's low-VRAM MoE mode writes this next to the adapter (see low_vram.py
 # in patches/heretic/0005): for every ablated output projection of fused routed
 # experts, `<tensor>.direction` (the ablated directions as orthonormal rows, or
-# a single unit vector) and the scalar `<tensor>.weight`.
+# a single unit vector) and the scalar `<tensor>.weight`. A job that whitened
+# its directions (patches/heretic/0010) adds `<tensor>.reader`: one row per
+# direction, along which the size of that direction is read instead.
 EXPERT_ABLATION_FILE = "expert_ablation.safetensors"
-ABLATION_KEY = re.compile(r"^(?P<tensor>.+)\.(?P<part>direction|weight)$")
+ABLATION_KEY = re.compile(r"^(?P<tensor>.+)\.(?P<part>direction|weight|reader)$")
 
 
 class PatchUnsupported(Exception):
@@ -223,11 +225,14 @@ def plan_expert_ablations(
         parts.setdefault(match["tensor"], set()).add(match["part"])
     plan: dict[Path, dict[str, str]] = {}
     for target, found in parts.items():
-        if found != {"direction", "weight"}:
+        if found - {"reader"} != {"direction", "weight"}:
             raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 缺少 direction 或 weight")
         direction = ablation_shapes[f"{target}.direction"]
         if len(direction) not in (1, 2) or ablation_shapes[f"{target}.weight"] != []:
             raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 形狀不正確")
+        # A reader goes with each direction, in the same space.
+        if "reader" in found and ablation_shapes[f"{target}.reader"] != direction:
+            raise PatchUnsupported(f"{EXPERT_ABLATION_FILE} 的 {target} 的 reader 與 direction 形狀不符")
         if target in tensor_files:
             stored = {target: 3}
         else:
@@ -247,19 +252,21 @@ def plan_expert_ablations(
     return plan
 
 
-def ablate_experts(weight, direction, strength: float):
+def ablate_experts(weight, direction, strength: float, reader=None):
     """W - strength * V^T V W for the output projection W of one expert or of a stack of them.
 
     The rows of V are the ablated directions, which are orthonormal. A single
     direction may also come as a plain vector, as adapters exported before
-    there could be several store it.
+    there could be several store it. With a reader R, one row per direction,
+    the size of each direction is read along its row: W - strength * V^T R W.
     """
     import torch
 
     wide = weight.float()
     basis = direction.float().reshape(-1, direction.shape[-1])
+    readers = basis if reader is None else reader.float().reshape(basis.shape)
     # How much of each direction every expert writes per input.
-    along = torch.einsum("ko,...oi->...ki", basis, wide)
+    along = torch.einsum("ko,...oi->...ki", readers, wide)
     return (wide - strength * torch.einsum("ko,...ki->...oi", basis, along)).to(weight.dtype)
 
 
@@ -347,6 +354,7 @@ def patch_merge(base: Path, adapter: Path, output: Path, lora_alpha: float | Non
                 tensors[name],
                 ablations[f"{target}.direction"],
                 factor * ablations[f"{target}.weight"].item(),
+                ablations.get(f"{target}.reader"),
             )
         save_file(tensors, output / path.name, metadata=metadata)
         del tensors

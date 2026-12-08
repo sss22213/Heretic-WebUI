@@ -110,7 +110,8 @@ details[open] .chevron { transform: rotate(180deg); }
 .status-badge.completed { color: var(--ink); border-color: var(--success); }
 .status-badge.running, .status-badge.queued { color: var(--primary-hover); border-color: var(--primary-focus); }
 .status-badge.failed, .status-badge.cancelled { color: var(--ink-subtle); border-color: var(--hairline-tertiary); }
-.console-panel { min-width: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: var(--canvas); }
+.console-panel { min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
+.console-panel > #console { flex: 1 1 auto; min-height: 240px; }
 .console-header, .console-footer { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--surface-1); border-bottom: 1px solid var(--hairline); }
 .console-header > div { min-width: 0; display: flex; align-items: center; gap: 10px; }
 .console-header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
@@ -118,6 +119,61 @@ details[open] .chevron { transform: rotate(180deg); }
 #console, #ollamaConsole { margin: 0; padding: 18px; color: var(--ink-muted); background: var(--canvas); overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; scrollbar-color: var(--hairline-tertiary) var(--canvas); }
 #loraConsole { height: 280px; margin: 0; padding: 18px; color: var(--ink-muted); background: var(--canvas); overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; }
 .console-footer { color: var(--ink-tertiary); background: var(--surface-1); border: 0; border-top: 1px solid var(--hairline); font: 10px/1.4 ui-monospace, monospace; }
+
+/* Trial chart: one hue for the trials that count, gray for the ones above the
+   job's refusal limit, ink for what is worked out from them (median, front). */
+.trial-chart { --chart-surface: var(--canvas); --chart-series: var(--primary-hover); --chart-muted: var(--ink-tertiary); --chart-line: var(--ink-muted); --chart-grid: var(--hairline); --chart-axis: var(--hairline-strong); --chart-reference: var(--hairline-tertiary); position: relative; flex: 0 0 auto; background: var(--chart-surface); border-bottom: 1px solid var(--hairline); }
+.trial-chart-head { padding: 10px 16px; display: flex; align-items: center; gap: 12px; }
+.trial-chart-head strong { flex: 0 0 auto; color: var(--ink-muted); font-size: 12px; font-weight: 500; }
+.trial-chart-summary { min-width: 0; flex: 1 1 auto; overflow: hidden; color: var(--ink-subtle); text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.trial-chart-actions { flex: 0 0 auto; display: flex; gap: 6px; }
+.chart-button { min-height: 28px; padding: 4px 10px; color: var(--ink-subtle); background: transparent; border: 1px solid var(--hairline-strong); border-radius: 6px; font-size: 12px; line-height: 1.2; transition: .15s ease; }
+.chart-button:hover { color: var(--ink); background: var(--surface-2); border-color: var(--hairline-tertiary); }
+.trial-chart-body { padding: 0 16px 14px; }
+.trial-chart-empty { margin: 0; padding: 18px 0 8px; color: var(--ink-tertiary); font-size: 12px; }
+.trial-stats { display: flex; flex-wrap: wrap; gap: 8px; }
+.trial-stat { min-width: 120px; flex: 1 1 0; padding: 9px 12px; background: var(--surface-1); border: 1px solid var(--hairline); border-radius: 8px; }
+.trial-stat span { display: block; color: var(--ink-subtle); font-size: 11px; line-height: 1.35; }
+.trial-stat strong { display: block; margin-top: 3px; color: var(--ink); font-size: 15px; line-height: 1.3; font-weight: 600; white-space: nowrap; }
+.trial-stat small { margin-left: 6px; color: var(--ink-subtle); font-size: 11px; font-weight: 400; }
+.trial-legend { margin: 12px 0 4px; display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-subtle); font-size: 11px; }
+.trial-legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.trial-legend svg { flex: 0 0 auto; }
+.trial-plots { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 4px 20px; align-items: start; }
+.trial-plots.stacked { grid-template-columns: minmax(0, 1fr); }
+.trial-plot-column { min-width: 0; display: grid; gap: 4px; }
+.trial-plot { min-width: 0; margin: 0; }
+.trial-plot figcaption { margin: 8px 0 4px; color: var(--ink-muted); font-size: 12px; font-weight: 500; }
+.trial-plot svg { display: block; width: 100%; overflow: visible; border-radius: 4px; outline: none; cursor: crosshair; }
+.trial-plot svg:focus-visible { box-shadow: 0 0 0 2px rgba(94,105,209,.45); }
+.trial-plot text { fill: var(--ink-subtle); font: 10px/1 Inter, "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+.trial-chart .chart-mark { fill: var(--ink-muted); }
+.trial-chart .chart-grid { stroke: var(--chart-grid); stroke-width: 1; }
+.trial-chart .chart-axis { stroke: var(--chart-axis); stroke-width: 1; }
+.trial-chart .chart-reference { stroke: var(--chart-reference); stroke-width: 1; }
+.trial-chart .chart-baseline { stroke: var(--ink-tertiary); stroke-width: 1; }
+.trial-chart .chart-limit { stroke: var(--ink-subtle); stroke-width: 1; stroke-dasharray: 4 3; }
+.trial-chart .chart-over { fill: var(--ink); fill-opacity: .035; }
+.trial-chart .chart-dot { fill: var(--chart-series); stroke: var(--chart-surface); }
+.trial-chart .chart-dot.over { fill: var(--chart-muted); }
+.trial-chart .chart-median, .trial-chart .chart-front { fill: none; stroke: var(--chart-line); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.trial-chart .chart-front { stroke-width: 1.5; }
+.trial-chart .chart-latest { fill: none; stroke: var(--ink); stroke-width: 1.75; }
+.trial-chart .chart-hover-dot { fill: var(--ink); stroke: var(--chart-surface); stroke-width: 2; }
+.trial-chart .chart-latest-halo { fill: none; stroke: var(--chart-surface); stroke-width: 5; }
+.trial-chart .chart-crosshair { stroke: var(--ink-subtle); stroke-width: 1; }
+.chart-tooltip { position: absolute; z-index: 5; min-width: 150px; padding: 9px 11px; color: var(--ink-subtle); background: var(--surface-3); border: 1px solid var(--hairline-strong); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.5); pointer-events: none; font-size: 11px; line-height: 1.5; }
+.chart-tooltip strong { display: block; margin-bottom: 3px; color: var(--ink); font-size: 12px; font-weight: 600; }
+.chart-tooltip div { display: flex; justify-content: space-between; gap: 14px; }
+.chart-tooltip b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.chart-tooltip em { display: block; color: var(--ink-muted); font-style: normal; }
+.trial-table-wrap { max-height: 240px; margin-top: 12px; overflow: auto; border: 1px solid var(--hairline); border-radius: 8px; scrollbar-color: var(--hairline-tertiary) var(--canvas); }
+.trial-table { width: 100%; border-collapse: collapse; color: var(--ink-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.trial-table th { position: sticky; top: 0; padding: 7px 12px; color: var(--ink-subtle); background: var(--surface-2); border-bottom: 1px solid var(--hairline); text-align: left; font-weight: 500; }
+.trial-table td { padding: 5px 12px; border-bottom: 1px solid var(--hairline); white-space: nowrap; }
+.trial-table tr:last-child td { border-bottom: 0; }
+.trial-table .numeric { text-align: right; }
+.trial-table .over td { color: var(--ink-tertiary); }
 
 .library-section { margin-bottom: 16px; }
 .lora-forms { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }

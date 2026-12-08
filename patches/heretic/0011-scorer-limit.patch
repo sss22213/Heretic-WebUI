@@ -1,0 +1,138 @@
+diff --git a/src/heretic/config.py b/src/heretic/config.py
+index b4a3867..7426d76 100644
+--- a/src/heretic/config.py
++++ b/src/heretic/config.py
+@@ -111,6 +111,19 @@ class ScorerConfig(BaseModel):
+         ),
+     )
+ 
++    constraint_upper: float | None = Field(
++        default=None,
++        allow_inf_nan=False,
++        description=(
++            "The largest score of this scorer the optimizer accepts in a trial. A trial "
++            "above it is infeasible for the sampler: it learns from the trials within the "
++            "limit first, and while those are too few, from the ones that exceed it "
++            "least, whatever their other scores. The trials offered once the study is "
++            "over are the same with a limit as without one. The scorer does not have to "
++            "be an optimization objective."
++        ),
++    )
++
+     instance_name: str | None = Field(
+         default=None,
+         description=(
+diff --git a/src/heretic/evaluator.py b/src/heretic/evaluator.py
+index 35fc57a..b360b5f 100644
+--- a/src/heretic/evaluator.py
++++ b/src/heretic/evaluator.py
+@@ -224,6 +224,21 @@ class Evaluator:
+             score_by_name[entry.name].value for entry in self._objective_entries()
+         )
+ 
++    def get_constraint_values(self, scores: list[tuple[str, Score]]) -> dict[str, float]:
++        """
++        How far each score is above the limit its scorer was given
++        (`constraint_upper`), by score name. Scorers without a limit are left out.
++
++        These are constraint values as Optuna reads them: a trial with a positive
++        one is infeasible, and the larger the sum of the positive ones, the more so.
++        """
++        score_by_name = {name: score for name, score in scores}
++        return {
++            entry.name: score_by_name[entry.name].value - entry.config.constraint_upper
++            for entry in self._scorer_entries
++            if entry.config.constraint_upper is not None
++        }
++
+     def get_objective_directions(self) -> list[StudyDirection]:
+         """Get optimization directions for objectives."""
+         return [
+diff --git a/src/heretic/main.py b/src/heretic/main.py
+index a817f3c..55ad099 100644
+--- a/src/heretic/main.py
++++ b/src/heretic/main.py
+@@ -104,6 +104,7 @@ from .utils import (
+     format_duration,
+     format_exception,
+     get_file_sha256,
++    get_pareto_front_trials,
+     get_readme_intro,
+     is_dataset_specification_reproducible,
+     is_hf_path,
+@@ -727,6 +728,16 @@ def run():
+         objective_values = evaluator.get_objective_values(scores)
+         for name, score in scores:
+             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
++        for name, excess in evaluator.get_constraint_values(scores).items():
++            # Kept with the trial, where Optuna's samplers look for them. TPE learns
++            # from the trials within every limit first, and from the ones that
++            # exceed a limit least while those are too few.
++            trial.set_constraint(name, excess)
++            if excess > 0:
++                print(
++                    f"  * [yellow][bold]{name}[/] is above its limit: "
++                    "infeasible for the optimizer[/]"
++                )
+ 
+         elapsed_time = time.perf_counter() - start_time
+         remaining_time = (elapsed_time / (trial_index - start_index)) * (
+@@ -822,8 +833,10 @@ def run():
+                 raise KeyboardInterrupt
+ 
+             # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
++            # Not study.best_trials: with a limit on a score, that leaves out the
++            # trials above it, and the limit is for the sampler only.
+             sorted_trials = sorted(
+-                study.best_trials,
++                get_pareto_front_trials(completed_trials, study.directions),
+                 key=lambda trial: tuple(
+                     next(
+                         (
+diff --git a/src/heretic/utils.py b/src/heretic/utils.py
+index 85f1454..c89574b 100644
+--- a/src/heretic/utils.py
++++ b/src/heretic/utils.py
+@@ -75,6 +75,42 @@ def parse_study_direction(optimization: str) -> StudyDirection:
+     return StudyDirection[optimization.upper()]
+ 
+ 
++def get_pareto_front_trials(
++    trials: list[FrozenTrial],
++    directions: list[StudyDirection],
++) -> list[FrozenTrial]:
++    """
++    Those of the given completed trials that none of the others beats: no other
++    one is at least as good on every objective and better on one. They come back
++    in the order they were given.
++
++    For a study without constraints this is what `study.best_trials` returns.
++    Once trials carry constraint values (see `constraint_upper`), Optuna leaves
++    the infeasible ones out of it, and returns nothing while there is no feasible
++    one. A limit is there to steer the sampler, not to take trials away from the
++    user, so the trials on offer are worked out here, from the objective values alone.
++    """
++    signs = [
++        -1.0 if direction == StudyDirection.MAXIMIZE else 1.0
++        for direction in directions
++    ]
++    # Everything as "lower is better".
++    losses = [
++        tuple(sign * value for sign, value in zip(signs, trial.values, strict=True))
++        for trial in trials
++    ]
++
++    front: list[tuple[float, ...]] = []
++    # In this order whatever beats a loss comes before it, and if anything does,
++    # so does something that nothing beats: only the front needs to be looked at.
++    for loss in sorted(set(losses)):
++        if not any(all(a <= b for a, b in zip(member, loss)) for member in front):
++            front.append(loss)
++
++    on_front = set(front)
++    return [trial for trial, loss in zip(trials, losses) if loss in on_front]
++
++
+ def print_memory_usage():
+     def p(label: str, size_in_bytes: int):
+         print(f"[grey50]{label}: [bold]{size_in_bytes / (1024**3):.2f} GB[/][/]")

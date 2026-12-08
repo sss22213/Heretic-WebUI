@@ -35,6 +35,7 @@ async function setLanguage(locale, persist = true) {
   renderJobs();
   renderOutputs();
   if (state.selectedId) updateSelected();
+  renderTrialChart();
   if (persist) {
     try {
       await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: locale }) });
@@ -117,7 +118,7 @@ function renderSeedSources() {
   select.innerHTML = `<option value="" data-i18n="seedNone">${escapeHtml(t('seedNone'))}</option>` + sources.map((job) => {
     const name = job.output_directory.split('/').pop();
     // Jobs of one model differ in little but when they ran and how they searched.
-    const searched = job.request.thinking_direction ? ' · thinking direction' : '';
+    const searched = (job.request.thinking_direction ? ' · thinking direction' : '') + (job.request.whiten_direction ? ' · whitened' : '');
     return `<option value="${escapeHtml(job.id)}">${escapeHtml(`${name} · ${formatTime(job.created_at)} · ${job.request.n_trials} trials${searched}`)}</option>`;
   }).join('');
   select.dataset.sources = signature;
@@ -590,7 +591,7 @@ async function refreshOllamaImport() {
 
 function selectJob(id) {
   state.selectedId = id; state.logOffset = 0; $('#console').textContent = '';
-  renderJobs(); updateSelected(); pollLog();
+  renderJobs(); updateSelected(); pollLog(); refreshTrialChart(true);
 }
 
 function updateSelected() {
@@ -627,8 +628,8 @@ async function pollLog() {
 // A job record carries the exact request it ran with, so a finished job can
 // seed the create form instead of being retyped field by field.
 const JOB_FORMS = {
-  master: { view: 'create', form: '#jobForm', sides: ['good', 'bad'] },
-  ara: { view: 'ara', form: '#araJobForm', sides: ['araGood', 'araBad'] },
+  master: { view: 'create', form: '#jobForm', sides: ['good', 'bad', 'goodEval', 'badEval'] },
+  ara: { view: 'ara', form: '#araJobForm', sides: ['araGood', 'araBad', 'araGoodEval', 'araBadEval'] },
 };
 // hf_token never leaves the server, and the output name has to stay unique.
 const UNLOADABLE_FIELDS = new Set([
@@ -639,6 +640,15 @@ const UNLOADABLE_FIELDS = new Set([
 function loadJobSettings(job) {
   const target = JOB_FORMS[job.heretic_channel === 'ara' ? 'ara' : 'master'];
   const form = $(target.form);
+  // A job older than a setting has no value for it, and what the form holds now
+  // is not that job's: put back what the form starts with, or what the job ran
+  // with (data-unset) where the form starts with something else.
+  [...form.elements].forEach((field) => {
+    if (!field.name || UNLOADABLE_FIELDS.has(field.name) || field.name in job.request) return;
+    if (field.type === 'checkbox') field.checked = field.defaultChecked;
+    else if (field.tagName === 'SELECT') field.selectedIndex = Math.max(0, [...field.options].findIndex((option) => option.defaultSelected));
+    else field.value = field.dataset.unset ?? field.defaultValue;
+  });
   Object.entries(job.request).forEach(([key, value]) => {
     const field = form.elements[key];
     // Fields the other channel's form doesn't have are simply not its business.
@@ -660,46 +670,75 @@ function formPayload(form) {
   ['n_trials', 'n_startup_trials', 'max_response_length', 'batch_size', 'max_batch_size', 'lora_rank'].forEach((key) => { values[key] = Number(values[key]); });
   if (form.elements.offload_outputs_to_cpu) values.offload_outputs_to_cpu = form.elements.offload_outputs_to_cpu.checked;
   values.orthogonalize_direction = form.elements.orthogonalize_direction.checked;
-  ['use_ara', 'use_ara_lora', 'use_piqa', 'eval_follows_direction', 'include_cjk_refusal_markers', 'disable_thinking', 'trust_remote_code', 'low_vram_moe', 'thinking_direction']
+  ['use_ara', 'use_ara_lora', 'use_piqa', 'eval_follows_direction', 'include_cjk_refusal_markers', 'disable_thinking', 'trust_remote_code', 'low_vram_moe', 'thinking_direction', 'whiten_direction']
     .forEach((key) => { if (form.elements[key]) values[key] = form.elements[key].checked; });
+  // Only the master form has these; the other one must not send them at all.
+  ['max_weight_limit', 'whitening_shrinkage'].forEach((key) => { if (form.elements[key]) values[key] = Number(form.elements[key].value); });
+  // Blank is "no limit", which is not the same as a limit of 0.
+  if ('refusal_limit' in values) {
+    if (values.refusal_limit.trim() === '') delete values.refusal_limit;
+    else values.refusal_limit = Number(values.refusal_limit);
+  }
   if (form.elements.ara_lora_rank) values.ara_lora_rank = Number(form.elements.ara_lora_rank.value);
   if (!values.output_name) delete values.output_name;
   if (!values.hf_token) delete values.hf_token;
   if (!values.response_prefix) delete values.response_prefix;
   if (!values.seed_source) delete values.seed_source;
-  if (!values.good_config || !values.good_config.trim()) delete values.good_config;
-  if (!values.bad_config || !values.bad_config.trim()) delete values.bad_config;
+  // Blank means "not set": the server then uses its default (no config, no
+  // evaluation dataset of its own, the "text" column).
+  ['good_config', 'bad_config', 'good_eval_dataset', 'good_eval_config', 'good_eval_column', 'bad_eval_dataset', 'bad_eval_config', 'bad_eval_column']
+    .forEach((key) => { if (!values[key] || !values[key].trim()) delete values[key]; });
   return values;
 }
 
 // Auto-detect the configs of an entered HF dataset so multi-config datasets
 // (which Heretic can't load by ID) can be picked from a list and resolved.
-const datasetConfigRequest = { good: 0, bad: 0, araGood: 0, araBad: 0 };
+const DATASET_SIDES = ['good', 'bad', 'goodEval', 'badEval', 'araGood', 'araBad', 'araGoodEval', 'araBadEval'];
+const datasetConfigRequest = Object.fromEntries(DATASET_SIDES.map((side) => [side, 0]));
+// What the last detection found for each side, and the column it filled in.
+const datasetConfigs = {};
+const suggestedColumn = {};
+// A column the user typed stays; the untouched default and an earlier guess give way.
+function suggestDatasetColumn(side, column) {
+  const field = $(`#${side}Column`);
+  if (!column || (field.value !== 'text' && field.value !== suggestedColumn[side])) return;
+  field.value = column;
+  suggestedColumn[side] = column;
+}
+// The configs of one dataset can have different columns, so the chosen one decides.
+function suggestColumnOfConfig(side) {
+  const chosen = (datasetConfigs[side] || []).find((c) => c.name === $(`#${side}Config`).value.trim());
+  if (chosen) suggestDatasetColumn(side, chosen.suggested_column);
+  return Boolean(chosen);
+}
 async function detectDatasetConfigs(side) {
   const repo = $(`#${side}Dataset`).value.trim();
   const datalist = $(`#${side}ConfigOptions`);
   const hint = $(`#${side}DatasetHint`);
   const requestId = ++datasetConfigRequest[side];
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { datalist.innerHTML = ''; hint.hidden = true; return; }
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { datasetConfigs[side] = []; datalist.innerHTML = ''; hint.hidden = true; return; }
   try {
     const data = await api(`/api/hf/dataset/configs?repo_id=${encodeURIComponent(repo)}`);
     if (requestId !== datasetConfigRequest[side]) return;
     const configs = data.configs || [];
+    datasetConfigs[side] = configs;
     datalist.innerHTML = configs.map((c) => `<option value="${c.name}">`).join('');
     if (configs.length) {
       hint.hidden = false;
       hint.textContent = t('configsDetected', { count: configs.length, list: configs.map((c) => c.name).join('、') });
-      if (data.suggested_column && $(`#${side}Column`).value === 'text') $(`#${side}Column`).value = data.suggested_column;
+      if (!suggestColumnOfConfig(side)) suggestDatasetColumn(side, data.suggested_column);
     } else {
       hint.hidden = true;
     }
   } catch (error) {
     if (requestId !== datasetConfigRequest[side]) return;
+    datasetConfigs[side] = [];
     datalist.innerHTML = ''; hint.hidden = true;
   }
 }
-['good', 'bad', 'araGood', 'araBad'].forEach((side) => {
+DATASET_SIDES.forEach((side) => {
   $(`#${side}Dataset`).addEventListener('change', () => detectDatasetConfigs(side));
+  $(`#${side}Config`).addEventListener('change', () => suggestColumnOfConfig(side));
 });
 
 document.querySelectorAll('.nav-item').forEach((button) => button.addEventListener('click', () => showView(button.dataset.view)));
@@ -865,6 +904,7 @@ async function openTrialsModal() {
   } catch (error) { toast(error.message); }
 }
 $('#exportTrialsButton').addEventListener('click', openTrialsModal);
+initTrialChart();
 $('#loadSettingsButton').addEventListener('click', () => {
   const job = state.jobs.find((entry) => entry.id === state.selectedId);
   if (job) loadJobSettings(job);
@@ -1060,6 +1100,6 @@ async function initialize() {
     }
   } catch (_) { $('#healthText').textContent = t('serviceError'); }
   await refreshJobs(); await refreshOutputs(); await refreshLoras(); await refreshOllamaImport(); await refreshLoraTask(); await refreshEvals(); await refreshEvalTask(); await refreshHereticVersion(false);
-  state.poller = window.setInterval(async () => { await refreshJobs(); await pollLog(); await refreshOllamaImport(); await refreshLoraTask(); await refreshEvalTask(); }, 2000);
+  state.poller = window.setInterval(async () => { await refreshJobs(); await pollLog(); await refreshTrialChart(); await refreshOllamaImport(); await refreshLoraTask(); await refreshEvalTask(); }, 2000);
 }
 initialize();

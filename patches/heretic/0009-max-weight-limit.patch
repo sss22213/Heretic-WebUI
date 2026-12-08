@@ -1,0 +1,33 @@
+diff --git a/src/heretic/modifiers/abliteration.py b/src/heretic/modifiers/abliteration.py
+index 199c8d7..42b6896 100644
+--- a/src/heretic/modifiers/abliteration.py
++++ b/src/heretic/modifiers/abliteration.py
+@@ -139,6 +139,19 @@ class Settings(BaseModel):
+         ),
+     )
+ 
++    max_weight_limit: float = Field(
++        default=1.5,
++        ge=1.0,
++        description=(
++            "The largest weight the optimizer may ablate a component with: the upper "
++            "bound of the max_weight parameters of the study. A weight of 1 removes what "
++            "a component writes along the directions, and a larger one writes the excess "
++            "back with the opposite sign. Models that keep refusing at 1.5 can stop doing "
++            "so at a larger weight on fewer layers, at the price of more KL divergence "
++            "where the larger weights are used."
++        ),
++    )
++
+     direction_scope: DirectionScope = Field(
+         default=DirectionScope.SEARCH,
+         description=(
+@@ -435,7 +448,7 @@ class Abliteration(Modifier[Parameters]):
+                 trial.suggest_float(
+                     f"{component}.max_weight",
+                     max_weight_lower_bound,
+-                    1.5,
++                    self.settings.max_weight_limit,
+                 ),
+             )
+             max_weight_position = trial.suggest_float(

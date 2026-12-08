@@ -1,0 +1,405 @@
+diff --git a/src/heretic/low_vram.py b/src/heretic/low_vram.py
+index 4936cd7..b905e74 100644
+--- a/src/heretic/low_vram.py
++++ b/src/heretic/low_vram.py
+@@ -60,7 +60,7 @@ UNPACKED_BYTES = 2**29
+ PADDED_ROWS = 2**15
+ 
+ # Instance attribute holding the directions a packed experts module removes from its
+-# output, and the weight it removes them with.
++# output, the weight it removes them with, and the directions their size is read along.
+ ABLATION_ATTRIBUTE = "_ablation"
+ 
+ # The name under which packed routed experts take part in the weight distributions
+@@ -69,7 +69,8 @@ EXPERTS_COMPONENT = "mlp.experts.down_proj"
+ 
+ # Written into the directory of a saved adapter: for each ablated output projection
+ # of packed experts, `<parameter>.direction` (the ablated directions as orthonormal
+-# rows) and `<parameter>.weight`.
++# rows) and `<parameter>.weight`, and `<parameter>.reader` where the size of the
++# directions is not read along the directions themselves.
+ EXPERT_ABLATION_FILE = "expert_ablation.safetensors"
+ 
+ 
+@@ -177,10 +178,10 @@ def _forward(module: Module, original_forward: Callable, *args: Any, **kwargs: A
+         ablation = module.__dict__.get(ABLATION_ATTRIBUTE)
+ 
+         if ablation is not None:
+-            directions, weight = ablation
++            directions, weight, readers = ablation
+             # In float32, like the merge that writes the same edit into the weights.
+             wide = output.float()
+-            output = (wide - weight * (wide @ directions.T) @ directions).to(output.dtype)
++            output = (wide - weight * (wide @ readers.T) @ directions).to(output.dtype)
+ 
+         return output
+ 
+@@ -212,16 +213,33 @@ def packed_experts(layer: Module) -> list[Module]:
+     ]
+ 
+ 
+-def ablate_experts(module: Module, directions: Tensor, weight: float):
++def ablate_experts(
++    module: Module,
++    directions: Tensor,
++    weight: float,
++    readers: Tensor | None = None,
++):
+     """
+     Makes `module` (one of `packed_experts`) remove `weight` times the part of its
+     output that lies in the span of `directions`, whose rows are orthonormal. For
+     every expert this is the output projection W replaced by W - weight * V^T V W.
++
++    With `readers`, one row for each direction, the size of that part is read along
++    them instead of along the directions: W - weight * V^T R W.
+     """
+     blocks = next(iter(module.__dict__[PACKED_ATTRIBUTE].values()))[0]
++    # Readers that are the directions stay the same tensor as them, which is how
++    # save_expert_ablations knows that there is nothing more to save.
++    plain = readers is None or readers is directions
++    directions = directions.to(device=blocks.device, dtype=torch.float32)
+     module.__dict__[ABLATION_ATTRIBUTE] = (
+-        directions.to(device=blocks.device, dtype=torch.float32),
++        directions,
+         weight,
++        (
++            directions
++            if plain
++            else readers.to(device=blocks.device, dtype=torch.float32)
++        ),
+     )
+ 
+ 
+@@ -238,19 +256,26 @@ def save_expert_ablations(model: Module, directory: str):
+     get_base_model = getattr(model, "get_base_model", None)
+     base_model = get_base_model() if callable(get_base_model) else model
+     tensors = {}
++    parameter_count = 0
+ 
+     for name, module in base_model.named_modules():
+         ablation = module.__dict__.get(ABLATION_ATTRIBUTE)
+ 
+         if ablation is not None:
+-            directions, weight = ablation
+-            tensors[f"{name}.down_proj.direction"] = directions.cpu()
++            directions, weight, readers = ablation
++            parameter_count += 1
++            # A tensor that is a view of another one (which is what solving for the
++            # readers can return) cannot be saved as it is.
++            tensors[f"{name}.down_proj.direction"] = directions.contiguous().cpu()
+             tensors[f"{name}.down_proj.weight"] = torch.tensor(weight, dtype=torch.float32)
+ 
++            if readers is not directions:
++                tensors[f"{name}.down_proj.reader"] = readers.contiguous().cpu()
++
+     if tensors:
+         save_file(tensors, os.path.join(directory, EXPERT_ABLATION_FILE))
+         print(
+-            f"* Saved the ablation of [bold]{len(tensors) // 2}[/] routed expert parameters "
++            f"* Saved the ablation of [bold]{parameter_count}[/] routed expert parameters "
+             f"to [bold]{EXPERT_ABLATION_FILE}[/]; merging the adapter has to apply it too"
+         )
+ 
+diff --git a/src/heretic/model.py b/src/heretic/model.py
+index 0027262..48d964b 100644
+--- a/src/heretic/model.py
++++ b/src/heretic/model.py
+@@ -850,6 +850,80 @@ class Model:
+ 
+         return (running_sum / total_count).to(torch.float32)
+ 
++    def get_residuals_second_moments(self, prompts: list[Prompt]) -> Tensor:
++        """
++        Returns, for each layer, the mean outer product of the residual vectors at
++        every token position of the prompts, each scaled to unit length: a tensor
++        of shape (layer, component, component), in float64 on the CPU.
++
++        This says how much prompts like these have of each direction, anywhere in
++        them rather than only at their end. The unit length is that of what the
++        layers after a normalization see, and keeps positions with outsized
++        residuals (the first one, in many models) from deciding the result.
++        """
++        if not prompts:
++            raise ValueError("prompts must not be empty")
++
++        running_sums = None
++        total_count = 0
++
++        for batch in batchify(prompts, self.settings.batch_size):
++            inputs, outputs = self.generate(
++                batch,
++                max_new_tokens=1,
++                output_hidden_states=True,
++                return_dict_in_generate=True,
++                use_cache=False,
++            )
++
++            # These casts are valid for the same reasons as in get_residuals.
++            outputs = cast(GenerateDecoderOnlyOutput, outputs)
++            hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
++
++            # Positions that only pad a prompt to the length of the batch hold nothing.
++            mask = cast(Tensor, inputs["attention_mask"]).bool()
++
++            for layer_index, layer_hidden_states in enumerate(hidden_states):
++                # The same reduction of several residual streams as in get_residuals,
++                # one layer at a time to keep the peak memory use low.
++                if layer_hidden_states.dim() == 4:
++                    layer_hidden_states = layer_hidden_states.mean(dim=2)
++
++                (layer_hidden_states,) = _collapse_flattened_residual_streams(
++                    (layer_hidden_states,),
++                    self.model.config,
++                )
++
++                # Shape (token, component).
++                vectors = torch.nn.functional.normalize(
++                    layer_hidden_states[mask.to(layer_hidden_states.device)].to(
++                        torch.float32
++                    ),
++                    p=2,
++                    dim=1,
++                )
++
++                if running_sums is None:
++                    running_sums = torch.zeros(
++                        (len(hidden_states), vectors.shape[1], vectors.shape[1]),
++                        dtype=torch.float64,
++                    )
++
++                # Accumulate in high precision on CPU, like get_residuals_mean.
++                running_sums[layer_index] += (vectors.T @ vectors).to(
++                    device="cpu",
++                    dtype=torch.float64,
++                )
++
++            total_count += int(mask.sum().item())
++
++            del outputs, hidden_states
++            empty_cache()
++
++        assert running_sums is not None
++
++        return running_sums.div_(total_count)
++
+     def get_module_io(
+         self,
+         prompts: list[Prompt],
+diff --git a/src/heretic/modifiers/abliteration.py b/src/heretic/modifiers/abliteration.py
+index 42b6896..4bf5da8 100644
+--- a/src/heretic/modifiers/abliteration.py
++++ b/src/heretic/modifiers/abliteration.py
+@@ -176,6 +176,37 @@ class Settings(BaseModel):
+         ),
+     )
+ 
++    whiten_direction: bool = Field(
++        default=False,
++        description=(
++            "Whether to read how much of a direction a component writes along a "
++            "whitened copy of the direction instead of along the direction itself. "
++            "Plain ablation removes everything a component writes along a direction, "
++            "including what harmless prompts have there, and that part is what costs "
++            "KL divergence. The whitened copy looks away from where the residuals of "
++            "the good prompts vary most (measured at all their token positions), so "
++            "less of that is removed, while what the bad prompts have on top of it "
++            "still is: delta W = -lambda * V^T * (R W) instead of -lambda * V^T * (V W), "
++            "with R V^T = I. This needs one more pass over the good prompts and, while "
++            "it is calculated, (layers + 1) * hidden_size^2 * 12 bytes of system RAM, "
++            "a third of which stays in use."
++        ),
++    )
++
++    whitening_shrinkage: float = Field(
++        default=1.0,
++        gt=0,
++        description=(
++            "How far whiten_direction keeps the readers from the directions, as the "
++            "variance (in units of the mean variance of a residual component) at which "
++            "a residual direction counts half as much for reading as one the good "
++            "prompts never use. Smaller values look away from more of what the good "
++            "prompts do and lower the KL divergence further, but they make the readers "
++            "longer and fit them to the good prompts more than to text in general. "
++            "Large values approach plain ablation."
++        ),
++    )
++
+     winsorization_quantile: float = Field(
+         default=1.0,
+         description=(
+@@ -260,6 +291,16 @@ class Abliteration(Modifier[Parameters]):
+ 
+             self.direction_sets.append(thinking_directions)
+ 
++        # For each layer (after the embeddings), the matrix that turns the directions
++        # to ablate into the directions their size is read along. Without it they are
++        # read along themselves, which is the orthogonal projection of plain ablation.
++        self.whiteners = None
++
++        if self.settings.whiten_direction:
++            print()
++            print("Calculating per-layer whitening from the good prompts...")
++            self.whiteners = self._get_whiteners(ctx, good_prompts)
++
+         if self.settings.row_normalization != RowNormalization.FULL:
+             # Rank 1 is sufficient for directional ablation without renormalization.
+             self.lora_rank = 1
+@@ -331,6 +372,84 @@ class Abliteration(Modifier[Parameters]):
+ 
+         return residual_directions
+ 
++    def _get_whiteners(self, ctx: Context, good_prompts: list[Prompt]) -> Tensor:
++        model = ctx.get_model()
++
++        print("* Obtaining residual second moments for good prompts...")
++        # Shape (layer, component, component).
++        moments = model.get_residuals_second_moments(good_prompts)
++
++        component_count = moments.shape[-1]
++        identity = torch.eye(component_count, dtype=moments.dtype)
++
++        # The moments are of unit vectors, so the variances of the components of a
++        # layer (the eigenvalues of its moment) add up to 1.
++        mean_variance = 1 / component_count
++        ridge = self.settings.whitening_shrinkage * mean_variance
++
++        whiteners = torch.empty(moments.shape, dtype=torch.float32)
++        reader_lengths = []
++        harmless_ratios = []
++
++        for index, moment in enumerate(moments):
++            # (I + M / ridge)^-1 keeps a direction the good prompts never use as it
++            # is, halves one they use with a variance of `ridge`, and all but drops
++            # those they use most. It is the inverse of the ridge-regularized moment,
++            # scaled to stay in the range of float32.
++            whitener = LA.inv(identity + moment / ridge)
++            whiteners[index] = whitener
++
++            if index == 0:
++                # The embeddings are not ablated.
++                continue
++
++            # What this does to the direction of the layer on its own, for the log.
++            direction = self.residual_directions[index].to(moment.dtype)
++            reader = whitener @ direction
++            scale = (reader @ direction).item()
++            along_direction = (direction @ moment @ direction).item()
++
++            # A layer without a direction, or whose good prompts have nothing
++            # along it, has nothing to compare.
++            if scale > 0 and along_direction > 0:
++                reader = reader / scale
++                reader_lengths.append(LA.vector_norm(reader).item())
++                harmless_ratios.append(
++                    math.sqrt((reader @ moment @ reader).item() / along_direction)
++                )
++
++        if harmless_ratios:
++            print(
++                "* Good prompt residuals along the readers, relative to along the directions, "
++                f"mean over the layers: [bold]{sum(harmless_ratios) / len(harmless_ratios):.2f}[/]"
++            )
++            print(
++                "* Length of the readers (the directions have 1), mean over the layers: "
++                f"[bold]{sum(reader_lengths) / len(reader_lengths):.2f}[/]"
++            )
++
++        return whiteners
++
++    def _get_ablation_readers(self, basis: Tensor, layer_index: int) -> Tensor:
++        """
++        Returns the directions along which the given layer reads how much it writes
++        of each direction of `basis`, as rows R with R V^T = I: removing V^T R x from
++        an output x removes its part in the span of the basis, and nothing else, as
++        ablation with the basis itself does.
++
++        Without whitening that is the basis itself. With it, R = (V K V^T)^-1 V K for
++        the whitener K of the layer, which among all such R is the one along which
++        the residuals of the good prompts are smallest (given the shrinkage).
++        """
++        if self.whiteners is None:
++            return basis
++
++        # The index must be shifted by 1 because the first element
++        # of whiteners is the one for the embeddings.
++        whitened = basis @ self.whiteners[layer_index + 1].to(basis.device)
++
++        return LA.solve(whitened @ basis.T, whitened)
++
+     def _get_ablation_basis(
+         self,
+         direction_index: float | None,
+@@ -492,11 +611,16 @@ class Abliteration(Modifier[Parameters]):
+             # this is the same for every layer.
+             basis = self._get_ablation_basis(parameters.direction_index, layer_index)
+ 
++            # Shape (direction, component). The basis itself unless the directions
++            # are whitened, and then different for every layer.
++            readers = self._get_ablation_readers(basis, layer_index)
++
+             self._ablate_packed_experts(
+                 ctx,
+                 parameters,
+                 layer_index,
+                 basis,
++                readers,
+             )
+ 
+             for component, modules in model.get_layer_modules(layer_index).items():
+@@ -532,14 +656,17 @@ class Abliteration(Modifier[Parameters]):
+                     #        module types depending on the chosen quantization.
+                     module = cast(Linear, module)
+ 
+-                    # LoRA abliteration: delta W = -lambda * V^T * (V W),
+-                    # where the rows of V are the directions to ablate.
++                    # LoRA abliteration: delta W = -lambda * V^T * (R W),
++                    # where the rows of V are the directions to ablate and
++                    # those of R the directions their size is read along
++                    # (V itself, unless the directions are whitened).
+                     # lora_B = -lambda * V^T
+-                    # lora_A = V W
++                    # lora_A = R W
+ 
+                     # Use the FP32 residual directions directly (no downcast/upcast)
+                     # and move to the correct device.
+                     V = basis.to(module.weight.device)
++                    R = readers.to(module.weight.device)
+ 
+                     # Get W (dequantize if necessary).
+                     #
+@@ -571,10 +698,10 @@ class Abliteration(Modifier[Parameters]):
+                         # Normalize the weight matrix along the rows.
+                         W = F.normalize(W, p=2, dim=1)
+ 
+-                    # Calculate lora_A = V W
+-                    # V is (directions, d_out), W is (d_out, d_in)
+-                    # V @ W -> (directions, d_in)
+-                    lora_A = V @ W
++                    # Calculate lora_A = R W
++                    # R is (directions, d_out), W is (d_out, d_in)
++                    # R @ W -> (directions, d_in)
++                    lora_A = R @ W
+ 
+                     # Calculate lora_B = -weight * V^T
+                     # V^T is (d_out, directions)
+@@ -639,6 +766,7 @@ class Abliteration(Modifier[Parameters]):
+         parameters: Parameters,
+         layer_index: int,
+         basis: Tensor,
++        readers: Tensor,
+     ) -> None:
+         model = ctx.get_model()
+ 
+@@ -662,10 +790,10 @@ class Abliteration(Modifier[Parameters]):
+             return
+ 
+         # The experts' output is ablated rather than their weights, which is plain
+-        # directional ablation of every expert (delta W = -lambda * V^T * (V W)).
++        # directional ablation of every expert (delta W = -lambda * V^T * (R W)).
+         # Row normalization needs the weights themselves and is not applied.
+         for experts in packed_experts(model.get_layers()[layer_index]):
+-            ablate_experts(experts, basis, weight)
++            ablate_experts(experts, basis, weight, readers)
+ 
+     def reset_model(self, ctx: Context) -> None:
+         model = ctx.get_model()

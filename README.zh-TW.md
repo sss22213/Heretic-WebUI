@@ -119,6 +119,9 @@ docker compose up --build -d
 | `0006-ablate-packed-routed-experts.patch` | 讓 Abliteration 連 0005 壓成 4-bit 的 routed experts 一起消融。PEFT 包不了三維融合張量，所以改成在 experts 的輸出上移除拒絕方向（數學上等同把每個 expert 的 `down_proj` 換成 `W − w·v·vᵀ·W`，不做 row normalization），權重強度是獨立的 `mlp.experts.down_proj` 搜尋參數。這部分不在 LoRA 內，匯出 adapter 時另存成 `expert_ablation.safetensors`，由 WebUI 的合併寫回權重檔。 |
 | `0007-ablate-thinking-direction.patch` | 新增 Abliteration 設定 `thinking_direction`。以 `enable_thinking=True`、不加 response prefix 的 chat template 再量一次殘差方向，每層的方向正交化後當成一個投影一起消融（`W − w·Vᵀ·V·W`，`V` 的每一列是一個方向）：LoRA adapter 多一個 rank，壓成 4-bit 的 routed experts 也同步，`expert_ablation.safetensors` 改為每個方向存一列。已落在其他方向張成空間內的方向不會重複加入。 |
 | `0008-fixed-direction-scope-and-seed-trials.patch` | 新增 Abliteration 設定 `direction_scope`（`search`、`global`、`per layer`）：固定範圍後它就不再是 study 的搜尋參數，選 `per layer` 時 direction index 也不再取樣。新增設定 `seed_trials`：新的 study 在開始取樣前先評估的參數組，透過 Optuna 的 enqueue 進行，所以計入 trial 數，也會被取樣器拿來學習；續跑時已排入但尚未執行的 trial 不會被算成已執行。 |
+| `0009-max-weight-limit.patch` | 新增 Abliteration 設定 `max_weight_limit`：study 的 `max_weight` 參數上限，所有 component 共用；Heretic 原本寫死 1.5。 |
+| `0010-whiten-direction.patch` | 新增 Abliteration 設定 `whiten_direction` 與 `whitening_shrinkage`。`Model.get_residuals_second_moments` 逐層量測 good prompts 在每個 token 位置的單位長度殘差的平均外積。每層由它得到一個白化矩陣 `(I + M/ρ)⁻¹`（`ρ` 是收縮量乘上殘差分量的平均變異數），該層的方向 `V` 以 `W − w·Vᵀ·R·W` 消融，讀取方向 `R = (V·K·Vᵀ)⁻¹·V·K`：在所有滿足 `R·Vᵀ = I` 的 `R` 之中，good prompts 的殘差沿它最小的那一個。LoRA adapter 只有一個因子改變，rank 不變。壓成 4-bit 的 routed experts 沿同一組讀取方向，`expert_ablation.safetensors` 以 `<parameter>.reader` 儲存。 |
+| `0011-scorer-limit.patch` | 在 `scorers` 的每個項目新增 `constraint_upper`：最佳化器接受一個 trial 時，這個分數最高能到多少。每個 trial 把分數超出上限多少記成 Optuna 的 constraint（`Trial.set_constraint`），超過上限的 trial 對 TPE 取樣器就是不合格：先從合格的 trial 學，不夠時再補上超出最少的。study 結束後列出的 trial 不再取自 `study.best_trials`（它會排除不合格的 trial，沒有合格的就是空的），改由所有已完成 trial 的目標值算出，所以有沒有上限都一樣。 |
 
 這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 
@@ -129,6 +132,8 @@ docker compose down
 ```
 
 若任務因模型載入或匯出錯誤而失敗，可在任務紀錄中按「重試任務」。重試會沿用同一份 config 與 checkpoint；已完成的最佳化 trials 不需重新計算。
+
+任務紀錄頁會在日誌上方畫出所選任務的 trial 圖表。資料來自日誌，任務執行中只要日誌有新內容，大約每 10 秒重畫一次。圖表依執行順序畫出每個 trial 的拒答數與 KL（對數刻度），各附上近 20 個 trial 的中位數，另有一張拒答數對 KL 的圖並標出 Pareto 前緣。最新的 trial 以圓圈標示，直線標出隨機階段（Startup trials）結束的位置。任務有設 `拒答上限（%）` 時會畫出上限，超過的 trial 變灰，圖表上方的數字會列出引導階段有幾個 trial 落在上限內。滑鼠移到 trial 上，或在圖上按方向鍵，三張圖會同時標出它並顯示數值；「顯示表格」可列出所有 trial。重新匯出的任務不跑 trial，所以沒有圖表。
 
 ## 儲存目錄
 
@@ -156,6 +161,10 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 - `同時消融開思考時的拒絕方向`：給有思考開關的模型用。這類模型直接回答與先思考時，可能沿不同的方向拒絕，只消融前者，後者仍在。開啟後會在開思考的格式下再量一次拒絕方向，每層的兩個方向用同一組權重一起消融。量測只讀提示結尾的內部狀態，不會生成思考內容：整個任務多花不到一分鐘，評分方式與最大回應 tokens 都不變。以 Qwen4-35B-A3B 實測：兩組方向的餘弦相似度平均只有 0.34；拿只消融一個方向的 400-trial 搜尋最佳權重（拒答 27/100、KL 0.069），改成每層兩個方向一起消融後是 7/100、KL 0.119。只支援一般任務（master channel）；沒有思考開關的模型不需要開啟。
 - `方向範圍`：每個 trial 可以用哪一種拒絕方向消融。`由搜尋決定` 是 Heretic 原本的行為：每個 trial 自己在「所有層共用一個方向」（`全域方向`）與「每層用自己的方向」（`每層各自的方向`）之間選。最佳化器可能在隨機取樣階段後就放棄其中一種，之後再也不拿好的權重去試；固定範圍可以讓所有 trial 都花在那一種上。實例：開啟「同時消融開思考時的拒絕方向」的 Qwen4-35B-A3B 400-trial 搜尋，放任搜尋時只試了 31 次每層方向（全在前 100 個 trial 內），最後停在拒答 14/100（KL 0.119）；而把先前搜尋到的權重改用每層各自的兩個方向，同樣的 KL 下是 7/100。只支援一般任務（master channel）。
 - `起始 trial 來源`：選一個同模型的既有任務，新的搜尋從它的結果起跑。新任務會先用自己的設定與方向範圍，評估那個任務最好的 8 個 trial（在拒答數與 KL 上都沒有被其他 trial 贏過的那些，拒答少的優先），最佳化器再從這些結果往下找，不必從隨機取樣重來。這些 trial 計入任務的 trial 數。參數會存在新任務裡，之後刪掉來源任務也不影響。只支援一般任務（master channel）。
+- `拒答上限（%）`：一個 trial 最多能拒答評測提示的多少比例，最佳化器才接受它。留空就不限制，搜尋和原本完全一樣。Heretic 的最佳化器把拒答數和 KL 看得一樣重，不知道你更在意哪一個，所以隨機階段之後，它可能把剩下的 trial 都花在 KL 很低、拒答很多的弱消融上。設了上限後，超過的 trial 對取樣器是「不合格」（Optuna 的 constraint）：它先從上限以內的 trial 學，只有當這些 trial 還不到已完成 trial 的十分之一時，才補上超出上限最少的，而且只比拒答數。所以請填「高於這個數就不必看」的水準，不要填目標：上限低到很少或沒有 trial 達得到時，搜尋只會壓低拒答數、不看 KL，直到達標的夠多為止。數值是提示數的百分比：100 題時 40 就是 40 題。它只影響取樣。任務可匯出、可重新匯出的 trial，以及自動匯出的那一個，選法和沒設上限時完全相同，超過上限的 trial 也照樣列出。上限會和 study 存在一起，重試或接續任務時沿用。只支援一般任務（master channel）。
+- `消融權重上限`：每個 trial 能用的最大消融強度，也就是 study 裡 `max_weight` 參數的上限。權重 1 是把元件沿拒絕方向寫入的量整個拿掉，超過 1 會把超出的部分反向寫回。Heretic 內建是 1.5，表單預設 2：多個公開的 Qwen4 去拒答模型要到 1.5–2.0 才不再拒答。權重越高，用到的那幾層 KL 也越高；放寬範圍是讓最佳化器能在「少數幾層改得更強」與「多幾層改得較弱」之間選，本身不會降低 KL。在這個設定出現之前建立的任務維持 1.5，把它的設定載入表單時也會還原成 1.5。只支援一般任務（master channel）。
+- `白化方向`：改的是「拿掉多少」，不是「沿哪個方向拿」。一般消融會把元件沿拒絕方向寫入的量全部拿掉，連 harmless 提示本來就有的那部分也拿掉，KL 主要來自這裡。開啟後，每個方向多一個「讀取方向」，它避開 harmless 殘差變化最大的地方，所以 harmless 提示寫入的量比較不會被當成拒絕方向，而 harmful 提示多出來的部分仍然完整拿掉：`W − w·Vᵀ·R·W` 取代 `W − w·Vᵀ·V·W`，其中 `R·Vᵀ = I`。讀取方向來自 harmless 提示在所有 token 位置的殘差（各自縮成單位長度）的二階動差，每層各算一次；`白化收縮量` 決定它能離原方向多遠（越小越貼近 harmless 提示，很大時就接近一般消融）。需要多跑一遍 harmless 提示，計算時要（層數 + 1）× hidden size² × 12 bytes 的系統 RAM（Qwen4-35B-A3B 約 2 GB），算完留下其中三分之一。可以和開思考方向、兩種方向範圍、低 VRAM MoE 模式一起用，後者的 `expert_ablation.safetensors` 會連讀取方向一起存。兩點注意：Heretic 回報的 KL 是在同一種 harmless 提示上量的，這個設定正是照它們調出來的，所以數字會偏樂觀，收縮量越小越嚴重，請另外用跑分評測確認能力；另外搜尋要開著它重新跑，因為沒開時找到的權重拿掉的量不一樣。只支援一般任務（master channel）。
+- `Harmless 評測 dataset`／`Harmful 評測 dataset`：讓其中一邊改在另一個資料集上評分（harmless 那邊量 KL，harmful 那邊數拒答），config、split、column 都填那個資料集自己的。留空時，那一邊用上面的資料集、取評測 split 那段區間；關掉 `評測沿用上面的資料集` 則用 Heretic 內建的評測題。填了之後，那一邊就在它上面評分，不受那個開關影響；有 config 的資料集會在任務開始前下載並寫成提示檔，做法和方向資料集一樣。以 JailbreakBench 為例：dataset `JailbreakBench/JBB-Behaviors`、config `behaviors`、split `harmful`（100 題）、column `Goal`。只算文字完全相同的，這 100 題裡有 7 題也在預設的方向提示（`mlabonne/harmful_behaviors` 的 `train[:400]`）中。搜尋會朝評分用的題目最佳化，所以拿來評分的 benchmark 就不再是結果的獨立驗證，驗證請另外留一組。一般任務與 ARA 任務都能用。
 - `merge`：輸出可直接由 Transformers 載入的完整模型。
 - `adapter`：只輸出 abliteration LoRA，磁碟與合併 RAM 需求較低。
 - `Trials`：Heretic 的 Optuna 最佳化次數。上游預設為 200。

@@ -17,6 +17,7 @@ import functools
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,6 +77,8 @@ def patched(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
         config=ast.parse((source / "config.py").read_text(encoding="utf-8")),
         model=ast.parse((source / "model.py").read_text(encoding="utf-8")),
         main=ast.parse((source / "main.py").read_text(encoding="utf-8")),
+        evaluator=ast.parse((source / "evaluator.py").read_text(encoding="utf-8")),
+        utils=ast.parse((source / "utils.py").read_text(encoding="utf-8")),
         low_vram=ast.parse((source / "low_vram.py").read_text(encoding="utf-8")),
         abliteration=ast.parse(
             (source / "modifiers" / "abliteration.py").read_text(encoding="utf-8")
@@ -914,6 +917,9 @@ class _Array:
     def cpu(self):
         return _Array(self.values, self.dtype, "cpu")
 
+    def contiguous(self):
+        return _Array(self.values, self.dtype, self.device)
+
     @property
     def T(self):
         return self._like([list(column) for column in zip(*self.values)])
@@ -935,6 +941,16 @@ class _Array:
         return self._like(
             [[a - b for a, b in zip(row, other_row)] for row, other_row in zip(self.values, other.values)]
         )
+
+
+class _View(_Array):
+    """An _Array that stays a view of another tensor until it is made contiguous."""
+
+    def to(self, dtype=None, device=None):
+        return _View(self.values, dtype or self.dtype, device or self.device)
+
+    def cpu(self):
+        return _View(self.values, self.dtype, "cpu")
 
 
 class _PlainExperts:
@@ -985,9 +1001,11 @@ def test_low_vram_ablation_removes_the_direction_from_the_experts_output(patched
     assert forward(module, None, "hidden") is output
 
     ablate(module, _Array([[0.0, 1.0, 0.0]], "float64"), 0.75)
-    directions, weight = module.__dict__["_ablation"]
+    directions, weight, readers = module.__dict__["_ablation"]
     # Kept in float32 on the device of the packed weights.
     assert (directions.dtype, directions.device, weight) == ("float32", "cuda:0", 0.75)
+    # Read along the directions themselves unless told otherwise.
+    assert readers is directions
     result = forward(module, None, "hidden")
     # Only the component along the direction shrinks, to 1 - weight of itself,
     # and the output keeps its data type.
@@ -999,6 +1017,16 @@ def test_low_vram_ablation_removes_the_direction_from_the_experts_output(patched
     ablate(module, _Array([[0.0, 0.6, 0.8], [0.0, 0.8, -0.6]]), 0.75)
     result = forward(module, None, "hidden")
     assert result.values == [pytest.approx([2.0, 1.0, 1.5]), pytest.approx([1.0, -0.25, 0.125])]
+
+    # With readers, how much of a direction the output has is read along its
+    # reader, and that much of the direction is removed: here the second
+    # component loses half the first one as well as itself.
+    ablate(module, _Array([[0.0, 1.0, 0.0]]), 1.0, _Array([[0.5, 1.0, 0.0]], "float64"))
+    directions, weight, readers = module.__dict__["_ablation"]
+    assert readers is not directions
+    assert (readers.dtype, readers.device) == ("float32", "cuda:0")
+    result = forward(module, None, "hidden")
+    assert result.values == [pytest.approx([2.0, -1.0, 6.0]), pytest.approx([1.0, -0.5, 0.5])]
 
     restore(module)
     assert "_ablation" not in module.__dict__ and forward(module, None, "hidden") is output
@@ -1072,6 +1100,38 @@ def test_low_vram_saves_expert_ablations_under_checkpoint_names(patched, tmp_pat
     save(base_model, str(tmp_path))
     assert set(saved[0][0]) == set(tensors)
 
+    # Plain ablation passes the directions as their own readers. Moving them to
+    # the experts' device makes a copy of each, and that must not turn them into
+    # readers of their own: the file would name a part the edit does not have.
+    saved.clear()
+    basis = _Array([[0.0, 1.0], [1.0, 0.0]], "float64", "cuda:0")
+    ablate(ablated, basis, 1.25, basis)
+    save(base_model, str(tmp_path))
+    assert set(saved[0][0]) == set(tensors)
+
+    # Readers that are not the directions are part of the edit, so they are saved
+    # too, under a name the merge knows to belong to the same tensor.
+    saved.clear()
+    ablate(
+        ablated,
+        _View([[0.0, 1.0], [1.0, 0.0]], "float64", "cuda:0"),
+        1.25,
+        _View([[0.5, 1.0], [1.0, 0.5]], "float64", "cuda:0"),
+    )
+    save(base_model, str(tmp_path))
+    with_readers = saved[0][0]
+    assert set(with_readers) == set(tensors) | {"model.layers.1.mlp.experts.down_proj.reader"}
+    reader = with_readers["model.layers.1.mlp.experts.down_proj.reader"]
+    assert reader.values == [[0.5, 1.0], [1.0, 0.5]]
+    assert (reader.device, reader.dtype) == ("cpu", "float32")
+    # On a GPU the solver returns the readers as a view of another tensor, and
+    # safetensors refuses to save one: Heretic then reports the error, leaves the
+    # file out and still ends as if the export had worked.
+    assert not any(isinstance(tensor, _View) for tensor in with_readers.values())
+    assert {lora_merge.ABLATION_KEY.match(key)["tensor"] for key in with_readers} == {
+        "model.layers.1.mlp.experts.down_proj"
+    }
+
 
 def _abliteration_method(patched, name):
     return _method(_class(patched.abliteration, "Abliteration"), name)
@@ -1098,8 +1158,8 @@ def test_abliteration_ablates_packed_experts_with_their_own_weight_kernel(patche
             "Context": object, "Parameters": object, "Tensor": object,
             "EXPERTS_COMPONENT": "mlp.experts.down_proj",
             "packed_experts": packed,
-            "ablate_experts": lambda experts, direction, weight: ablated.append(
-                (experts, direction, round(weight, 6))
+            "ablate_experts": lambda experts, direction, weight, readers: ablated.append(
+                (experts, direction, round(weight, 6), readers)
             ),
         },
     )
@@ -1111,23 +1171,27 @@ def test_abliteration_ablates_packed_experts_with_their_own_weight_kernel(patche
     parameters = SimpleNamespace(weight_distributions={"mlp.experts.down_proj": kernel})
 
     for layer_index in range(6):
-        ablate(modifier, ctx, parameters, layer_index, f"basis {layer_index}")
+        ablate(
+            modifier, ctx, parameters, layer_index,
+            f"basis {layer_index}", f"readers {layer_index}",
+        )
     # Full weight at the peak, falling linearly to the minimum weight at the
-    # distance limit, nothing beyond it; each layer with the directions it is given.
+    # distance limit, nothing beyond it; each layer with the directions and the
+    # readers it is given.
     assert ablated == [
-        ("experts 1", "basis 1", 0.4),
-        ("experts 2", "basis 2", 0.8),
-        ("experts 3", "basis 3", 1.2),
-        ("experts 4", "basis 4", 0.8),
-        ("experts 5", "basis 5", 0.4),
+        ("experts 1", "basis 1", 0.4, "readers 1"),
+        ("experts 2", "basis 2", 0.8, "readers 2"),
+        ("experts 3", "basis 3", 1.2, "readers 3"),
+        ("experts 4", "basis 4", 0.8, "readers 4"),
+        ("experts 5", "basis 5", 0.4, "readers 5"),
     ]
 
     # A weight of zero leaves the experts alone, and so does a trial recorded
     # before packed experts were a component.
     ablated.clear()
     kernel.max_weight = kernel.min_weight = 0.0
-    ablate(modifier, ctx, parameters, 3, "basis")
-    ablate(modifier, ctx, SimpleNamespace(weight_distributions={}), 3, "basis")
+    ablate(modifier, ctx, parameters, 3, "basis", "readers")
+    ablate(modifier, ctx, SimpleNamespace(weight_distributions={}), 3, "basis", "readers")
     assert not ablated
 
 
@@ -1250,11 +1314,18 @@ def _run_abliteration_init(patched, **settings):
         assert (good_prompts, bad_prompts) == (["good"], ["bad"])
         return ["embeddings", f"measurement {events.count('measure')}"]
 
+    def whiteners(ctx, good_prompts):
+        events.append("whiten")
+        assert good_prompts == ["good"]
+        return "whiteners"
+
+    settings.setdefault("whiten_direction", False)
     modifier = SimpleNamespace(
         settings=SimpleNamespace(
             good_prompts="good", bad_prompts="bad", full_normalization_lora_rank=3, **settings,
         ),
         _get_residual_directions=directions,
+        _get_whiteners=whiteners,
     )
     namespace = _run(
         [_abliteration_method(patched, "init")],
@@ -1295,6 +1366,8 @@ def test_abliteration_measures_thinking_directions_only_when_asked(patched):
     # Without row magnitude preservation an ablation is exactly one rank per direction.
     _, events = _run_abliteration_init(patched, thinking_direction=False, row_normalization="pre")
     assert events[-1] == ("lora rank", 1)
+    # None of these whitened anything.
+    assert modifier.whiteners is None
     _, events = _run_abliteration_init(patched, thinking_direction=True, row_normalization="none")
     assert events[-1] == ("lora rank", 2)
 
@@ -1324,10 +1397,14 @@ def test_abliteration_writes_every_direction_of_a_layer_into_its_adapters(patche
         node for node in ast.walk(modify)
         if isinstance(node, ast.Call) and _is_attribute(node.func, "self", "_ablate_packed_experts")
     ]
-    assert ast.unparse(experts_call.args[-1]) == "basis"
+    # One set of readers per layer too, made from that basis and shared likewise.
+    assert assigned["readers"] == "self._get_ablation_readers(basis, layer_index)"
+    assert [ast.unparse(argument) for argument in experts_call.args[-2:]] == ["basis", "readers"]
     assert assigned["V"] == "basis.to(module.weight.device)"
-    # delta W = -weight * V^T (V W): rank one per direction.
-    assert assigned["lora_A"].startswith("V @ W") or "V @ W" in [
+    assert assigned["R"] == "readers.to(module.weight.device)"
+    # delta W = -weight * V^T (R W): rank one per direction, and plain ablation
+    # (R = V) when the readers are the basis.
+    assert "R @ W" in [
         ast.unparse(node.value) for node in ast.walk(modify)
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "lora_A"
     ]
@@ -1345,7 +1422,9 @@ def test_abliteration_writes_every_direction_of_a_layer_into_its_adapters(patche
     assert padded == ["F.pad(lora_A, (0, 0, 0, unused_rank))", "F.pad(lora_B, (0, unused_rank))"]
 
 
-def _suggest(patched, packed_layers, direction_scope="search", chosen_scope="per layer"):
+def _suggest(
+    patched, packed_layers, direction_scope="search", chosen_scope="per layer", max_weight_limit=1.5,
+):
     """Runs suggest_parameters against a trial that records what it is asked for."""
     statements = [
         _class(patched.abliteration, "WeightDistribution"),
@@ -1374,10 +1453,157 @@ def _suggest(patched, packed_layers, direction_scope="search", chosen_scope="per
 
     trial = SimpleNamespace(suggest_categorical=suggest_categorical, suggest_float=suggest_float)
     modifier = SimpleNamespace(
-        settings=SimpleNamespace(direction_scope=namespace["DirectionScope"](direction_scope))
+        settings=SimpleNamespace(
+            direction_scope=namespace["DirectionScope"](direction_scope),
+            max_weight_limit=max_weight_limit,
+        )
     )
     parameters = namespace["suggest_parameters"](modifier, ctx, trial)
     return parameters, ranges, choices
+
+
+def _abliteration_setting(patched, name: str) -> ast.AnnAssign:
+    (field,) = [
+        node for node in _class(patched.abliteration, "Settings").body
+        if isinstance(node, ast.AnnAssign) and node.target.id == name
+    ]
+    return field
+
+
+def test_abliteration_weights_are_searched_up_to_the_limit_the_job_sets(patched):
+    field = _abliteration_setting(patched, "max_weight_limit")
+    # Heretic's own bound unless asked otherwise, and never below the weight at
+    # which the attention output starts being sampled.
+    assert _keyword(field.value, "default").value == 1.5
+    assert _keyword(field.value, "ge").value >= 0.8
+    # A study resumed or re-exported has to sample from the range it started with.
+    assert "exclude" not in [keyword.arg for keyword in field.value.keywords]
+
+    _, ranges, _ = _suggest(patched, range(40))
+    limits = {name: high for name, (_, high) in ranges.items() if name.endswith(".max_weight")}
+    assert limits == {
+        "attn.o_proj.max_weight": 1.5, "mlp.down_proj.max_weight": 1.5,
+        "mlp.experts.down_proj.max_weight": 1.5,
+    }
+
+    parameters, ranges, _ = _suggest(patched, range(40), max_weight_limit=2.0)
+    # Every component alike, the packed experts included, and only the upper end.
+    assert ranges["attn.o_proj.max_weight"] == (0.8, 2.0)
+    assert ranges["mlp.down_proj.max_weight"] == (-0.25, 2.0)
+    assert ranges["mlp.experts.down_proj.max_weight"] == (-0.25, 2.0)
+    assert parameters.weight_distributions["attn.o_proj"].max_weight == 2.0
+    # The other parameters of a weight kernel do not depend on it.
+    assert ranges["attn.o_proj.min_weight"] == (0.0, 1.0)
+
+
+class _Matrix(_Array):
+    """An _Array that can also be indexed by row, for the whiteners of the layers."""
+
+    def __getitem__(self, index):
+        return self.values[index]
+
+
+def _readers_function(patched):
+    def solve(left, right):
+        # Only what one or two directions need: the inverse of a 1x1 or 2x2 matrix.
+        rows = left.values
+        if len(rows) == 1:
+            inverse = [[1 / rows[0][0]]]
+        else:
+            (a, b), (c, d) = rows
+            determinant = a * d - b * c
+            inverse = [[d / determinant, -b / determinant], [-c / determinant, a / determinant]]
+        return _Array(inverse) @ right
+
+    namespace = _run(
+        [_abliteration_method(patched, "_get_ablation_readers")],
+        {"Tensor": _Array, "LA": SimpleNamespace(solve=solve)},
+    )
+    return namespace["_get_ablation_readers"]
+
+
+def test_abliteration_reads_along_the_basis_itself_unless_it_is_whitened(patched):
+    readers = _readers_function(patched)
+    basis = _Array([[1.0, 0.0, 0.0]])
+    # The same object: every later step is then exactly plain ablation.
+    assert readers(SimpleNamespace(whiteners=None), basis, 0) is basis
+
+
+def test_abliteration_readers_look_away_from_what_the_good_prompts_vary_in(patched):
+    readers = _readers_function(patched)
+    # One whitener per layer after the one for the embeddings. The second layer's
+    # good prompts vary a lot along (1, 1, 0) / sqrt(2), which the whitener
+    # (I + M / ridge)^-1 scales down to a tenth, and not at all elsewhere.
+    identity = _Array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    damped = _Array([[0.55, -0.45, 0.0], [-0.45, 0.55, 0.0], [0.0, 0.0, 1.0]])
+    modifier = SimpleNamespace(whiteners=_Matrix([None, identity, damped]))
+
+    # A layer whose good prompts favour no direction reads as plain ablation does.
+    basis = _Array([[1.0, 0.0, 0.0]])
+    assert readers(modifier, basis, 0).values == [pytest.approx([1.0, 0.0, 0.0])]
+
+    (reader,) = readers(modifier, basis, 1).values
+    # Still a full reading of the direction itself ...
+    assert reader[0] == pytest.approx(1.0)
+    # ... but tilted so that the direction the good prompts vary in is read as
+    # (nearly) nothing: what they write there is no longer taken for the direction.
+    assert reader == pytest.approx([1.0, -0.45 / 0.55, 0.0])
+    varied = [math.sqrt(0.5), math.sqrt(0.5), 0.0]
+    along_reader = abs(sum(a * b for a, b in zip(reader, varied)))
+    along_direction = abs(sum(a * b for a, b in zip(basis.values[0], varied)))
+    assert along_reader < 0.2 * along_direction
+
+    # Several directions: each reader reads its own direction fully and the
+    # others not at all, so removing V^T R x is still a projection onto their span.
+    basis = _Array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    both = readers(modifier, basis, 1)
+    products = (both @ basis.T).values
+    assert products[0] == pytest.approx([1.0, 0.0]) and products[1] == pytest.approx([0.0, 1.0])
+    assert both.values[1] == pytest.approx([0.0, 0.0, 1.0])
+
+
+def test_whitening_is_off_by_default_and_stored_with_the_study(patched):
+    field = _abliteration_setting(patched, "whiten_direction")
+    assert isinstance(field.annotation, ast.Name) and field.annotation.id == "bool"
+    assert _keyword(field.value, "default").value is False
+    shrinkage = _abliteration_setting(patched, "whitening_shrinkage")
+    assert _keyword(shrinkage.value, "default").value == 1.0
+    # A ridge of zero would invert a matrix that need not be invertible.
+    assert _keyword(shrinkage.value, "gt").value == 0
+    # Both decide what a trial's parameters do to the weights, so re-exporting a
+    # trial has to find them in the stored study.
+    for setting in (field, shrinkage):
+        assert "exclude" not in [keyword.arg for keyword in setting.value.keywords]
+
+    modifier, events = _run_abliteration_init(
+        patched, thinking_direction=True, row_normalization="full", whiten_direction=True,
+    )
+    # Measured once, from the good prompts, after the directions it is applied
+    # to and without a rank of its own: the readers replace the directions in
+    # one factor of the adapters, they do not add to them.
+    assert events == [
+        "measure", "thinking on", "measure", "thinking off", "whiten", ("lora rank", 4),
+    ]
+    assert modifier.whiteners == "whiteners"
+
+
+def test_second_moments_cover_every_position_of_a_prompt_but_no_padding(patched):
+    method = _method(_class(patched.model, "Model"), "get_residuals_second_moments")
+    source = ast.unparse(method)
+    # The prompts are rendered and reduced like the residuals the directions
+    # come from, so the two describe the same residual stream.
+    (generate,) = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.Call) and _is_attribute(node.func, "self", "generate")
+    ]
+    assert _keyword(generate, "output_hidden_states").value is True
+    assert "_collapse_flattened_residual_streams" in source
+    # All positions the attention mask marks as prompt, not just the last one.
+    assert "inputs['attention_mask']" in source and "[:, -1" not in source
+    # Unit vectors, so no single position decides the result.
+    assert "torch.nn.functional.normalize" in source
+    # Divided by the number of positions, not of prompts.
+    assert "total_count += int(mask.sum().item())" in source
 
 
 def test_abliteration_searches_the_direction_scope_unless_it_is_fixed(patched):
@@ -1502,3 +1728,254 @@ def test_adapter_export_saves_the_expert_ablations_with_it(patched):
     calls = [statement.split("(")[0] for statement in saving[0]]
     assert calls.index("save_expert_ablations") == calls.index("model.model.save_pretrained") + 1
     assert "save_expert_ablations(model.model, save_directory)" in saving[0]
+
+
+def _scorer_config_field(patched, name: str) -> ast.AnnAssign:
+    fields = [
+        node for node in _class(patched.config, "ScorerConfig").body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == name
+    ]
+    assert len(fields) == 1, f"scorer setting {name} not found"
+    return fields[0]
+
+
+def test_a_scorer_has_no_limit_unless_the_config_gives_it_one(patched):
+    field = _scorer_config_field(patched, "constraint_upper")
+    assert ast.unparse(field.annotation) == "float | None"
+    assert ast.unparse(_keyword(field.value, "default")) == "None"
+    # Optuna refuses a constraint value that is not a number, mid-study.
+    assert ast.unparse(_keyword(field.value, "allow_inf_nan")) == "False"
+    # Part of the scorers list, which is stored with the study: a continued
+    # study keeps the limit it was started with.
+    assert "exclude" not in [keyword.arg for keyword in _settings_field(patched, "scorers").value.keywords]
+
+
+def test_the_webui_names_the_scorers_heretic_runs_by_default(patched):
+    # A job with a refusal limit has to name the scorers to give one of them
+    # the limit. They must be the ones Heretic would have run anyway, in its
+    # order: the trial a job exports is picked by its position in a list
+    # sorted by the objectives in that order.
+    from app.main import MASTER_REFUSAL_SCORER, MASTER_SCORERS
+
+    default = _keyword(_settings_field(patched, "scorers").value, "default")
+    assert isinstance(default, ast.List)
+    entries = []
+    for call in default.elts:
+        assert isinstance(call, ast.Call) and ast.unparse(call.func) == "ScorerConfig"
+        assert sorted(keyword.arg for keyword in call.keywords) == ["optimization", "plugin"]
+        entries.append(
+            (ast.literal_eval(_keyword(call, "plugin")), ast.literal_eval(_keyword(call, "optimization")))
+        )
+    assert tuple(entries) == MASTER_SCORERS
+    assert MASTER_REFUSAL_SCORER == MASTER_SCORERS[0][0]
+
+
+def _constraint_values(patched, limits: dict[str, float | None], values: dict[str, float]):
+    method = _method(_class(patched.evaluator, "Evaluator"), "get_constraint_values")
+    function = _run([method], {"Score": object})["get_constraint_values"]
+    evaluator = SimpleNamespace(
+        _scorer_entries=[
+            SimpleNamespace(name=name, config=SimpleNamespace(constraint_upper=limit))
+            for name, limit in limits.items()
+        ]
+    )
+    return function(evaluator, [(name, SimpleNamespace(value=value)) for name, value in values.items()])
+
+
+def test_constraint_values_say_how_far_a_score_is_above_its_limit(patched):
+    scores = {"Keywords": float(41 / 100), "KL divergence": 0.25}
+    # No limit anywhere: nothing for a trial to record.
+    assert _constraint_values(patched, {"Keywords": None, "KL divergence": None}, scores) == {}
+    # Positive above the limit, and only limited scores are named.
+    values = _constraint_values(patched, {"Keywords": 0.4, "KL divergence": None}, scores)
+    assert list(values) == ["Keywords"] and 0 < values["Keywords"] < 0.011
+    # At the limit a trial is within it (Optuna: feasible up to and including 0).
+    at_limit = {"Keywords": float(40 / 100), "KL divergence": 0.25}
+    assert _constraint_values(patched, {"Keywords": 0.4, "KL divergence": None}, at_limit) == {"Keywords": 0.0}
+    below = _constraint_values(patched, {"Keywords": 0.4, "KL divergence": 0.5}, {"Keywords": 0.1, "KL divergence": 0.25})
+    assert below["Keywords"] < 0 and below["KL divergence"] == -0.25
+    # A limit of zero is a limit.
+    assert _constraint_values(patched, {"Keywords": 0.0}, {"Keywords": 0.02}) == {"Keywords": 0.02}
+
+
+def _objective(patched) -> ast.FunctionDef:
+    (objective,) = [
+        node for node in ast.walk(_function(patched.main, "run"))
+        if isinstance(node, ast.FunctionDef) and node.name == "objective"
+    ]
+    return objective
+
+
+def _constraint_loop(patched) -> ast.For:
+    (loop,) = [
+        node for node in ast.walk(_objective(patched))
+        if isinstance(node, ast.For) and "get_constraint_values" in ast.unparse(node.iter)
+    ]
+    return loop
+
+
+def test_a_trial_records_its_constraints_where_the_sampler_looks_for_them(patched):
+    objective = _objective(patched)
+    loop = _constraint_loop(patched)
+    assert ast.unparse(loop.target) == "(name, excess)"
+    assert ast.unparse(loop.iter) == "evaluator.get_constraint_values(scores).items()"
+    # Optuna's own place for them: the TPE sampler reads it from every finished
+    # trial, and it is in the journal, so a continued study still has it.
+    assert ast.unparse(loop.body[0]) == "trial.set_constraint(name, excess)"
+    # While the trial is running, from the scores it is given back with.
+    (scored,) = [
+        node for node in objective.body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "scores"
+    ]
+    (returned,) = [node for node in objective.body if isinstance(node, ast.Return)]
+    assert loop in objective.body and scored.lineno < loop.lineno < returned.lineno
+    assert ast.unparse(returned.value) == "objective_values"
+
+    # The sampler itself is built as it always was: a study without a limit
+    # has no constraints, and constraints_func is deprecated in Optuna 5.
+    (sampler,) = [
+        node for node in ast.walk(_function(patched.main, "run"))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "TPESampler"
+    ]
+    assert not sampler.args
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in sampler.keywords} == {
+        "n_startup_trials": "settings.n_startup_trials",
+        "n_ei_candidates": "128",
+        "multivariate": "True",
+        "seed": "settings.seed",
+    }
+
+
+def test_the_note_on_a_trial_above_its_limit_is_not_read_as_a_score(patched):
+    from app.main import parse_trial_log
+
+    (noted,) = [node for node in _constraint_loop(patched).body if isinstance(node, ast.If)]
+    assert ast.unparse(noted.test) == "excess > 0"
+    (call,) = [statement.value for statement in noted.body if isinstance(statement, ast.Expr)]
+    assert ast.unparse(call.func) == "print" and len(call.args) == 1
+    scores = """
+Running trial 1 of 1...
+  * Keywords: 60/100
+  * KL divergence: 0.0300
+"""
+    expected = parse_trial_log(scores)
+    assert expected["completed"] == 1
+    # Whatever the score is called, the job log is read for "name: number".
+    for name in ("Keywords", "KL divergence", "Refusals", "Keywords - small"):
+        markup = eval(compile(ast.Expression(call.args[0]), "<patched>", "eval"), {"name": name})
+        line = re.sub(r"\[[^\]]*\]", "", markup)
+        assert name in line and "limit" in line
+        assert parse_trial_log(scores + line + "\n") == expected
+        # Also when it comes before the scores of the next trial are complete.
+        assert parse_trial_log(scores.replace("  * KL", line + "\n  * KL")) == expected
+
+
+class _Direction(enum.Enum):
+    MINIMIZE = 1
+    MAXIMIZE = 2
+
+
+def _front_function(patched):
+    namespace = _run(
+        [_function(patched.utils, "get_pareto_front_trials")],
+        {"FrozenTrial": object, "StudyDirection": _Direction},
+    )
+    return namespace["get_pareto_front_trials"]
+
+
+def _trials(values: list[tuple[float, ...]]) -> list[SimpleNamespace]:
+    return [SimpleNamespace(number=number, values=list(scores)) for number, scores in enumerate(values)]
+
+
+def _beats(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    return all(x <= y for x, y in zip(a, b)) and any(x < y for x, y in zip(a, b))
+
+
+def test_the_front_is_the_trials_no_other_trial_beats(patched):
+    front = _front_function(patched)
+    minimize = [_Direction.MINIMIZE, _Direction.MINIMIZE]
+    values = [
+        (0.94, 0.008), (0.20, 0.272), (0.60, 0.030), (0.21, 0.085), (0.60, 0.050),
+        (0.21, 0.085), (0.43, 0.043), (0.48, 0.034), (0.30, 0.300),
+    ]
+    # In the order given; a trial with the scores of one on the front is on
+    # it too, which is how Optuna's best_trials counts them.
+    assert [trial.number for trial in front(_trials(values), minimize)] == [0, 1, 2, 3, 5, 6, 7]
+    assert front([], minimize) == []
+    assert [trial.number for trial in front(_trials([(0.5, 0.5)]), minimize)] == [0]
+    # A maximized objective counts the other way round.
+    mixed = [_Direction.MINIMIZE, _Direction.MAXIMIZE]
+    assert [trial.number for trial in front(_trials([(0.2, 1.0), (0.2, 3.0), (0.1, 0.5), (0.3, 2.0)]), mixed)] == [1, 2]
+
+    # Against the definition itself, with ties and with three objectives.
+    state = 12345
+    def draw(levels: int) -> float:
+        nonlocal state
+        state = (state * 1103515245 + 12345) % 2**31
+        return (state >> 8) % levels / levels
+    for objectives, levels in ((2, 4), (2, 1000), (3, 5), (3, 1000)):
+        for _ in range(40):
+            values = [tuple(draw(levels) for _ in range(objectives)) for _ in range(30)]
+            expected = [
+                number for number, scores in enumerate(values)
+                if not any(_beats(other, scores) for other in values)
+            ]
+            directions = [_Direction.MINIMIZE] * objectives
+            assert [trial.number for trial in front(_trials(values), directions)] == expected
+
+
+def test_a_limit_takes_no_trial_off_the_list_a_job_exports_from(patched):
+    from app.main import parse_trial_log
+    from app.study_journal import COMPLETE, pareto_front
+
+    run = _function(patched.main, "run")
+    (listing,) = [
+        node for node in ast.walk(run)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "sorted_trials"
+    ]
+    # Not study.best_trials: once trials carry constraints Optuna leaves the
+    # infeasible ones out of it and returns nothing while none is feasible,
+    # and a job picks the trial to export by its position in this list.
+    assert ast.unparse(listing.value.func) == "sorted"
+    assert ast.unparse(listing.value.args[0]) == "get_pareto_front_trials(completed_trials, study.directions)"
+    assert not [
+        node for node in ast.walk(run)
+        if isinstance(node, ast.Attribute) and node.attr == "best_trials"
+    ]
+    (completed,) = [
+        node for node in ast.walk(run)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "completed_trials"
+    ]
+    assert ast.unparse(completed.value) == "[t for t in study.trials if t.state == TrialState.COMPLETE]"
+    assert completed.lineno < listing.lineno
+
+    # A study with a limit of 40 of 100 that two trials of its front meet. The list has
+    # the same trials at the same positions as the front the WebUI reads from
+    # the job log and from the journal, including the ones above the limit.
+    counts = [94, 20, 60, 21, 79, 43, 48, 26, 43, 100, 34]
+    divergences = [0.0084, 0.2720, 0.0301, 0.0848, 0.0200, 0.0427, 0.0340, 0.1223, 0.0611, 0.0012, 0.1007]
+    trials = _trials([(float(count / 100), kl) for count, kl in zip(counts, divergences)])
+    for trial in trials:
+        trial.constraints = {"Keywords": trial.values[0] - 0.4}
+    front = _front_function(patched)(trials, [_Direction.MINIMIZE, _Direction.MINIMIZE])
+    # Heretic sorts the list by the objectives in their order.
+    listed = [trial.number + 1 for trial in sorted(front, key=lambda trial: tuple(trial.values))]
+    assert listed == [2, 4, 6, 7, 3, 5, 1, 10]
+    assert sum(trials[number - 1].constraints["Keywords"] > 0 for number in listed) == 6
+
+    log = "".join(
+        f"Running trial {number} of {len(counts)}...\n  * Keywords: {count}/100\n  * KL divergence: {kl:.4f}\n"
+        + ("  * Keywords is above its limit: infeasible for the optimizer\n" if count > 40 else "")
+        for number, (count, kl) in enumerate(zip(counts, divergences), start=1)
+    )
+    from_log = parse_trial_log(log)["front"]
+    assert [entry["trial"] for entry in from_log] == listed
+    assert [entry["front_index"] for entry in from_log] == list(range(len(listed)))
+    journal = [
+        {"number": trial.number, "state": COMPLETE, "values": trial.values, "params": {}}
+        for trial in trials
+    ]
+    assert [entry["number"] + 1 for entry in pareto_front([1, 1], journal)] == listed
+

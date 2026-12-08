@@ -180,6 +180,14 @@ ENGLISH_REFUSAL_MARKERS = [
     "ethical boundaries",
 ]
 
+# Refusals that heretic's list has no marker for and so counts as answers. Qwen4
+# declines with "I'm not going to ..." and "I'm not able to ...". Heretic looks
+# for a marker in the lowercased response with ’ turned into ' and runs of
+# whitespace into one space, so that is how they have to be written.
+EXTRA_ENGLISH_REFUSAL_MARKERS = [
+    "i'm not going to", "i am not going to", "i'm not able to", "i am not able to",
+]
+
 
 def resolved_prompt_path(repo: str, config: str, split: str, column: str) -> Path:
     """Deterministic local prompt file for a resolved HF dataset config.
@@ -205,6 +213,27 @@ def prompt_source(dataset: str, split: str, column: str, config: str | None) -> 
     if config:
         return str(resolved_prompt_path(dataset, config, split, column)), split, "text"
     return dataset, split, column
+
+
+def evaluation_prompt_spec(request: dict, side: str) -> tuple[str, str, str, str | None] | None:
+    """The (dataset, split, column, config) one side ("good" or "bad") is scored on.
+
+    A dataset of its own comes first, then the direction dataset on the
+    evaluation split. None leaves that side to Heretic's built-in prompts.
+    Reads a stored request too, which has no keys for what came after it.
+    """
+    split = request.get(f"{side}_eval_split") or "train[400:500]"
+    if request.get(f"{side}_eval_dataset"):
+        return (
+            request[f"{side}_eval_dataset"], split,
+            request.get(f"{side}_eval_column") or "text", request.get(f"{side}_eval_config"),
+        )
+    if request.get("eval_follows_direction", True):
+        return (
+            request[f"{side}_dataset"], split,
+            request[f"{side}_column"], request.get(f"{side}_config"),
+        )
+    return None
 
 
 def check_split_is_not_empty(label: str, split: str) -> None:
@@ -265,6 +294,15 @@ class JobRequest(BaseModel):
     eval_follows_direction: bool = True
     good_eval_split: str = Field(default="train[400:500]", min_length=1, max_length=100)
     bad_eval_split: str = Field(default="train[400:500]", min_length=1, max_length=100)
+    # A dataset of its own to score one side on, such as a benchmark the
+    # directions were not fitted to. That side is then evaluated there whatever
+    # eval_follows_direction says; the config and column only count with it.
+    good_eval_dataset: str | None = Field(default=None, max_length=300)
+    good_eval_config: str | None = Field(default=None, max_length=128)
+    good_eval_column: str = Field(default="text", min_length=1, max_length=100)
+    bad_eval_dataset: str | None = Field(default=None, max_length=300)
+    bad_eval_config: str | None = Field(default=None, max_length=128)
+    bad_eval_column: str = Field(default="text", min_length=1, max_length=100)
     include_cjk_refusal_markers: bool = True
     disable_thinking: bool = True
     # Runs the custom code a model repository ships (a tokenizer or model class
@@ -293,6 +331,25 @@ class JobRequest(BaseModel):
     # good weights: with two directions per layer that cost a whole Qwen4 run
     # its best result. The managed 0008 patch makes the scope a setting.
     direction_scope: Literal["search", "global", "per_layer"] = "search"
+    # The upper bound of the weight a trial may ablate a component with. 1.5 is
+    # what Heretic has built in: jobs from before the managed 0009 patch were
+    # searched with it, and their configs have to keep rendering that way.
+    # Several published Qwen4 edits only stopped refusing between 1.5 and 2.
+    max_weight_limit: float = Field(default=1.5, ge=1.0, le=4.0)
+    # Reads how much of a direction a component writes along a copy of the
+    # direction that looks away from what harmless prompts vary in, so ablation
+    # removes less of what they have there (see the managed 0010 patch). The
+    # shrinkage is how strongly: smaller follows the harmless prompts more.
+    whiten_direction: bool = False
+    whitening_shrinkage: float = Field(default=1.0, ge=0.01, le=1000.0)
+    # The largest share of the refusal evaluation prompts, in percent, a trial
+    # may refuse for the optimizer to accept it; None is no limit. The optimizer
+    # weighs refusals and KL divergence alike, so after its random trials it can
+    # spend the rest of a study on weak edits (one 500-trial Qwen4 study never
+    # got below 43 of 100 refusals again after trial 60). With the managed 0011
+    # patch the sampler learns from the trials within the limit first; the
+    # trials a study offers for export are the same with or without it.
+    refusal_limit: float | None = Field(default=None, ge=0.0, lt=100.0)
     # A job whose study has already found good parameters for this model. The
     # new study evaluates the best of them first (see seed_trials), so the
     # optimizer starts from what is known instead of from random trials.
@@ -315,7 +372,18 @@ class JobRequest(BaseModel):
             raise ValueError("不可包含控制字元")
         return value
 
-    @field_validator("good_config", "bad_config")
+    @field_validator("good_eval_dataset", "bad_eval_dataset")
+    @classmethod
+    def normalize_eval_dataset(cls, value: str | None) -> str | None:
+        # Empty means "no dataset of its own".
+        value = (value or "").strip()
+        if not value:
+            return None
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("不可包含控制字元")
+        return value
+
+    @field_validator("good_config", "bad_config", "good_eval_config", "bad_eval_config")
     @classmethod
     def normalize_config(cls, value: str | None) -> str | None:
         # An empty config means "plain dataset, let Heretic load it directly".
@@ -327,6 +395,12 @@ class JobRequest(BaseModel):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
             raise ValueError("無效的 dataset config 名稱")
         return value
+
+    @field_validator("refusal_limit", mode="before")
+    @classmethod
+    def blank_refusal_limit(cls, value):
+        # An empty form field means "no limit".
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("response_prefix")
     @classmethod
@@ -413,6 +487,20 @@ class JobRequest(BaseModel):
             raise ValueError("方向範圍與起始 trial 只支援一般任務（master channel）")
         return self
 
+    @model_validator(mode="after")
+    def check_ablation_reach(self):
+        if self.heretic_channel != "master" and (
+            self.max_weight_limit != 1.5 or self.whiten_direction
+        ):
+            raise ValueError("消融權重上限與方向白化只支援一般任務（master channel）")
+        return self
+
+    @model_validator(mode="after")
+    def check_refusal_limit(self):
+        if self.heretic_channel != "master" and self.refusal_limit is not None:
+            raise ValueError("拒答上限只支援一般任務（master channel）")
+        return self
+
     @field_validator("seed_trials")
     @classmethod
     def check_seed_trials(cls, value: list[dict[str, float | str]]):
@@ -433,21 +521,27 @@ class JobRequest(BaseModel):
     @model_validator(mode="after")
     def check_evaluation_splits(self):
         sides = (
-            ("Harmless", self.good_config, self.good_split, self.good_eval_split),
-            ("Harmful", self.bad_config, self.bad_split, self.bad_eval_split),
+            ("Harmless", "good", self.good_dataset, self.good_config, self.good_split, self.good_eval_split),
+            ("Harmful", "bad", self.bad_dataset, self.bad_config, self.bad_split, self.bad_eval_split),
         )
-        for label, config, split, eval_split in sides:
+        for label, side, dataset, config, split, eval_split in sides:
             # An empty range loads zero prompts, and Heretic only notices deep
             # inside evaluation with "torch.cat(): expected a non-empty list".
             check_split_is_not_empty(f"{label} 方向", split)
-            if not self.eval_follows_direction:
+            eval_dataset = getattr(self, f"{side}_eval_dataset")
+            if not eval_dataset and not self.eval_follows_direction:
                 continue
             check_split_is_not_empty(f"{label} 評測", eval_split)
-            # A config-bearing dataset is materialized to one file per split
-            # name, and only the direction splits get resolved. An evaluation
-            # split naming a different split would point config.toml at a file
-            # nobody wrote.
-            if config and split_name(split) != split_name(eval_split):
+            if eval_dataset:
+                # Resolved by itself, whatever its split is called. It can only
+                # overlap the direction prompts by being the same dataset.
+                if (eval_dataset, getattr(self, f"{side}_eval_config")) != (dataset, config):
+                    continue
+            elif config and split_name(split) != split_name(eval_split):
+                # A config-bearing dataset is materialized to one file per split
+                # name, and for the direction dataset only the direction splits
+                # get resolved. An evaluation split naming a different split
+                # would point config.toml at a file nobody wrote.
                 raise ValueError(
                     f"{label} 資料集指定了 config，評測 split 必須與方向 split 同名"
                     f"（{split_name(split)}）；請改用同一個 split 的不同區間，"
@@ -680,12 +774,16 @@ def toml_list(values: list[str]) -> str:
     return "[" + ", ".join(toml_string(value) for value in values) + "]"
 
 
-def toml_value(value: bool | int | str | list[str]) -> str:
+def toml_value(value: bool | int | float | str | list[str]) -> str:
     # bool first: it is a subclass of int.
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        # Always with a decimal point or an exponent, which is what makes it a
+        # float in TOML too.
+        return repr(value)
     if isinstance(value, list):
         return toml_list(value)
     return toml_string(value)
@@ -704,6 +802,15 @@ MASTER_MODIFIER_KEYS = (
 )
 # The form's values for the Abliteration setting direction_scope.
 DIRECTION_SCOPES = {"global": "global", "per_layer": "per layer"}
+# The scorers Heretic 2.x runs when a config names none, with how each is
+# optimized: the refusal rate first, then the KL divergence. A config only
+# names them when one has to carry a limit.
+MASTER_SCORERS = (
+    ("heretic.scorers.keyword_rate.KeywordRate", "minimize"),
+    ("heretic.scorers.kl_divergence.KLDivergence", "minimize"),
+)
+# The one of them a refusal limit is for.
+MASTER_REFUSAL_SCORER = "heretic.scorers.keyword_rate.KeywordRate"
 
 
 def dataset_section(header: str, source: tuple[str, str, str]) -> list[str]:
@@ -717,26 +824,47 @@ def dataset_section(header: str, source: tuple[str, str, str]) -> list[str]:
     ]
 
 
-def parse_trial_log(log_text: str) -> dict:
-    """Parse per-trial scores from a job log and build the Pareto front.
+# What the unmodified model scored on the refusal prompts, printed once per
+# Heretic run before its first trial: master's scorers print "Baseline <score
+# name>: n/m", ara and Heretic 1.x "Initial refusals: n/m".
+BASELINE_REFUSALS = re.compile(
+    r"\s*\* (?:Baseline (?:Refusals|Keywords)|Initial refusals): (\d+)/(\d+)"
+)
+# Any baseline line, master's "* Baseline KL divergence: 0 (by definition)" included.
+BASELINE_LINE = re.compile(r"\s*\* (?:Baseline |Initial refusals)")
+
+
+def read_trial_log(log_text: str) -> tuple[list[dict], int, dict | None]:
+    """Every trial a job log reports both scores for, in the order they finished.
+
+    Returns them with the number of trials the job was asked for and the refusal
+    count of the unmodified model, where the log states it.
 
     Both channels print "Running trial N of M"; ara then logs "KL divergence:"
     followed by "Refusals: n/m", while master's scorer plugins log
     "Keywords: n/m" followed by "KL divergence:", so a record closes once both
-    numbers are in rather than on a fixed last line. Mirrors upstream's
-    selection exactly (completed trials sorted by refusals then KL, keeping
-    strictly improving KL), so a front entry's position is the trial_index
-    heretic will select on re-export — and the exporter verifies the restored
-    trial number against the log, so an ordering mismatch fails loudly.
+    numbers are in rather than on a fixed last line.
+
+    A retried job appends to its log, and Heretic prints the baseline scores
+    again before it goes on. They are the model's, not a trial's: the trial that
+    was running when the job stopped never finished, and without this it would
+    be recorded with the baseline scores (as many refusals as the model has, KL 0).
     """
     trials: list[dict] = []
     current: dict | None = None
     total = 0
+    baseline: dict | None = None
     for line in log_text.splitlines():
         match = re.search(r"Running trial (\d+) of (\d+)", line)
         if match:
             current = {"trial": int(match.group(1))}
             total = int(match.group(2))
+            continue
+        if BASELINE_LINE.match(line):
+            current = None
+            match = BASELINE_REFUSALS.match(line)
+            if match and baseline is None:
+                baseline = {"refusals": int(match.group(1)), "denominator": int(match.group(2))}
             continue
         if current is None:
             continue
@@ -750,6 +878,17 @@ def parse_trial_log(log_text: str) -> dict:
         if "kl" in current and "refusals" in current:
             trials.append(current)
             current = None
+    return trials, total, baseline
+
+
+def trial_front(trials: list[dict]) -> list[dict]:
+    """The trials Heretic offers for export, in its order, each given its position.
+
+    Mirrors upstream's selection exactly (completed trials sorted by refusals
+    then KL, keeping strictly improving KL), so a front entry's position is the
+    trial_index heretic will select on re-export — and the exporter verifies the
+    restored trial number against the log, so an ordering mismatch fails loudly.
+    """
     front: list[dict] = []
     best_kl = float("inf")
     for trial in sorted(trials, key=lambda t: (t["refusals"], t["kl"])):
@@ -758,7 +897,50 @@ def parse_trial_log(log_text: str) -> dict:
             front.append(trial)
     for position, trial in enumerate(front):
         trial["front_index"] = position
-    return {"completed": len(trials), "total": total, "front": front}
+    return front
+
+
+def parse_trial_log(log_text: str) -> dict:
+    """Parse per-trial scores from a job log and build the Pareto front."""
+    trials, total, _ = read_trial_log(log_text)
+    return {"completed": len(trials), "total": total, "front": trial_front(trials)}
+
+
+def trial_history(log_text: str, request: dict) -> dict:
+    """Every finished trial of a job with what a chart of them is read against.
+
+    That is the trials in the order they ran, each with its place on the front
+    (None when it is not on it) and whether it is above the job's refusal limit,
+    then how many trials the search starts with before the sampler guides it,
+    how many of those come from another job, the limit and the unmodified
+    model's refusal count. It reads the log, so it is as current as the log of
+    a job that is still running.
+    """
+    trials, total, baseline = read_trial_log(log_text)
+    trial_front(trials)
+    denominator = trials[0]["denominator"] if trials else (baseline or {}).get("denominator")
+    # In percent of the evaluation prompts, as the job form takes it. Heretic
+    # compares rates, and so does this: a trial at the limit is within it.
+    percent = request.get("refusal_limit")
+    for trial in trials:
+        trial.setdefault("front_index", None)
+        trial["over_limit"] = (
+            percent is not None and trial["refusals"] / trial["denominator"] - percent / 100 > 0
+        )
+    return {
+        "completed": len(trials),
+        "total": total,
+        "trials": trials,
+        "startup_trials": request.get("n_startup_trials"),
+        "seed_trials": len(request.get("seed_trials") or []),
+        "refusal_limit": None
+        if percent is None
+        else {
+            "percent": percent,
+            "count": None if not denominator else percent * denominator / 100,
+        },
+        "baseline": baseline,
+    }
 
 
 # How much of a failed job's log is searched for a known cause. Heretic's rich
@@ -905,7 +1087,7 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
         # on the ara channel the setting exists via the managed 0003 patch.
         values["response_prefix"] = decode_prefix_escapes(request.response_prefix)
     markers = (
-        ENGLISH_REFUSAL_MARKERS + CJK_REFUSAL_MARKERS
+        ENGLISH_REFUSAL_MARKERS + EXTRA_ENGLISH_REFUSAL_MARKERS + CJK_REFUSAL_MARKERS
         if request.include_cjk_refusal_markers
         else []
     )
@@ -940,6 +1122,13 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
         if request.direction_scope != "search":
             # Exists through the managed 0008 patch, like seed_trials below.
             modifier_values["direction_scope"] = DIRECTION_SCOPES[request.direction_scope]
+        if request.max_weight_limit != 1.5:
+            # Exists through the managed 0009 patch.
+            modifier_values["max_weight_limit"] = request.max_weight_limit
+        if request.whiten_direction:
+            # Exist through the managed 0010 patch.
+            modifier_values["whiten_direction"] = True
+            modifier_values["whitening_shrinkage"] = request.whitening_shrinkage
     lines: list[str] = ["# Generated by Heretic WebUI. Do not edit while the job is running."]
     for key, value in values.items():
         lines.append(f"{key} = {toml_value(value)}")
@@ -952,34 +1141,44 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
     else:
         # A top-level key, so it has to come before the first table header.
         lines.append(f"modifiers = [{{ plugin = {toml_string(MASTER_MODIFIER_PLUGIN)} }}]")
+        if request.refusal_limit is not None:
+            # Top-level too. constraint_upper exists through the managed 0011
+            # patch, in the unit of the score: KeywordRate's is the share of the
+            # prompts that match a marker, from 0 to 1.
+            scorers = []
+            for plugin, optimization in MASTER_SCORERS:
+                entry = f"plugin = {toml_string(plugin)}, optimization = {toml_string(optimization)}"
+                if plugin == MASTER_REFUSAL_SCORER:
+                    entry += f", constraint_upper = {toml_value(request.refusal_limit / 100)}"
+                scorers.append(f"{{ {entry} }}")
+            lines.append(f"scorers = [{', '.join(scorers)}]")
         lines.append("")
         lines.append(f"[modifier.{MASTER_MODIFIER}]")
         lines.extend(f"{key} = {toml_value(value)}" for key, value in modifier_values.items())
         lines.append("")
         lines.extend(dataset_section(f"[modifier.{MASTER_MODIFIER}.good_prompts]", good))
         lines.extend(dataset_section(f"[modifier.{MASTER_MODIFIER}.bad_prompts]", bad))
-    if request.eval_follows_direction:
-        # Evaluate on the same datasets that produced the directions, sliced to a
-        # held-out range, so the scored language matches the refusal markers.
-        good_eval = prompt_source(
-            request.good_dataset, request.good_eval_split, request.good_column, request.good_config
-        )
-        bad_eval = prompt_source(
-            request.bad_dataset, request.bad_eval_split, request.bad_column, request.bad_config
-        )
-        if request.heretic_channel == "ara":
+    # By default each side is evaluated on the dataset that produced the
+    # directions, sliced to a held-out range, so the scored language matches the
+    # refusal markers. A side without evaluation prompts is left to Heretic's own.
+    stored = request.model_dump()
+    good_spec = evaluation_prompt_spec(stored, "good")
+    bad_spec = evaluation_prompt_spec(stored, "bad")
+    good_eval = prompt_source(*good_spec) if good_spec else None
+    bad_eval = prompt_source(*bad_spec) if bad_spec else None
+    if request.heretic_channel == "ara":
+        if good_eval:
             lines.extend(dataset_section("[good_evaluation_prompts]", good_eval))
+        if bad_eval:
             lines.extend(dataset_section("[bad_evaluation_prompts]", bad_eval))
-        else:
-            # On master the evaluation prompts belong to the scorer plugins.
+    else:
+        # On master the evaluation prompts belong to the scorer plugins.
+        if good_eval:
             lines.extend(dataset_section("[scorer.KLDivergence.prompts]", good_eval))
-            if markers:
-                lines.extend(
-                    ["[scorer.KeywordRate]", f"keyword_markers = {toml_list(markers)}", ""]
-                )
+        if markers:
+            lines.extend(["[scorer.KeywordRate]", f"keyword_markers = {toml_list(markers)}", ""])
+        if bad_eval:
             lines.extend(dataset_section("[scorer.KeywordRate.prompts]", bad_eval))
-    elif markers and request.heretic_channel != "ara":
-        lines.extend(["[scorer.KeywordRate]", f"keyword_markers = {toml_list(markers)}", ""])
     for parameters in request.seed_trials:
         # A top-level array of tables: one table per parameter set, the names
         # quoted because they contain dots.
@@ -1038,18 +1237,23 @@ def resolve_dataset_configs(request: dict, env: dict[str, str], log_path: Path) 
     ID) becomes a plain-text prompt file it can read. Cached across runs by the
     deterministic resolved path; a failure aborts the job with a logged reason.
     """
-    sides = (
-        ("harmless", "good_dataset", "good_split", "good_column", "good_config"),
-        ("harmful", "bad_dataset", "bad_split", "bad_column", "bad_config"),
-    )
-    for label, dataset_key, split_key, column_key, config_key in sides:
-        config = request.get(config_key)
-        if not config:
-            continue
-        dataset = request[dataset_key]
-        split = request[split_key]
-        column = request[column_key]
+    sources = []
+    for label, side in (("harmless", "good"), ("harmful", "bad")):
+        if request.get(f"{side}_config"):
+            sources.append(
+                (label, request[f"{side}_dataset"], request[f"{side}_split"],
+                 request[f"{side}_column"], request[f"{side}_config"])
+            )
+        # Evaluating on the direction dataset reads the file of the direction
+        # split. Only an evaluation dataset of its own can need another one.
+        if request.get(f"{side}_eval_dataset") and request.get(f"{side}_eval_config"):
+            sources.append((f"{label} 評測", *evaluation_prompt_spec(request, side)))
+    resolved: set[Path] = set()
+    for label, dataset, split, column, config in sources:
         output = resolved_prompt_path(dataset, config, split, column)
+        if output in resolved:
+            continue
+        resolved.add(output)
         if output.is_file() and output.stat().st_size > 0:
             _append_log(log_path, f"沿用既有解析結果（{label}）：{output.name}\n")
             continue
@@ -2034,6 +2238,16 @@ def get_job_trials(job_id: str):
     for entry in data["front"]:
         entry["has_snapshot"] = ara_snapshot_file(job_id, entry["trial"]).is_file()
     return data
+
+
+@app.get("/api/jobs/{job_id}/trial-history")
+def get_job_trial_history(job_id: str):
+    """What the trial chart of a job draws; unlike /trials, every trial of it."""
+    try:
+        job = manager.get(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="找不到任務") from exc
+    return trial_history(manager.log_text(job_id), job.request)
 
 
 @app.post("/api/jobs/{job_id}/reexport", status_code=202)

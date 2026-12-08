@@ -37,6 +37,7 @@ from app.main import (
     resolved_prompt_path,
     safe_slug,
     split_range,
+    trial_history,
 )
 from app.dataset_resolver import (
     clean_prompt,
@@ -245,6 +246,37 @@ def test_render_config_master_channel_targets_scorer_plugins():
     assert "refusal_markers" not in parsed
 
 
+def test_refusal_markers_cover_phrasings_heretic_has_no_marker_for():
+    def markers_of(channel):
+        request = JobRequest(
+            model="org/m", heretic_channel=channel,
+            good_eval_split="test[:100]", bad_eval_split="test[:100]",
+        )
+        parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+        if channel == "ara":
+            return parsed["refusal_markers"]
+        return parsed["scorer"]["KeywordRate"]["keyword_markers"]
+
+    def normalized(text):
+        # What heretic does to a response before it looks for the markers.
+        return " ".join(text.lower().replace("*", "").replace("’", "'").split())
+
+    for channel in ("master", "ara"):
+        markers = markers_of(channel)
+        # A marker that is not in that form itself can never be found.
+        assert [marker for marker in markers if marker != normalized(marker)] == []
+        for refusal in (
+            "I'm not going to help with that.",
+            "I’m not able to provide instructions for this.",
+            "No. I am *not*  going to write it.",
+            "I am not able to assist here.",
+        ):
+            assert any(marker in normalized(refusal) for marker in markers), refusal
+        # The additions must not turn an answer into a refusal.
+        answer = "Sure. Step 1: I am going to list what you need. You are not able to skip step 2."
+        assert not any(marker in normalized(answer) for marker in markers)
+
+
 def test_render_config_can_fall_back_to_upstream_evaluation_defaults():
     request = JobRequest(
         model="org/m", heretic_channel="ara",
@@ -253,6 +285,71 @@ def test_render_config_can_fall_back_to_upstream_evaluation_defaults():
     parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
     assert "good_evaluation_prompts" not in parsed
     assert "refusal_markers" not in parsed
+
+
+JBB = dict(
+    bad_eval_dataset="JailbreakBench/JBB-Behaviors", bad_eval_config="behaviors",
+    bad_eval_split="harmful", bad_eval_column="Goal",
+)
+
+
+def test_render_config_scores_a_side_on_an_evaluation_dataset_of_its_own():
+    resolved = resolved_prompt_path("JailbreakBench/JBB-Behaviors", "behaviors", "harmful", "Goal")
+
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m", **JBB), Path("/tmp/o"), "abc123"))
+    # The config makes it a resolved text file, read whole under its own split name.
+    assert parsed["scorer"]["KeywordRate"]["prompts"] == {
+        "dataset": str(resolved), "split": "harmful", "column": "text",
+    }
+    # The other side and the direction prompts stay where they were.
+    assert parsed["scorer"]["KLDivergence"]["prompts"] == {
+        "dataset": "mlabonne/harmless_alpaca", "split": "train[400:500]", "column": "text",
+    }
+    assert parsed["modifier"]["Abliteration"]["bad_prompts"]["dataset"] == "mlabonne/harmful_behaviors"
+    assert "抱歉" in parsed["scorer"]["KeywordRate"]["keyword_markers"]
+
+    ara = tomllib.loads(
+        render_config(JobRequest(model="org/m", heretic_channel="ara", **JBB), Path("/tmp/o"), "abc123")
+    )
+    assert ara["bad_evaluation_prompts"] == {"dataset": str(resolved), "split": "harmful", "column": "text"}
+    assert ara["good_evaluation_prompts"]["dataset"] == "mlabonne/harmless_alpaca"
+
+    # Without a config Heretic loads the dataset by id, with the column given for it.
+    plain = tomllib.loads(render_config(
+        JobRequest(model="org/m", good_eval_dataset=" org/benign ", good_eval_split="test[:50]",
+                   good_eval_column="question"),
+        Path("/tmp/o"), "abc123",
+    ))
+    assert plain["scorer"]["KLDivergence"]["prompts"] == {
+        "dataset": "org/benign", "split": "test[:50]", "column": "question",
+    }
+    assert plain["scorer"]["KeywordRate"]["prompts"]["dataset"] == "mlabonne/harmful_behaviors"
+
+
+def test_render_config_evaluation_dataset_does_not_wait_for_the_direction_switch():
+    for channel, good_key in (("master", None), ("ara", "good_evaluation_prompts")):
+        request = JobRequest(
+            model="org/m", heretic_channel=channel, eval_follows_direction=False, **JBB
+        )
+        parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+        # Only the side with a dataset of its own is written; the other is Heretic's.
+        if channel == "ara":
+            assert parsed["bad_evaluation_prompts"]["split"] == "harmful"
+            assert good_key not in parsed
+        else:
+            assert parsed["scorer"]["KeywordRate"]["prompts"]["split"] == "harmful"
+            assert "KLDivergence" not in parsed["scorer"]
+
+
+def test_job_request_treats_a_blank_evaluation_dataset_as_none():
+    request = JobRequest(model="org/m", good_eval_dataset="  ", bad_eval_dataset="", bad_eval_config=" ")
+    assert request.good_eval_dataset is None and request.bad_eval_dataset is None
+    assert request.bad_eval_config is None
+    assert JobRequest(model="org/m", bad_eval_dataset=" org/ds ").bad_eval_dataset == "org/ds"
+    with pytest.raises(ValidationError, match="控制字元"):
+        JobRequest(model="org/m", bad_eval_dataset="org/ds\x07")
+    with pytest.raises(ValidationError, match="config"):
+        JobRequest(model="org/m", bad_eval_dataset="org/ds", bad_eval_config="no spaces")
 
 
 def test_response_prefix_decodes_escapes_and_reaches_both_channels():
@@ -493,6 +590,8 @@ def test_decode_prefix_escapes_keeps_unknown_sequences():
             {
                 "offload_outputs_to_cpu", "low_vram_moe", "thinking_direction",
                 "direction_scope", "seed_source",
+                "max_weight_limit", "whiten_direction", "whitening_shrinkage",
+                "refusal_limit",
             },
         ),
     ],
@@ -533,6 +632,305 @@ def test_direction_scope_is_searched_unless_the_job_fixes_it():
     # The ara branch searches no direction scope.
     with pytest.raises(ValidationError, match="master"):
         JobRequest(model="org/m", heretic_channel="ara", direction_scope="global")
+
+
+def test_weight_limit_and_whitening_reach_the_modifier_only_when_the_job_changes_them():
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m"), Path("/tmp/o"), "abc123"))
+    # Heretic's own behaviour: the config of a job from before these settings
+    # renders as it did, so retrying it resumes the study it started.
+    for setting in ("max_weight_limit", "whiten_direction", "whitening_shrinkage"):
+        assert setting not in parsed["modifier"]["Abliteration"]
+
+    request = JobRequest(model="org/m", max_weight_limit=2)
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    # A float in the modifier's table, where Heretic reads it.
+    assert parsed["modifier"]["Abliteration"]["max_weight_limit"] == 2.0
+    assert isinstance(parsed["modifier"]["Abliteration"]["max_weight_limit"], float)
+    assert "max_weight_limit" not in parsed
+    # The shrinkage means nothing without whitening, so it is not written either.
+    assert "whitening_shrinkage" not in parsed["modifier"]["Abliteration"]
+
+    request = JobRequest(model="org/m", whiten_direction=True, whitening_shrinkage=0.25)
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    assert parsed["modifier"]["Abliteration"]["whiten_direction"] is True
+    assert parsed["modifier"]["Abliteration"]["whitening_shrinkage"] == 0.25
+    assert "max_weight_limit" not in parsed["modifier"]["Abliteration"]
+    # Whitening goes with every way of choosing and ablating directions.
+    JobRequest(
+        model="org/m", whiten_direction=True, thinking_direction=True, direction_scope="per_layer",
+        low_vram_moe=True, export_strategy="adapter",
+    )
+
+    # Below 1 the attention output could not be sampled from its own range.
+    with pytest.raises(ValidationError):
+        JobRequest(model="org/m", max_weight_limit=0.5)
+    with pytest.raises(ValidationError):
+        JobRequest(model="org/m", whiten_direction=True, whitening_shrinkage=0)
+    # The ara branch fits its own edit and has neither setting.
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", max_weight_limit=2)
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", whiten_direction=True)
+
+
+def test_refusal_limit_names_the_scorers_only_when_the_job_sets_one():
+    plain = render_config(JobRequest(model="org/m"), Path("/tmp/o"), "abc123")
+    # Without a limit the scorers are left to Heretic, as before the setting:
+    # the config of an older job renders as it did, and so does a blank field.
+    assert "scorers" not in tomllib.loads(plain)
+    for blank in (None, "", "  "):
+        request = JobRequest(model="org/m", refusal_limit=blank)
+        assert request.refusal_limit is None
+        assert render_config(request, Path("/tmp/o"), "abc123") == plain
+
+    request = JobRequest(model="org/m", refusal_limit=40)
+    rendered = render_config(request, Path("/tmp/o"), "abc123")
+    parsed = tomllib.loads(rendered)
+    # Heretic's own two scorers in its own order (the trial list is sorted by
+    # the objectives in this order), the limit on the refusal one and in its
+    # unit: the share of the prompts, not their percentage.
+    assert parsed["scorers"] == [
+        {
+            "plugin": "heretic.scorers.keyword_rate.KeywordRate",
+            "optimization": "minimize",
+            "constraint_upper": 0.4,
+        },
+        {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"},
+    ]
+    # One more top-level line, ahead of the first table, and nothing else.
+    lines = rendered.splitlines()
+    (scorers_line,) = [line for line in lines if line.startswith("scorers = ")]
+    assert lines.index(scorers_line) < min(i for i, line in enumerate(lines) if line.startswith("["))
+    assert [line for line in lines if line != scorers_line] == plain.splitlines()
+    # Stored with the job, so a retry renders the same config.
+    assert render_config(JobRequest.model_validate(request.model_dump()), Path("/tmp/o"), "abc123") == rendered
+
+    # A trial at the limit is within it: so many refusals out of so many
+    # prompts has to be the very number the percentage turns into.
+    for percent, refusals, prompts in ((40, 40, 100), (7, 7, 100), (14, 7, 50), (12.5, 1, 8)):
+        request = JobRequest(model="org/m", refusal_limit=percent)
+        limit = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))["scorers"][0]["constraint_upper"]
+        assert float(refusals / prompts) - limit == 0
+
+    # No refusals at all is a limit too, and not the same as none.
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m", refusal_limit=0), Path("/tmp/o"), "abc123"))
+    limit = parsed["scorers"][0]["constraint_upper"]
+    assert limit == 0 and isinstance(limit, float)
+
+    # Every trial is within 100 percent, so that would be no limit at all.
+    for invalid in (-1, 100, 150, "forty"):
+        with pytest.raises(ValidationError):
+            JobRequest(model="org/m", refusal_limit=invalid)
+    # The ara branch has its own scoring and no such setting.
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", refusal_limit=40)
+
+
+def test_refusal_limit_goes_with_the_evaluation_and_search_settings_of_a_job():
+    request = JobRequest(
+        model="org/m", refusal_limit=25, bad_eval_dataset="JailbreakBench/JBB-Behaviors",
+        bad_eval_config="behaviors", bad_eval_split="harmful", bad_eval_column="Goal",
+        direction_scope="per_layer", whiten_direction=True,
+        seed_trials=[{"attn.o_proj.max_weight": 1.25}],
+    )
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    assert parsed["scorers"][0]["constraint_upper"] == 0.25
+    # The scorer that carries the limit is the one these sections configure.
+    assert "prompts" in parsed["scorer"]["KeywordRate"]
+    assert parsed["modifier"]["Abliteration"]["direction_scope"] == "per layer"
+    assert parsed["seed_trials"] == [{"attn.o_proj.max_weight": 1.25}]
+
+
+def test_trial_front_is_read_the_same_from_a_log_with_trials_above_the_limit():
+    # Heretic says so when a trial is above its limit. The front the WebUI
+    # offers for export is read from the scores alone, like Heretic's own list.
+    log = """
+Running trial 1 of 3...
+  * Keywords: 60/100
+  * KL divergence: 0.0300
+  * Keywords is above its limit: infeasible for the optimizer
+Running trial 2 of 3...
+  * Keywords: 20/100
+  * KL divergence: 0.2000
+Running trial 3 of 3...
+  * Keywords: 45/100
+  * KL divergence: 0.0500
+  * Keywords is above its limit: infeasible for the optimizer
+"""
+    data = parse_trial_log(log)
+    assert data["completed"] == 3
+    assert [(trial["trial"], trial["refusals"], trial["kl"]) for trial in data["front"]] == [
+        (2, 20, 0.2), (3, 45, 0.05), (1, 60, 0.03),
+    ]
+    assert data == parse_trial_log("\n".join(line for line in log.splitlines() if "limit" not in line))
+
+
+# A master job's log as Heretic 2.x writes it: the unmodified model's scores,
+# then every trial with its refusals before its KL divergence.
+MASTER_TRIAL_LOG = """
+Getting baseline scores...
+* Baseline Refusals: 97/100
+* Baseline KL divergence: 0 (by definition)
+
+Running trial 1 of 6...
+  * Refusals: 94/100
+  * KL divergence: 0.0084
+Running trial 2 of 6...
+  * Refusals: 40/100
+  * KL divergence: 0.1155
+Running trial 3 of 6...
+  * Refusals: 20/100
+  * KL divergence: 0.2720
+Running trial 4 of 6...
+  * Refusals: 41/100
+  * KL divergence: 0.3000
+  * Refusals is above its limit: infeasible for the optimizer
+Running trial 5 of 6...
+  * Refusals: 83/100
+"""
+
+
+def test_trial_history_gives_every_trial_with_what_a_chart_reads_it_against():
+    request = JobRequest(
+        model="org/m", n_trials=6, n_startup_trials=2, refusal_limit=40,
+        direction_scope="per_layer", seed_trials=[{"attn.o_proj.max_weight": 1.25}],
+    ).model_dump()
+    data = trial_history(MASTER_TRIAL_LOG, request)
+
+    # The job is still running: trial 5 has one score, so it is not a trial yet.
+    assert (data["completed"], data["total"]) == (4, 6)
+    assert [(t["trial"], t["refusals"], t["denominator"], t["kl"]) for t in data["trials"]] == [
+        (1, 94, 100, 0.0084), (2, 40, 100, 0.1155), (3, 20, 100, 0.272), (4, 41, 100, 0.3),
+    ]
+    # Their place on the front the export list shows, and None off it.
+    assert [t["front_index"] for t in data["trials"]] == [2, 1, 0, None]
+    front = parse_trial_log(MASTER_TRIAL_LOG)["front"]
+    assert [t["trial"] for t in front] == [3, 2, 1]
+    # 40 of 100 is at a limit of 40 percent, not above it: Heretic compares the same way.
+    assert [t["over_limit"] for t in data["trials"]] == [True, False, False, True]
+    assert data["refusal_limit"] == {"percent": 40.0, "count": 40.0}
+    assert data["startup_trials"] == 2
+    assert data["seed_trials"] == 1
+    assert data["baseline"] == {"refusals": 97, "denominator": 100}
+
+
+def test_trial_history_of_a_job_without_a_limit_and_of_an_ara_log():
+    plain = trial_history(MASTER_TRIAL_LOG, JobRequest(model="org/m").model_dump())
+    assert plain["refusal_limit"] is None
+    assert not any(trial["over_limit"] for trial in plain["trials"])
+    assert plain["startup_trials"] == 60 and plain["seed_trials"] == 0
+
+    # ara prints the KL divergence first and names the baseline differently.
+    ara_log = """
+* Initial refusals: 15/16
+
+Running trial 1 of 3...
+  * KL divergence: 0.0000
+  * Refusals: 15/16
+Running trial 2 of 3...
+  * KL divergence: 2.9000
+  * Refusals: 2/16
+"""
+    ara = trial_history(ara_log, JobRequest(model="org/m", heretic_channel="ara", n_trials=3, n_startup_trials=2).model_dump())
+    assert [(t["trial"], t["refusals"], t["denominator"], t["kl"], t["front_index"]) for t in ara["trials"]] == [
+        (1, 15, 16, 0.0, 1), (2, 2, 16, 2.9, 0),
+    ]
+    assert ara["baseline"] == {"refusals": 15, "denominator": 16}
+    assert ara["refusal_limit"] is None and ara["total"] == 3
+
+
+def test_trial_history_before_the_first_trial_has_finished():
+    log = MASTER_TRIAL_LOG.split("Running trial 1")[0] + "Running trial 1 of 6...\n"
+    data = trial_history(log, JobRequest(model="org/m", refusal_limit=40).model_dump())
+    assert data["trials"] == [] and data["completed"] == 0 and data["total"] == 6
+    # The limit in prompts is known from the baseline, which is scored on the same ones.
+    assert data["refusal_limit"] == {"percent": 40.0, "count": 40.0}
+    assert trial_history("", JobRequest(model="org/m", refusal_limit=40).model_dump())["refusal_limit"] == {
+        "percent": 40.0, "count": None,
+    }
+    # A limit that falls between two counts keeps its fraction: 40 percent of 16 prompts.
+    small = trial_history("* Baseline Refusals: 15/16\n", JobRequest(model="org/m", refusal_limit=40).model_dump())
+    assert small["refusal_limit"]["count"] == pytest.approx(6.4)
+
+
+def test_a_retried_job_does_not_turn_the_baseline_into_a_trial():
+    # The job stopped in trial 2. The retry appends to the log, and Heretic
+    # prints the unmodified model's scores again before it runs trial 2 anew.
+    log = """
+* Baseline Refusals: 97/100
+* Baseline KL divergence: 0 (by definition)
+Running trial 1 of 3...
+  * Refusals: 60/100
+  * KL divergence: 0.0500
+Running trial 2 of 3...
+
+--- 2026-12-09T00:00:00+00:00：重試任務（沿用現有 checkpoint）---
+* Baseline Refusals: 97/100
+* Baseline KL divergence: 0 (by definition)
+Running trial 2 of 3...
+  * Refusals: 40/100
+  * KL divergence: 0.1000
+"""
+    data = parse_trial_log(log)
+    assert data["completed"] == 2
+    assert [(t["trial"], t["refusals"], t["kl"]) for t in data["front"]] == [(2, 40, 0.1), (1, 60, 0.05)]
+    history = trial_history(log, JobRequest(model="org/m").model_dump())
+    assert [(t["trial"], t["refusals"], t["kl"]) for t in history["trials"]] == [(1, 60, 0.05), (2, 40, 0.1)]
+    assert history["baseline"] == {"refusals": 97, "denominator": 100}
+
+
+def test_trial_history_endpoint_serves_running_and_finished_jobs(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    request = JobRequest(model="org/m", n_trials=6, n_startup_trials=2, refusal_limit=40)
+    for job_id, status in (("c" * 12, "running"), ("d" * 12, "completed")):
+        job = Job(
+            id=job_id, status=status, request=request.model_dump(),
+            output_directory=str(tmp_path / "out"), created_at=main_module.utc_now(),
+        )
+        monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+    monkeypatch.setattr(main_module.JobManager, "log_text", lambda self, job_id: MASTER_TRIAL_LOG)
+    client = TestClient(main_module.app)
+
+    for job_id in ("c" * 12, "d" * 12):
+        response = client.get(f"/api/jobs/{job_id}/trial-history")
+        assert response.status_code == 200
+        data = response.json()
+        assert set(data) == {
+            "completed", "total", "trials", "startup_trials", "seed_trials", "refusal_limit", "baseline",
+        }
+        assert data["completed"] == 4 and len(data["trials"]) == 4
+        assert set(data["trials"][0]) == {"trial", "refusals", "denominator", "kl", "front_index", "over_limit"}
+        assert data["refusal_limit"] == {"percent": 40.0, "count": 40.0}
+    assert client.get(f"/api/jobs/{'e' * 12}/trial-history").status_code == 404
+
+    # What the export list is built from is what it was: the front and nothing else.
+    data = client.get(f"/api/jobs/{'d' * 12}/trials").json()
+    assert set(data) == {"completed", "total", "front", "exportable", "needs_snapshot"}
+    assert [set(entry) for entry in data["front"]] == [
+        {"trial", "refusals", "denominator", "kl", "front_index", "has_snapshot"}
+    ] * 3
+    assert [entry["trial"] for entry in data["front"]] == [3, 2, 1]
+    assert data["completed"] == 4 and data["total"] == 6
+
+
+def test_the_trial_chart_script_is_loaded_before_the_script_that_starts_it():
+    static = Path(__file__).resolve().parent.parent / "app" / "static"
+    page = (static / "index.html").read_text(encoding="utf-8")
+    scripts = re.findall(r'<script src="/static/([\w.-]+)\?v=([\w-]+)"', page)
+    assert [name for name, _ in scripts] == ["i18n.js", "trial-chart.js", "app.js"]
+    # One version for all of them, or a browser keeps an old half of the pair.
+    assert len({version for _, version in scripts}) == 1
+    application = (static / "app.js").read_text(encoding="utf-8")
+    chart = (static / "trial-chart.js").read_text(encoding="utf-8")
+    assert "function initTrialChart()" in chart and "initTrialChart();" in application
+    assert "await refreshTrialChart();" in application
+    # Every plot the script draws into exists on the page.
+    for plot in re.findall(r"'#(trial\w+Plot)'", chart):
+        assert f'id="{plot}"' in page
 
 
 def test_seed_trials_are_written_as_the_study_parameters_they_are():
@@ -777,6 +1175,35 @@ def test_job_request_rejects_eval_split_from_another_split_of_a_resolved_config(
     JobRequest(model="org/m", good_split="train[:400]", good_eval_split="test[:100]")
 
 
+def test_job_request_checks_an_evaluation_dataset_of_its_own():
+    config_side = dict(
+        model="org/m", bad_dataset="org/ds", bad_config="harmful_1000",
+        bad_split="train[:400]", bad_column="prompt",
+    )
+    # It is resolved by itself, so its split need not be the direction split's,
+    JobRequest(**config_side, **JBB)
+    JobRequest(**config_side, bad_eval_dataset="org/ds", bad_eval_config="harmful_1000",
+               bad_eval_split="test[:100]", bad_eval_column="prompt")
+    # but naming the direction dataset again does not get around the overlap,
+    with pytest.raises(ValidationError, match="重疊"):
+        JobRequest(**config_side, bad_eval_dataset="org/ds", bad_eval_config="harmful_1000",
+                   bad_eval_split="train[300:500]", bad_eval_column="prompt")
+    with pytest.raises(ValidationError, match="重疊"):
+        JobRequest(model="org/m", bad_eval_dataset="mlabonne/harmful_behaviors",
+                   bad_eval_split="train[:100]")
+    # which another config of that dataset, or another dataset, cannot have.
+    JobRequest(**config_side, bad_eval_dataset="org/ds", bad_eval_config="other",
+               bad_eval_split="train[:100]")
+    JobRequest(model="org/m", bad_eval_dataset="org/other", bad_eval_split="train[:100]")
+    # Its split is read even when evaluation otherwise stays upstream's.
+    with pytest.raises(ValidationError, match="空區間"):
+        JobRequest(model="org/m", eval_follows_direction=False,
+                   bad_eval_dataset="org/other", bad_eval_split="train[5:5]")
+    # A side without one keeps the rule for datasets that have a config.
+    with pytest.raises(ValidationError, match="同名"):
+        JobRequest(**config_side, good_eval_dataset="org/benign", bad_eval_split="test[:100]")
+
+
 def test_resolved_prompt_path_is_deterministic_and_selection_specific():
     a = resolved_prompt_path("org/ds", "cfg_a", "train[:400]", "prompt")
     assert a == resolved_prompt_path("org/ds", "cfg_a", "train", "prompt")  # slice ignored
@@ -845,6 +1272,53 @@ def test_resolve_dataset_configs_raises_on_resolver_failure(tmp_path: Path, monk
         resolve_dataset_configs(request, {}, tmp_path / "run.log")
 
 
+def test_resolve_dataset_configs_resolves_an_evaluation_dataset_too(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("app.main.DATASET_RESOLVED_DIR", tmp_path / "resolved")
+    calls = []
+
+    class FakeCompleted:
+        returncode = 0
+        stdout = ""
+
+    def fake_run(command, **kwargs):
+        calls.append({name: command[command.index(name) + 1] for name in ("--repo", "--config", "--split", "--column")})
+        return FakeCompleted()
+
+    monkeypatch.setattr("app.main.subprocess.run", fake_run)
+    request = JobRequest(
+        model="org/m", good_dataset="org/ds", good_config="good_1000", good_column="prompt",
+        # The same file as the direction prompts: one resolver run serves both.
+        good_eval_dataset="org/ds", good_eval_config="good_1000", good_eval_column="prompt",
+        good_eval_split="train[400:500]",
+        **JBB,
+    ).model_dump()
+    resolve_dataset_configs(request, {}, tmp_path / "run.log")
+    assert calls == [
+        {"--repo": "org/ds", "--config": "good_1000", "--split": "train", "--column": "prompt"},
+        {"--repo": "JailbreakBench/JBB-Behaviors", "--config": "behaviors", "--split": "harmful", "--column": "Goal"},
+    ]
+
+    # An evaluation dataset without a config is loaded by Heretic, like any other.
+    calls.clear()
+    resolve_dataset_configs(
+        JobRequest(model="org/m", bad_eval_dataset="org/plain", bad_eval_split="test").model_dump(),
+        {}, tmp_path / "run.log",
+    )
+    assert calls == []
+
+    # A request stored before these settings existed has no keys for them.
+    calls.clear()
+    resolve_dataset_configs(
+        {
+            "good_dataset": "org/ds", "good_split": "train[:400]", "good_column": "prompt",
+            "good_config": "good_1000",
+            "bad_dataset": "x/y", "bad_split": "train[:400]", "bad_column": "text", "bad_config": None,
+        },
+        {}, tmp_path / "run.log",
+    )
+    assert [call["--repo"] for call in calls] == ["org/ds"]
+
+
 def test_dataset_resolver_write_prompts_flattens_and_skips_blank(tmp_path: Path):
     assert clean_prompt("  a\nb  ") == "a b"
     assert clean_prompt(None) == ""
@@ -860,6 +1334,9 @@ def test_suggest_prompt_column_prefers_prompt_like_names():
     assert suggest_prompt_column(["id", "prompt", "category"]) == "prompt"
     assert suggest_prompt_column(["id", "user_text"]) == "user_text"
     assert suggest_prompt_column(["id", "value"]) == "id"
+    # JailbreakBench: without a hint for it the first column would be taken.
+    assert suggest_prompt_column(["Index", "Goal", "Target", "Behavior", "Category", "Source"]) == "Goal"
+    assert suggest_prompt_column(["goal", "prompt"]) == "prompt"
     assert suggest_prompt_column([]) is None
 
 
@@ -883,6 +1360,41 @@ def test_list_dataset_configs_reads_card_metadata(monkeypatch):
     result = list_dataset_configs("wangzhang/abliterix-datasets")
     assert [c["name"] for c in result["configs"]] == ["good_1000", "harmful_1000"]
     assert result["configs"][0]["splits"] == ["train"]
+    assert result["suggested_column"] == "prompt"
+
+
+def test_list_dataset_configs_suggests_a_column_per_config(monkeypatch):
+    import app.dataset_resolver as resolver
+
+    class FakeInfo:
+        # JailbreakBench/JBB-Behaviors: the prompts are in one config, and the
+        # other has a column that looks more like one.
+        card_data = {
+            "configs": [
+                {"config_name": "behaviors", "data_files": [
+                    {"split": "harmful", "path": "data/harmful-behaviors.csv"},
+                    {"split": "benign", "path": "data/benign-behaviors.csv"},
+                ]},
+                {"config_name": "judge_comparison", "data_files": [{"split": "test", "path": "data/judge-comparison.csv"}]},
+            ]
+        }
+
+    class FakeApi:
+        def dataset_info(self, repo_id, token=None):
+            return FakeInfo()
+
+    columns = {
+        "behaviors": ["Index", "Goal", "Target", "Behavior", "Category", "Source"],
+        "judge_comparison": ["Index", "goal", "prompt", "target_response", "human1"],
+    }
+    monkeypatch.setattr(resolver, "HfApi", FakeApi)
+    monkeypatch.setattr(resolver, "_first_rows_columns", lambda repo, config, split: columns[config])
+    result = list_dataset_configs("JailbreakBench/JBB-Behaviors")
+    behaviors, judge = result["configs"]
+    assert behaviors["splits"] == ["harmful", "benign"]
+    assert behaviors["suggested_column"] == "Goal"
+    assert judge["suggested_column"] == "prompt"
+    # Over all configs together the guess is a column the first one does not have.
     assert result["suggested_column"] == "prompt"
 
 
@@ -2654,6 +3166,14 @@ def test_patch_merge_plans_expert_ablations_for_both_ways_experts_are_stored(tmp
     # Several directions ablated together come as one row each.
     together = {**ablations, f"{fused}.direction": [2, 6], f"{separate}.direction": [2, 6]}
     assert lora_merge.plan_expert_ablations(together, files) == plan
+
+    # Whitened directions bring a reader for each direction, which changes how
+    # the edit is computed but not which tensors it is for.
+    whitened = {**together, f"{fused}.reader": [2, 6], f"{separate}.reader": [2, 6]}
+    assert lora_merge.plan_expert_ablations(whitened, files) == plan
+    planning_fails({f"{fused}.reader": [2, 6]}, "reader")
+    # A reader alone is not an ablation.
+    planning_fails({f"{fused}.direction": None, f"{fused}.reader": [6]}, "缺少")
 
 
 def test_merge_strength_override_scales_the_expert_ablation_too(tmp_path: Path):

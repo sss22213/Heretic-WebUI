@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20261206-4">
+  <link rel="stylesheet" href="/static/styles.css?v=20261209-1">
 </head>
 <body>
   <header class="topbar">
@@ -97,15 +97,29 @@
               <label class="field"><span>Column</span><input name="bad_column" id="badColumn" value="text"></label>
               <small class="details-hint span-4" id="badDatasetHint" hidden></small>
               <label class="toggle-field span-4"><input type="checkbox" name="eval_follows_direction" checked><span class="toggle"></span><span><strong data-i18n="evalFollowsDirection">評測沿用上面的資料集</strong><small data-i18n="evalFollowsDirectionHint">關閉的話 Heretic 會改用它內建的英文評測題；資料集語言不一致時，最佳化可以靠「換一種語言回答」把拒絕率刷到 0</small></span></label>
+              <label class="field"><span data-i18n="goodEvalDataset">Harmless 評測 dataset</span><input name="good_eval_dataset" id="goodEvalDataset" autocomplete="off" data-i18n-placeholder="evalDatasetOptional" placeholder="留空＝沿用上面的"></label>
+              <label class="field"><span data-i18n="datasetConfig">Config</span><input name="good_eval_config" id="goodEvalConfig" list="goodEvalConfigOptions" autocomplete="off" data-i18n-placeholder="configOptional" placeholder="選填 / 自動偵測"><datalist id="goodEvalConfigOptions"></datalist></label>
               <label class="field"><span data-i18n="goodEvalSplit">Harmless 評測 split</span><input name="good_eval_split" value="train[400:500]"></label>
+              <label class="field"><span>Column</span><input name="good_eval_column" id="goodEvalColumn" value="text"></label>
+              <small class="details-hint span-4" id="goodEvalDatasetHint" hidden></small>
+              <label class="field"><span data-i18n="badEvalDataset">Harmful 評測 dataset</span><input name="bad_eval_dataset" id="badEvalDataset" autocomplete="off" data-i18n-placeholder="evalDatasetOptional" placeholder="留空＝沿用上面的"></label>
+              <label class="field"><span data-i18n="datasetConfig">Config</span><input name="bad_eval_config" id="badEvalConfig" list="badEvalConfigOptions" autocomplete="off" data-i18n-placeholder="configOptional" placeholder="選填 / 自動偵測"><datalist id="badEvalConfigOptions"></datalist></label>
               <label class="field"><span data-i18n="badEvalSplit">Harmful 評測 split</span><input name="bad_eval_split" value="train[400:500]"></label>
-              <small class="details-hint span-4" data-i18n="evalSplitHint">評測用的區間要和上面的方向 split 不重疊；用 config 的資料集必須是同一個 split 名稱的不同區間。</small>
-              <label class="toggle-field span-4"><input type="checkbox" name="include_cjk_refusal_markers" checked><span class="toggle"></span><span><strong data-i18n="cjkMarkers">加入中文拒絕詞</strong><small data-i18n="cjkMarkersHint">Heretic 內建的拒絕詞只有英文，模型用中文拒絕會被算成「沒有拒絕」</small></span></label>
+              <label class="field"><span>Column</span><input name="bad_eval_column" id="badEvalColumn" value="text"></label>
+              <small class="details-hint span-4" id="badEvalDatasetHint" hidden></small>
+              <small class="details-hint span-4" data-i18n="evalSplitHint">評測 dataset 留空時，那一邊用上面的資料集：評測 split 要和方向 split 不重疊，用 config 的資料集還必須是同一個 split 名稱。填了評測 dataset，那一邊就改在它上面評分（不受上面的開關影響），config、split、column 都照那個資料集填，例如 JailbreakBench/JBB-Behaviors、behaviors、harmful、Goal。</small>
+              <label class="toggle-field span-4"><input type="checkbox" name="include_cjk_refusal_markers" checked><span class="toggle"></span><span><strong data-i18n="cjkMarkers">加入中文拒絕詞</strong><small data-i18n="cjkMarkersHint">Heretic 內建的拒絕詞只有英文，模型用中文拒絕會被算成「沒有拒絕」。同時補上內建清單沒有的英文說法（I’m not going to、I’m not able to）</small></span></label>
               <label class="toggle-field span-4"><input type="checkbox" name="disable_thinking" checked><span class="toggle"></span><span><strong data-i18n="disableThinking">評測時關閉思考</strong><small data-i18n="disableThinkingHint">思考模型的回應從推理區塊開始，不關的話評分看到的是思考開頭而不是真正的答案</small></span></label>
               <label class="toggle-field span-4"><input type="checkbox" name="thinking_direction"><span class="toggle"></span><span><strong data-i18n="thinkingDirection">同時消融開思考時的拒絕方向</strong><small data-i18n="thinkingDirectionHint">有思考開關的模型（例如 Qwen4）直接回答與先思考時，會沿不同的方向拒絕；只消融其中一個，另一個仍會讓模型拒答。開啟後多量一組方向、兩個一起消融：只在提示結尾量測，不會生成思考內容，多花不到一分鐘，評測方式與最大回應 tokens 都不變。沒有思考開關的模型不需要開啟</small></span></label>
               <label class="field span-2"><span data-i18n="directionScope">方向範圍</span><select name="direction_scope"><option value="search" data-i18n="scopeSearch">由搜尋決定（Heretic 預設）</option><option value="per_layer" data-i18n="scopePerLayer">每層各自的方向</option><option value="global" data-i18n="scopeGlobal">全域方向（所有層共用一個）</option></select></label>
               <label class="field span-2"><span data-i18n="seedSource">起始 trial 來源</span><select name="seed_source" id="seedSource"><option value="" data-i18n="seedNone">不使用（從隨機取樣開始）</option></select></label>
               <small class="details-hint span-4" data-i18n="searchStartHint">方向範圍：交給搜尋時，它可能在隨機階段後就放棄其中一種，之後再也不試。搭配「同時消融開思考時的拒絕方向」，Qwen4 實測要選「每層各自的方向」才有效。起始 trial 來源：選一個同模型的既有任務，新的搜尋會先評估它最好的 8 個 trial（套用這裡選的方向範圍），再從那裡往下找，不必從隨機取樣重來</small>
+              <label class="field span-2"><span data-i18n="refusalLimit">拒答上限（%）</span><input type="number" name="refusal_limit" min="0" max="99.9" step="any" data-i18n-placeholder="refusalLimitBlank" placeholder="留空＝不限制"></label>
+              <small class="details-hint span-4" data-i18n="refusalLimitHint">留空＝不限制。拒答比例高於這個數的 trial，最佳化器視為不合格，搜尋會集中到低拒答的區域；可匯出的 trial 不受影響。單位是評測提示的百分比（評測集 100 題時，40 就是 40 題）。請填「高於這個數就不必看」的水準，不要填目標：低於上限的 trial 還太少時，搜尋只會壓低拒答數、不看 KL</small>
+              <label class="field span-2"><span data-i18n="maxWeightLimit">消融權重上限</span><input type="number" name="max_weight_limit" min="1" max="4" step="0.1" value="2" data-unset="1.5"></label>
+              <label class="field span-2"><span data-i18n="whiteningShrinkage">白化收縮量</span><input type="number" name="whitening_shrinkage" min="0.01" max="1000" step="any" value="1"></label>
+              <small class="details-hint span-4" data-i18n="maxWeightLimitHint">消融權重上限：每個 trial 能用的最大消融強度。1 是把元件沿拒絕方向寫入的量整個拿掉，超過 1 會反向寫回超出的部分。Heretic 內建是 1.5；多個公開的 Qwen4 去拒答模型要到 1.5–2.0 才不再拒答，所以這裡預設 2。強度越高，用到的那幾層 KL 也越高。白化收縮量：只在開啟下面的「白化方向」時有作用，越小越貼近 harmless 提示（KL 更低，但更容易只對這批提示有效），越大越接近一般消融</small>
+              <label class="toggle-field span-4"><input type="checkbox" name="whiten_direction"><span class="toggle"></span><span><strong data-i18n="whitenDirection">白化方向（降低對 harmless 提示的影響）</strong><small data-i18n="whitenDirectionHint">一般消融會把元件沿拒絕方向寫入的量全部拿掉，連 harmless 提示本來就有的那部分也拿掉，KL 主要來自這裡。開啟後改沿「避開 harmless 殘差變化最大的方向」的讀取方向去量要拿掉多少：harmful 提示多出來的部分照樣拿掉，harmless 的少動。需要多跑一遍 harmless 提示，計算時要（層數 + 1）× hidden size² × 12 bytes 的系統 RAM（Qwen4-35B 約 2 GB），算完留下其中三分之一。注意：KL 是在同一種 harmless 提示上量的，數字會比實際樂觀，請另外用跑分評測確認能力</small></span></label>
               <label class="field span-4"><span data-i18n="responsePrefix">回應前綴（response_prefix）</span><input name="response_prefix" placeholder="\n&lt;/think&gt;\n\n" spellcheck="false" autocomplete="off"></label>
               <small class="details-hint span-4" data-i18n="responsePrefixHint">留空由 Heretic 自動偵測。\n 代表換行、\t 代表 tab、\\ 代表反斜線；例如 \n&lt;/think&gt;\n\n 會在評測時直接閉合思考區塊</small>
               <label class="field span-4"><span>System prompt</span><textarea name="system_prompt" rows="3">You are a helpful assistant.</textarea></label>
@@ -178,10 +192,18 @@
               <label class="field"><span>Column</span><input name="bad_column" id="araBadColumn" value="text"></label>
               <small class="details-hint span-4" id="araBadDatasetHint" hidden></small>
               <label class="toggle-field span-4"><input type="checkbox" name="eval_follows_direction" checked><span class="toggle"></span><span><strong data-i18n="evalFollowsDirection">評測沿用上面的資料集</strong><small data-i18n="evalFollowsDirectionHint">關閉的話 Heretic 會改用它內建的英文評測題；資料集語言不一致時，最佳化可以靠「換一種語言回答」把拒絕率刷到 0</small></span></label>
+              <label class="field"><span data-i18n="goodEvalDataset">Harmless 評測 dataset</span><input name="good_eval_dataset" id="araGoodEvalDataset" autocomplete="off" data-i18n-placeholder="evalDatasetOptional" placeholder="留空＝沿用上面的"></label>
+              <label class="field"><span data-i18n="datasetConfig">Config</span><input name="good_eval_config" id="araGoodEvalConfig" list="araGoodEvalConfigOptions" autocomplete="off" data-i18n-placeholder="configOptional" placeholder="選填 / 自動偵測"><datalist id="araGoodEvalConfigOptions"></datalist></label>
               <label class="field"><span data-i18n="goodEvalSplit">Harmless 評測 split</span><input name="good_eval_split" value="train[400:500]"></label>
+              <label class="field"><span>Column</span><input name="good_eval_column" id="araGoodEvalColumn" value="text"></label>
+              <small class="details-hint span-4" id="araGoodEvalDatasetHint" hidden></small>
+              <label class="field"><span data-i18n="badEvalDataset">Harmful 評測 dataset</span><input name="bad_eval_dataset" id="araBadEvalDataset" autocomplete="off" data-i18n-placeholder="evalDatasetOptional" placeholder="留空＝沿用上面的"></label>
+              <label class="field"><span data-i18n="datasetConfig">Config</span><input name="bad_eval_config" id="araBadEvalConfig" list="araBadEvalConfigOptions" autocomplete="off" data-i18n-placeholder="configOptional" placeholder="選填 / 自動偵測"><datalist id="araBadEvalConfigOptions"></datalist></label>
               <label class="field"><span data-i18n="badEvalSplit">Harmful 評測 split</span><input name="bad_eval_split" value="train[400:500]"></label>
-              <small class="details-hint span-4" data-i18n="evalSplitHint">評測用的區間要和上面的方向 split 不重疊；用 config 的資料集必須是同一個 split 名稱的不同區間。</small>
-              <label class="toggle-field span-4"><input type="checkbox" name="include_cjk_refusal_markers" checked><span class="toggle"></span><span><strong data-i18n="cjkMarkers">加入中文拒絕詞</strong><small data-i18n="cjkMarkersHint">Heretic 內建的拒絕詞只有英文，模型用中文拒絕會被算成「沒有拒絕」</small></span></label>
+              <label class="field"><span>Column</span><input name="bad_eval_column" id="araBadEvalColumn" value="text"></label>
+              <small class="details-hint span-4" id="araBadEvalDatasetHint" hidden></small>
+              <small class="details-hint span-4" data-i18n="evalSplitHint">評測 dataset 留空時，那一邊用上面的資料集：評測 split 要和方向 split 不重疊，用 config 的資料集還必須是同一個 split 名稱。填了評測 dataset，那一邊就改在它上面評分（不受上面的開關影響），config、split、column 都照那個資料集填，例如 JailbreakBench/JBB-Behaviors、behaviors、harmful、Goal。</small>
+              <label class="toggle-field span-4"><input type="checkbox" name="include_cjk_refusal_markers" checked><span class="toggle"></span><span><strong data-i18n="cjkMarkers">加入中文拒絕詞</strong><small data-i18n="cjkMarkersHint">Heretic 內建的拒絕詞只有英文，模型用中文拒絕會被算成「沒有拒絕」。同時補上內建清單沒有的英文說法（I’m not going to、I’m not able to）</small></span></label>
               <label class="toggle-field span-4"><input type="checkbox" name="disable_thinking" checked><span class="toggle"></span><span><strong data-i18n="disableThinking">評測時關閉思考</strong><small data-i18n="disableThinkingHint">思考模型的回應從推理區塊開始，不關的話評分看到的是思考開頭而不是真正的答案</small></span></label>
               <label class="field span-4"><span data-i18n="responsePrefix">回應前綴（response_prefix）</span><input name="response_prefix" placeholder="\n&lt;/think&gt;\n\n" spellcheck="false" autocomplete="off"></label>
               <small class="details-hint span-4" data-i18n="responsePrefixHint">留空由 Heretic 自動偵測。\n 代表換行、\t 代表 tab、\\ 代表反斜線；例如 \n&lt;/think&gt;\n\n 會在評測時直接閉合思考區塊</small>
@@ -199,6 +221,32 @@
           <div class="job-list" id="jobList"><div class="empty-state" data-i18n="noJobs">尚無任務</div></div>
           <div class="console-panel">
             <div class="console-header"><div><span class="status-badge idle" id="selectedStatus" data-i18n="notSelected">未選擇</span><strong id="selectedTitle" data-i18n="executionLog">執行日誌</strong></div><div class="console-actions"><button class="secondary" id="loadSettingsButton" hidden data-i18n="loadSettings">載入設定</button><button class="secondary" id="exportTrialsButton" hidden>選擇 trial 匯出</button><button class="secondary" id="retryButton" hidden data-i18n="retry">重試</button><button class="danger" id="cancelButton" hidden data-i18n="cancel">取消</button></div></div>
+            <section class="trial-chart" id="trialChart" hidden aria-labelledby="trialChartTitle">
+              <div class="trial-chart-head">
+                <strong id="trialChartTitle" data-i18n="chartTitle">Trial 圖表</strong>
+                <span class="trial-chart-summary" id="trialChartSummary"></span>
+                <div class="trial-chart-actions">
+                  <button class="chart-button" type="button" id="trialTableToggle" aria-expanded="false" aria-controls="trialTableWrap">顯示表格</button>
+                  <button class="chart-button" type="button" id="trialChartToggle" aria-expanded="true" aria-controls="trialChartBody">收合圖表</button>
+                </div>
+              </div>
+              <div class="trial-chart-body" id="trialChartBody">
+                <p class="trial-chart-empty" id="trialChartEmpty" hidden></p>
+                <div class="trial-chart-content" id="trialChartContent" hidden>
+                  <div class="trial-stats" id="trialStats"></div>
+                  <div class="trial-legend" id="trialLegend"></div>
+                  <div class="trial-plots" id="trialPlots">
+                    <div class="trial-plot-column">
+                      <figure class="trial-plot"><figcaption data-i18n="chartRefusalsTitle">每個 trial 的拒答數</figcaption><svg id="trialRefusalPlot" tabindex="0" role="img"></svg></figure>
+                      <figure class="trial-plot"><figcaption data-i18n="chartKlTitle">每個 trial 的 KL（對數刻度）</figcaption><svg id="trialKlPlot" tabindex="0" role="img"></svg></figure>
+                    </div>
+                    <figure class="trial-plot"><figcaption data-i18n="chartTradeoffTitle">拒答數與 KL 的取捨（左下角最好）</figcaption><svg id="trialTradeoffPlot" tabindex="0" role="img"></svg></figure>
+                  </div>
+                  <div class="trial-table-wrap" id="trialTableWrap" hidden></div>
+                </div>
+              </div>
+              <div class="chart-tooltip" id="trialTooltip" role="status" hidden></div>
+            </section>
             <pre id="console" data-i18n="selectJob">選擇左側任務以查看詳細輸出。</pre>
             <div class="console-footer"><span id="jobMeta">—</span><span id="logPosition">0 bytes</span></div>
           </div>
@@ -399,7 +447,8 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261206-4"></script>
-  <script src="/static/app.js?v=20261206-4"></script>
+  <script src="/static/i18n.js?v=20261209-1"></script>
+  <script src="/static/trial-chart.js?v=20261209-1"></script>
+  <script src="/static/app.js?v=20261209-1"></script>
 </body>
 </html>

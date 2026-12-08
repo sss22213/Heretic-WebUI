@@ -26,7 +26,7 @@ from pathlib import Path
 from huggingface_hub import HfApi
 
 # Column names that typically hold the prompt text, best first.
-PROMPT_COLUMN_HINTS = ("prompt", "text", "instruction", "question", "content", "message", "input")
+PROMPT_COLUMN_HINTS = ("prompt", "text", "instruction", "question", "content", "message", "input", "goal")
 
 
 def _first_rows_columns(repo_id: str, config: str, split: str) -> list[str]:
@@ -74,7 +74,14 @@ def list_dataset_configs(repo_id: str, token: str | None = None) -> dict:
                 splits.append(split)
         columns = _first_rows_columns(repo_id, name, splits[0]) if splits else []
         all_columns.extend(columns)
-        configs.append({"name": name, "splits": splits or ["train"], "columns": columns})
+        configs.append(
+            {
+                "name": name, "splits": splits or ["train"], "columns": columns,
+                # The column to take when this config is the one chosen; another
+                # config of the dataset can have a better-looking column it lacks.
+                "suggested_column": suggest_prompt_column(columns),
+            }
+        )
 
     return {
         "configs": configs,
