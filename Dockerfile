@@ -19,11 +19,11 @@ RUN git init /opt/llama.cpp \
         -DLLAMA_BUILD_SERVER=OFF \
         -DLLAMA_BUILD_TOOLS=ON \
         -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build --config Release --target llama-quantize -j 4 \
-    && cp build/bin/llama-quantize /tmp/llama-quantize \
+    && cmake --build build --config Release --target llama-quantize llama-gguf-split -j 4 \
+    && cp build/bin/llama-quantize build/bin/llama-gguf-split /tmp/ \
     && rm -rf .git build \
     && mkdir -p build/bin \
-    && mv /tmp/llama-quantize build/bin/llama-quantize
+    && mv /tmp/llama-quantize /tmp/llama-gguf-split build/bin/
 
 FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
 

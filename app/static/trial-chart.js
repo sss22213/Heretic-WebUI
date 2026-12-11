@@ -3,9 +3,9 @@
 // reading its log. Three plots share one hovered trial: refusals over the
 // trials, KL over the trials, and KL against refusals with the front.
 //
-// One hue carries the trials; the ones above the job's refusal limit are gray,
-// and what is worked out from the trials (the running median, the front) is
-// drawn in ink. Loaded before app.js, which calls initTrialChart() and then
+// One hue carries the trials; the ones above a limit of the job (on refusals,
+// on KL, or both) are gray, and what is worked out from the trials (the running
+// median, the front) is drawn in ink. Loaded before app.js, which calls initTrialChart() and then
 // refreshTrialChart() on its poller.
 
 // KL divergence spans a few thousandths to tens within one job, so it is drawn
@@ -41,6 +41,19 @@ function chartElement(name, className = '', text = null) {
 
 const formatKl = (value) => value.toFixed(4);
 const formatRefusals = (trial) => `${trial.refusals}/${trial.denominator}`;
+// A limit as it was typed in, short of digits nobody typed.
+const formatKlLimit = (value) => String(Number(value.toPrecision(3)));
+
+// The job's limits in what the plots are drawn in: refusals as a count of the
+// evaluation prompts (unknown until the log names how many there are), KL as it is.
+function chartRefusalLimit(data) {
+  const count = data.refusal_limit ? data.refusal_limit.count : null;
+  return typeof count === 'number' ? count : null;
+}
+const chartKlLimit = (data) => (typeof data.kl_limit === 'number' ? data.kl_limit : null);
+const chartHasLimit = (data) => Boolean(data.refusal_limit) || chartKlLimit(data) !== null;
+// Which of them a trial is above, in words.
+const chartOverNotes = (trial) => [trial.over_refusal_limit ? t('chartTipOver') : '', trial.over_kl_limit ? t('chartTipOverKl') : ''];
 
 // Ticks at round numbers, at most `limit` of them, never closer than 1.
 function chartStep(span, limit) {
@@ -84,6 +97,9 @@ function chartScales(data) {
   const lastTrial = data.total >= newest ? Math.min(round, data.total) : round;
   const denominator = Math.max(...trials.map((trial) => trial.denominator));
   const values = trials.map((trial) => Math.max(trial.kl, CHART_KL_FLOOR));
+  // The KL limit is on the axis wherever the trials are: they are read against it.
+  const klLimit = chartKlLimit(data);
+  if (klLimit !== null) values.push(Math.max(klLimit, CHART_KL_FLOOR));
   // The axis runs between the 1-2-5 values that enclose the trials, so that
   // the decade below the lowest one is not left empty.
   const steps = chartKlSteps(Math.min(...values), Math.max(...values));
@@ -234,20 +250,31 @@ function drawTradeoffPlot(data, scales, height) {
   const x = chartLinear(0, scales.denominator, bounds.left, bounds.right);
   const y = chartLinear(scales.klLow, scales.klHigh, bounds.bottom, bounds.top);
   const position = (trial) => [x(trial.refusals), y(scales.klExponent(trial.kl))];
-  const limit = data.refusal_limit && data.refusal_limit.count;
+  const limit = chartRefusalLimit(data);
+  const klLimit = chartKlLimit(data);
 
-  if (limit !== null && limit !== undefined) {
-    svg.appendChild(chartNode('rect', { x: x(limit), y: bounds.top, width: Math.max(0, bounds.right - x(limit)), height: bounds.bottom - bounds.top, class: 'chart-over' }));
+  // What the optimizer does not accept: right of the refusal limit, and above
+  // the KL limit. Two areas that do not overlap, so the corner is not darker.
+  const refusalEdge = limit === null ? bounds.right : x(limit);
+  const klEdge = klLimit === null ? bounds.top : y(scales.klExponent(klLimit));
+  if (limit !== null) {
+    svg.appendChild(chartNode('rect', { x: refusalEdge, y: bounds.top, width: Math.max(0, bounds.right - refusalEdge), height: bounds.bottom - bounds.top, class: 'chart-over' }));
+  }
+  if (klLimit !== null) {
+    svg.appendChild(chartNode('rect', { x: bounds.left, y: bounds.top, width: Math.max(0, refusalEdge - bounds.left), height: Math.max(0, klEdge - bounds.top), class: 'chart-over' }));
   }
   scales.klTicks.forEach((tick, index) => {
     const at = y(Math.log10(tick.value));
     svg.appendChild(chartNode('line', { x1: bounds.left, x2: bounds.right, y1: at, y2: at, class: index ? 'chart-grid' : 'chart-axis' }));
-    svg.appendChild(chartNode('text', { x: bounds.left - 7, y: at + 3.5, 'text-anchor': 'end' }, tick.label));
   });
+  const klMarks = klLimit === null ? [] : [{ at: klEdge, label: formatKlLimit(klLimit), clearance: 10 }];
+  klMarks.forEach((mark) => svg.appendChild(chartNode('line', { x1: bounds.left, x2: bounds.right, y1: mark.at, y2: mark.at, class: 'chart-limit' })));
+  chartMarkLabels(svg, klMarks, scales.klTicks.map((tick) => ({ label: tick.label, at: y(Math.log10(tick.value)) })), (at) => ({ x: bounds.left - 7, y: at + 3.5, 'text-anchor': 'end' }))
+    .forEach((tick) => svg.appendChild(chartNode('text', { x: bounds.left - 7, y: tick.at + 3.5, 'text-anchor': 'end' }, tick.label)));
   scales.refusalTicks.forEach((tick) => {
     svg.appendChild(chartNode('line', { x1: x(tick), x2: x(tick), y1: bounds.bottom, y2: bounds.bottom + 4, class: 'chart-axis' }));
   });
-  const marks = limit === null || limit === undefined ? [] : [{ at: x(limit), label: formatCount(limit), clearance: 16 }];
+  const marks = limit === null ? [] : [{ at: refusalEdge, label: formatCount(limit), clearance: 16 }];
   marks.forEach((mark) => svg.appendChild(chartNode('line', { x1: mark.at, x2: mark.at, y1: bounds.top, y2: bounds.bottom, class: 'chart-limit' })));
   chartMarkLabels(svg, marks, scales.refusalTicks.map((tick) => ({ label: String(tick), at: x(tick) })), (at) => ({ x: at, y: bounds.bottom + 15, 'text-anchor': 'middle' }))
     .forEach((tick) => svg.appendChild(chartNode('text', { x: tick.at, y: bounds.bottom + 15, 'text-anchor': 'middle' }, tick.label)));
@@ -300,8 +327,9 @@ function renderChartStats(data) {
     [t('chartStatLatest', { trial: latest.trial }), formatRefusals(latest), `KL ${formatKl(latest.kl)}`],
     [t('chartStatBest', { trial: best.trial }), formatRefusals(best), `KL ${formatKl(best.kl)}`],
   ];
-  if (data.refusal_limit) {
-    // The question a limit is set to answer: do the trials the sampler proposes land within it?
+  if (chartHasLimit(data)) {
+    // The question a limit is set to answer: do the trials the sampler proposes land within it
+    // (within both, where the job has two)?
     const guided = trials.filter((trial) => trialPhase(trial, data) === 'chartPhaseGuided');
     tiles.push([t('chartStatWithin'), guided.length ? `${guided.filter((trial) => !trial.over_limit).length} / ${guided.length}` : '—', '']);
   }
@@ -337,13 +365,15 @@ function chartSwatch(kind) {
 }
 
 function renderChartLegend(data) {
-  const limit = data.refusal_limit && data.refusal_limit.count;
-  const entries = data.refusal_limit
+  const limit = chartRefusalLimit(data);
+  const klLimit = chartKlLimit(data);
+  const entries = chartHasLimit(data)
     ? [['dot', t('chartLegendWithin')], ['over', t('chartLegendOver')]]
     : [['dot', t('chartLegendTrial')]];
   entries.push(['latest', t('chartLegendLatest')], ['median', t('chartLegendMedian', { count: CHART_MEDIAN_WINDOW })], ['front', t('chartLegendFront')]);
   // The lines the plots are read against, each with the number it is drawn at.
-  if (limit !== null && limit !== undefined) entries.push(['limit', `${t('chartLegendLimit')} ${formatCount(limit)}`]);
+  if (limit !== null) entries.push(['limit', `${t('chartLegendLimit')} ${formatCount(limit)}`]);
+  if (klLimit !== null) entries.push(['limit', `${t('chartLegendKlLimit')} ${formatKlLimit(klLimit)}`]);
   if (data.baseline) entries.push(['baseline', `${t('chartStatBaseline')} ${data.baseline.refusals}`]);
   $('#trialLegend').replaceChildren(...entries.map(([kind, label]) => {
     const entry = chartElement('span');
@@ -372,7 +402,7 @@ function renderChartTable(data) {
   [...data.trials].reverse().forEach((trial) => {
     const row = body.insertRow();
     if (trial.over_limit) row.className = 'over';
-    const notes = [trial.front_index !== null ? t('chartTipFront') : '', trial.over_limit ? t('chartTipOver') : ''].filter(Boolean).join(' · ');
+    const notes = [trial.front_index !== null ? t('chartTipFront') : '', ...chartOverNotes(trial)].filter(Boolean).join(' · ');
     [[String(trial.trial), 'numeric'], [formatRefusals(trial), 'numeric'], [formatKl(trial.kl), 'numeric'], [t(trialPhase(trial, data)), ''], [notes, '']].forEach(([text, className]) => {
       const cell = row.insertCell();
       cell.className = className;
@@ -391,7 +421,7 @@ function chartTooltip(trial, data, anchor) {
     row.appendChild(chartElement('b', '', value));
     return row;
   }));
-  [t(trialPhase(trial, data)), trial.front_index !== null ? t('chartTipFront') : '', trial.over_limit ? t('chartTipOver') : '']
+  [t(trialPhase(trial, data)), trial.front_index !== null ? t('chartTipFront') : '', ...chartOverNotes(trial)]
     .filter(Boolean).forEach((line) => tooltip.appendChild(chartElement('em', '', line)));
   tooltip.hidden = false;
   // Beside the pointer, flipped where it would leave the panel.
@@ -489,19 +519,22 @@ function renderTrialChart() {
   plots.classList.toggle('stacked', stackedPlots);
 
   const scales = chartScales(data);
-  const limit = data.refusal_limit && data.refusal_limit.count;
+  const limit = chartRefusalLimit(data);
   const references = [];
   if (data.baseline) references.push({ value: data.baseline.refusals, label: String(data.baseline.refusals), className: 'chart-baseline' });
-  if (limit !== null && limit !== undefined) references.push({ value: limit, label: formatCount(limit), className: 'chart-limit' });
+  if (limit !== null) references.push({ value: limit, label: formatCount(limit), className: 'chart-limit' });
+  // On the KL axis the limit is where its exponent is, like the trials.
+  const klLimit = chartKlLimit(data);
+  const klLimitAt = klLimit === null ? null : scales.klExponent(klLimit);
   drawTimePlot('refusals', data, scales, {
-    height: 180, trialLabels: false, startupLabel: true, references,
-    limit: limit === undefined ? null : limit,
+    height: 180, trialLabels: false, startupLabel: true, references, limit,
     value: (trial) => trial.refusals,
     scale: (bounds) => chartLinear(0, scales.denominator, bounds.bottom, bounds.top),
     ticks: scales.refusalTicks.map((value) => ({ value, label: String(value) })),
   });
   drawTimePlot('kl', data, scales, {
-    height: 190, trialLabels: true, startupLabel: false, limit: null,
+    height: 190, trialLabels: true, startupLabel: false, limit: klLimitAt,
+    references: klLimit === null ? [] : [{ value: klLimitAt, label: formatKlLimit(klLimit), className: 'chart-limit' }],
     value: (trial) => scales.klExponent(trial.kl),
     scale: (bounds) => chartLinear(scales.klLow, scales.klHigh, bounds.bottom, bounds.top),
     ticks: scales.klTicks.map((tick) => ({ value: Math.log10(tick.value), label: tick.label })),

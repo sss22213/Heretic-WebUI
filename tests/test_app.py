@@ -591,7 +591,7 @@ def test_decode_prefix_escapes_keeps_unknown_sequences():
                 "offload_outputs_to_cpu", "low_vram_moe", "thinking_direction",
                 "direction_scope", "seed_source",
                 "max_weight_limit", "whiten_direction", "whitening_shrinkage",
-                "refusal_limit",
+                "refusal_limit", "kl_limit",
             },
         ),
     ],
@@ -741,6 +741,152 @@ def test_refusal_limit_goes_with_the_evaluation_and_search_settings_of_a_job():
     assert parsed["seed_trials"] == [{"attn.o_proj.max_weight": 1.25}]
 
 
+def test_kl_limit_goes_on_the_kl_scorer_and_a_job_without_one_renders_as_before():
+    plain = render_config(JobRequest(model="org/m"), Path("/tmp/o"), "abc123")
+    for blank in (None, "", "  "):
+        request = JobRequest(model="org/m", kl_limit=blank)
+        assert request.kl_limit is None
+        assert render_config(request, Path("/tmp/o"), "abc123") == plain
+
+    def scorers_line(**limits) -> str:
+        lines = render_config(JobRequest(model="org/m", **limits), Path("/tmp/o"), "abc123").splitlines()
+        (line,) = [text for text in lines if text.startswith("scorers = ")]
+        # One more top-level line, ahead of the first table, and nothing else.
+        assert lines.index(line) < min(i for i, text in enumerate(lines) if text.startswith("["))
+        assert [text for text in lines if text != line] == plain.splitlines()
+        return line
+
+    keyword = 'plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize"'
+    divergence = 'plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize"'
+    # With the refusal limit alone, the very line a job got before there was a
+    # second limit: retrying such a job continues its study with the config it
+    # was started with.
+    assert scorers_line(refusal_limit=40) == (
+        f"scorers = [{{ {keyword}, constraint_upper = 0.4 }}, {{ {divergence} }}]"
+    )
+    # Each limit on its own scorer, in that scorer's unit: KL as it is.
+    assert scorers_line(kl_limit=0.12) == (
+        f"scorers = [{{ {keyword} }}, {{ {divergence}, constraint_upper = 0.12 }}]"
+    )
+    assert scorers_line(refusal_limit=40, kl_limit=0.12) == (
+        f"scorers = [{{ {keyword}, constraint_upper = 0.4 }}, {{ {divergence}, constraint_upper = 0.12 }}]"
+    )
+
+    request = JobRequest(model="org/m", refusal_limit=40, kl_limit=0.12)
+    rendered = render_config(request, Path("/tmp/o"), "abc123")
+    # Heretic's own two scorers in its own order, as with one limit.
+    assert tomllib.loads(rendered)["scorers"] == [
+        {
+            "plugin": "heretic.scorers.keyword_rate.KeywordRate",
+            "optimization": "minimize",
+            "constraint_upper": 0.4,
+        },
+        {
+            "plugin": "heretic.scorers.kl_divergence.KLDivergence",
+            "optimization": "minimize",
+            "constraint_upper": 0.12,
+        },
+    ]
+    # Stored with the job, so a retry renders the same config.
+    assert render_config(JobRequest.model_validate(request.model_dump()), Path("/tmp/o"), "abc123") == rendered
+
+    # A float in the config whatever was typed: a whole number, a very small one.
+    for typed, value in ((1, 1.0), ("0.25", 0.25), (0.00001, 1e-05)):
+        parsed = tomllib.loads(render_config(JobRequest(model="org/m", kl_limit=typed), Path("/tmp/o"), "abc123"))
+        limit = parsed["scorers"][1]["constraint_upper"]
+        assert limit == value and isinstance(limit, float)
+        assert "constraint_upper" not in parsed["scorers"][0]
+
+    # No changed model has a KL divergence of 0, so that would be a limit no
+    # trial meets; and Optuna refuses a constraint that is not a number.
+    for invalid in (0, -0.1, "low", float("inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            JobRequest(model="org/m", kl_limit=invalid)
+    # The ara branch has its own scoring and no such setting.
+    with pytest.raises(ValidationError, match="master"):
+        JobRequest(model="org/m", heretic_channel="ara", kl_limit=0.12)
+
+
+def test_trial_history_marks_the_trials_above_either_limit():
+    request = JobRequest(
+        model="org/m", n_trials=6, n_startup_trials=2, refusal_limit=40, kl_limit=0.1155,
+    ).model_dump()
+    data = trial_history(MASTER_TRIAL_LOG, request)
+    assert [(t["refusals"], t["kl"]) for t in data["trials"]] == [
+        (94, 0.0084), (40, 0.1155), (20, 0.272), (41, 0.3),
+    ]
+    assert [t["over_refusal_limit"] for t in data["trials"]] == [True, False, False, True]
+    # At the limit is within it, for this one too.
+    assert [t["over_kl_limit"] for t in data["trials"]] == [False, False, True, True]
+    # What the optimizer goes by: within both, or not acceptable.
+    assert [t["over_limit"] for t in data["trials"]] == [True, False, True, True]
+    assert data["kl_limit"] == 0.1155
+    assert data["refusal_limit"] == {"percent": 40.0, "count": 40.0}
+
+    only = trial_history(MASTER_TRIAL_LOG, JobRequest(model="org/m", kl_limit=0.2).model_dump())
+    assert only["refusal_limit"] is None and only["kl_limit"] == 0.2
+    assert [t["over_limit"] for t in only["trials"]] == [False, False, True, True]
+    assert not any(t["over_refusal_limit"] for t in only["trials"])
+    # Known before the first trial, unlike the refusal limit's count.
+    assert trial_history("", JobRequest(model="org/m", kl_limit=0.2).model_dump())["kl_limit"] == 0.2
+
+    # A job from before the setting has no value for it.
+    older = JobRequest(model="org/m", refusal_limit=40).model_dump()
+    del older["kl_limit"]
+    data = trial_history(MASTER_TRIAL_LOG, older)
+    assert data["kl_limit"] is None
+    assert [t["over_limit"] for t in data["trials"]] == [True, False, False, True]
+    assert not any(t["over_kl_limit"] for t in data["trials"])
+
+
+def test_a_reexport_keeps_the_limits_its_source_searched_with(tmp_path: Path, monkeypatch):
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(main_module, "OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    (tmp_path / "jobs").mkdir()
+
+    class FakeVersionManager:
+        def runtime_info(self, slot=None):
+            return {"slot": "A", "commit": "deadbeef", "path": str(tmp_path), "patches_signature": "sig"}
+
+        def expected_patches_signature(self):
+            return "sig"
+
+    monkeypatch.setattr(
+        main_module, "heretic_version_managers",
+        {"master": FakeVersionManager(), "ara": FakeVersionManager()},
+    )
+    monkeypatch.setattr(main_module.JobManager, "_run", lambda self, job_id: None)
+
+    manager = main_module.JobManager()
+    source_request = main_module.JobRequest(
+        model="org/model", export_strategy="adapter", refusal_limit=40, kl_limit=0.12,
+    )
+    source = main_module.Job(
+        id="a" * 12, status="completed", request=source_request.model_dump(),
+        output_directory=str(tmp_path / "outputs" / "model-heretic-aaaaaa"),
+        created_at=main_module.utc_now(), heretic_channel="master",
+    )
+    manager.jobs[source.id] = source
+
+    (created,) = manager.create_reexports(
+        source, [{"front_index": 1, "trial": 37, "refusals": 21, "denominator": 100, "kl": 0.085}]
+    )
+    assert (created.request["refusal_limit"], created.request["kl_limit"]) == (40.0, 0.12)
+
+    def scorers(text: str) -> list[str]:
+        return [line for line in text.splitlines() if line.startswith("scorers = ")]
+
+    config = (tmp_path / "jobs" / created.id / "config.toml").read_text(encoding="utf-8")
+    # The scorers the study was run with, limits and all: a config that named
+    # other ones would not describe the study it continues.
+    assert len(scorers(config)) == 1
+    assert scorers(config) == scorers(render_config(source_request, tmp_path / "o", source.id))
+    assert tomllib.loads(config)["trial_index"] == 1
+
+
 def test_trial_front_is_read_the_same_from_a_log_with_trials_above_the_limit():
     # Heretic says so when a trial is above its limit. The front the WebUI
     # offers for export is read from the scores alone, like Heretic's own list.
@@ -762,6 +908,23 @@ Running trial 3 of 3...
     assert [(trial["trial"], trial["refusals"], trial["kl"]) for trial in data["front"]] == [
         (2, 20, 0.2), (3, 45, 0.05), (1, 60, 0.03),
     ]
+    assert data == parse_trial_log("\n".join(line for line in log.splitlines() if "limit" not in line))
+
+    # The same for the KL limit, whose line starts like the score's own.
+    log = """
+Running trial 1 of 2...
+  * Refusals: 20/100
+  * KL divergence: 0.2000
+  * KL divergence is above its limit: infeasible for the optimizer
+Running trial 2 of 2...
+  * Refusals: 60/100
+  * KL divergence: 0.3000
+  * Refusals is above its limit: infeasible for the optimizer
+  * KL divergence is above its limit: infeasible for the optimizer
+"""
+    data = parse_trial_log(log)
+    assert data["completed"] == 2
+    assert [(trial["trial"], trial["refusals"], trial["kl"]) for trial in data["front"]] == [(1, 20, 0.2)]
     assert data == parse_trial_log("\n".join(line for line in log.splitlines() if "limit" not in line))
 
 
@@ -809,6 +972,7 @@ def test_trial_history_gives_every_trial_with_what_a_chart_reads_it_against():
     # 40 of 100 is at a limit of 40 percent, not above it: Heretic compares the same way.
     assert [t["over_limit"] for t in data["trials"]] == [True, False, False, True]
     assert data["refusal_limit"] == {"percent": 40.0, "count": 40.0}
+    assert data["kl_limit"] is None
     assert data["startup_trials"] == 2
     assert data["seed_trials"] == 1
     assert data["baseline"] == {"refusals": 97, "denominator": 100}
@@ -816,8 +980,10 @@ def test_trial_history_gives_every_trial_with_what_a_chart_reads_it_against():
 
 def test_trial_history_of_a_job_without_a_limit_and_of_an_ara_log():
     plain = trial_history(MASTER_TRIAL_LOG, JobRequest(model="org/m").model_dump())
-    assert plain["refusal_limit"] is None
-    assert not any(trial["over_limit"] for trial in plain["trials"])
+    assert plain["refusal_limit"] is None and plain["kl_limit"] is None
+    assert not any(
+        trial["over_limit"] or trial["over_refusal_limit"] or trial["over_kl_limit"] for trial in plain["trials"]
+    )
     assert plain["startup_trials"] == 60 and plain["seed_trials"] == 0
 
     # ara prints the KL divergence first and names the baseline differently.
@@ -900,10 +1066,14 @@ def test_trial_history_endpoint_serves_running_and_finished_jobs(tmp_path: Path,
         assert response.status_code == 200
         data = response.json()
         assert set(data) == {
-            "completed", "total", "trials", "startup_trials", "seed_trials", "refusal_limit", "baseline",
+            "completed", "total", "trials", "startup_trials", "seed_trials", "refusal_limit", "kl_limit",
+            "baseline",
         }
         assert data["completed"] == 4 and len(data["trials"]) == 4
-        assert set(data["trials"][0]) == {"trial", "refusals", "denominator", "kl", "front_index", "over_limit"}
+        assert set(data["trials"][0]) == {
+            "trial", "refusals", "denominator", "kl", "front_index",
+            "over_limit", "over_refusal_limit", "over_kl_limit",
+        }
         assert data["refusal_limit"] == {"percent": 40.0, "count": 40.0}
     assert client.get(f"/api/jobs/{'e' * 12}/trial-history").status_code == 404
 
@@ -921,7 +1091,7 @@ def test_the_trial_chart_script_is_loaded_before_the_script_that_starts_it():
     static = Path(__file__).resolve().parent.parent / "app" / "static"
     page = (static / "index.html").read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="/static/([\w.-]+)\?v=([\w-]+)"', page)
-    assert [name for name, _ in scripts] == ["i18n.js", "trial-chart.js", "app.js"]
+    assert [name for name, _ in scripts] == ["i18n.js", "trial-chart.js", "ollama-models.js", "app.js"]
     # One version for all of them, or a browser keeps an old half of the pair.
     assert len({version for _, version in scripts}) == 1
     application = (static / "app.js").read_text(encoding="utf-8")
@@ -1528,31 +1698,84 @@ def test_ollama_hf_import_start_validation(tmp_path: Path):
 def test_gguf_file_name_error_screens_unusable_names():
     assert gguf_file_name_error("model-Q4_K_M.gguf") is None
     assert "gguf" in gguf_file_name_error("model.safetensors")
-    assert "路徑" in gguf_file_name_error("sub/model.gguf")
+    # Repo subfolders are fine; anything that could leave the download
+    # directory, or a hidden segment, is not.
+    assert gguf_file_name_error("sub/dir/model.gguf") is None
     assert "路徑" in gguf_file_name_error(".hidden.gguf")
-    # Ollama takes one blob; a split needs llama-gguf-split first.
-    assert "分片" in gguf_file_name_error("model-00001-of-00002.gguf")
+    assert "路徑" in gguf_file_name_error("sub/../../model.gguf")
+    assert "路徑" in gguf_file_name_error("/abs/model.gguf")
+    assert "路徑" in gguf_file_name_error("sub\\model.gguf")
+    assert "路徑" in gguf_file_name_error("sub//model.gguf")
+    # A split part is a valid name; whether it can be selected is up to the
+    # repo listing (only the first part of a complete set can).
+    assert gguf_file_name_error("model-00001-of-00002.gguf") is None
 
 
-def test_ollama_hf_import_accepts_a_repo_gguf_file(tmp_path: Path):
+def _fake_repo_api(*files: tuple[str, int]):
+    """An HfApi stand-in whose model_info lists the given (path, size) files."""
+
+    class FakeApi:
+        def model_info(self, *args, **kwargs):
+            return SimpleNamespace(
+                siblings=[SimpleNamespace(rfilename=name, size=size) for name, size in files]
+            )
+
+    return FakeApi
+
+
+def _minimal_gguf(general_type: str = "model") -> bytes:
+    """A GGUF v3 header with no tensors: enough for the import's header check."""
+
+    def string(value: str) -> bytes:
+        data = value.encode()
+        return len(data).to_bytes(8, "little") + data
+
+    pairs = [("general.architecture", "llama"), ("general.type", general_type)]
+    header = b"GGUF" + (3).to_bytes(4, "little") + (0).to_bytes(8, "little")
+    header += len(pairs).to_bytes(8, "little")
+    for key, value in pairs:
+        header += string(key) + (8).to_bytes(4, "little") + string(value)
+    return header
+
+
+def test_ollama_hf_import_accepts_a_repo_gguf_file(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "app.ollama_import.HfApi",
+        _fake_repo_api(
+            ("model-Q4_K_M.gguf", 100),
+            ("model-Q8_0-00001-of-00002.gguf", 60),
+            ("model-Q8_0-00002-of-00002.gguf", 50),
+            ("model-Q6_K-00001-of-00002.gguf", 60),
+        ),
+    )
+    def offline_client(url):
+        raise RuntimeError("offline: the started import is not under test")
+
+    monkeypatch.setattr("app.ollama_import.OllamaClient", offline_client)
     manager = OllamaImportManager(tmp_path / "outputs", tmp_path / "data")
+    start = dict(repo_id="org/model", revision="main", model_name="m:latest",
+                 base_url="http://ollama:11434", quantize=None, modelfile="FROM .")
 
-    with pytest.raises(ValueError, match="分片"):
-        manager.start_from_hf(
-            "org/model", "main", "m:latest", "http://ollama:11434", None, "FROM .",
-            gguf_file="model-00001-of-00002.gguf",
-        )
+    # Only names the server's own listing offers are accepted.
+    with pytest.raises(ValueError, match="沒有可匯入的 GGUF"):
+        manager.start_from_hf(**start, gguf_file="other-Q4_K_M.gguf")
+    with pytest.raises(ValueError, match="沒有可匯入的 GGUF"):
+        manager.start_from_hf(**start, gguf_file="model-Q8_0-00002-of-00002.gguf")
+    with pytest.raises(ValueError, match="不完整"):
+        manager.start_from_hf(**start, gguf_file="model-Q6_K-00001-of-00002.gguf")
+    # A complete split set needs llama-gguf-split to merge it.
+    monkeypatch.setattr(OllamaImportManager, "gguf_split_available", lambda self: False)
+    with pytest.raises(RuntimeError, match="llama-gguf-split"):
+        manager.start_from_hf(**start, gguf_file="model-Q8_0-00001-of-00002.gguf")
 
     # An incomplete safetensors leftover blocks the snapshot path but is
     # irrelevant here: the GGUF lands under .gguf/, not outputs/<name>.
     leftover = tmp_path / "outputs" / "org--model"
     leftover.mkdir(parents=True)
     (leftover / "junk.txt").write_text("x")
-    item = manager.start_from_hf(
-        "org/model", "main", "m:latest", "http://ollama:11434", "q4_K_M", "FROM .",
-        gguf_file="model-Q4_K_M.gguf",
-    )
+    item = manager.start_from_hf(**{**start, "quantize": "q4_K_M"}, gguf_file="model-Q4_K_M.gguf")
     assert item.gguf_file == "model-Q4_K_M.gguf"
+    assert item.gguf_parts == [{"name": "model-Q4_K_M.gguf", "size": 100, "sha256": None}]
     assert item.resolved_format == "gguf"
     # The file is already quantized; nothing to re-quantize.
     assert item.quantize is None
@@ -1566,15 +1789,14 @@ def test_ollama_hf_import_downloads_a_repo_gguf_directly(tmp_path: Path, monkeyp
         calls.update(repo_id=repo_id, filename=filename, revision=revision, token=token)
         target = Path(local_dir) / filename
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"GGUF" + b"x" * 64)
+        target.write_bytes(_minimal_gguf())
         cache = Path(local_dir) / ".cache" / "huggingface"
         cache.mkdir(parents=True)
         (cache / "download.lock").write_text("")
         return str(target)
 
-    class FakeApi:
-        def model_info(self, *args, **kwargs):
-            raise RuntimeError("offline: the size estimate is optional")
+    # The selection is resolved against the repo listing before anything runs.
+    FakeApi = _fake_repo_api(("model-Q4_K_M.gguf", len(_minimal_gguf())), ("README.md", 10))
 
     class FakeClient:
         def __init__(self, base_url):
@@ -1620,12 +1842,10 @@ def test_ollama_hf_import_keeps_the_repo_gguf_when_asked(tmp_path: Path, monkeyp
     def fake_hf_hub_download(*, repo_id, filename, revision, token, local_dir):
         target = Path(local_dir) / filename
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"GGUF" + b"x" * 64)
+        target.write_bytes(_minimal_gguf())
         return str(target)
 
-    class FakeApi:
-        def model_info(self, *args, **kwargs):
-            raise RuntimeError("offline")
+    FakeApi = _fake_repo_api(("model-Q4_K_M.gguf", len(_minimal_gguf())))
 
     class FakeClient:
         def __init__(self, base_url):

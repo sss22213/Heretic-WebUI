@@ -42,11 +42,30 @@ OLLAMA_BASE_URL=http://ollama:11434
 
 也可以在匯入頁面針對單次任務修改 API 位址。WebUI 會計算每個檔案的 SHA-256，略過 Ollama 已有的 blobs，並以串流方式傳輸大型權重；可選擇自動判斷、強制直接匯入 Safetensors，或強制轉換 GGUF。
 
+模型來源選「從 Hugging Face 下載並匯入」時，WebUI 會先取得 repo 的檔案清單，再提供兩種路徑：
+
+- **下載 Safetensors 自行轉換**：repo 根目錄要有 `model.safetensors` 或 `model.safetensors.index.json`，下載後存入 `./outputs`，之後可重複匯入不同量化。根目錄沒有的 repo 會在下載前就被拒絕，訊息會說明 repo 裡有什麼（可直接選用的現成 GGUF，或只放在子資料夾、不支援匯入的 Safetensors）。
+- **現成 GGUF**：列出 repo 內所有 `.gguf`（含子資料夾），選定的檔案不轉換、不量化，直接上傳至 Ollama。分片的 GGUF（`<名稱>-00001-of-0000N.gguf` 一組）列為一個選項並顯示總大小與分片數；匯入時會下載全部分片，用 llama.cpp 的 `llama-gguf-split --merge` 合併成單一檔再上傳。分片與合併檔會同時存在一段時間，開始前會先確認約有兩倍檔案大小的可用空間。合併先寫入 `.partial`，成功後才改名；合併成功後刪除分片，失敗時保留分片讓重試不必重新下載（SHA-256 仍與 repo 清單相符的分片才會沿用）。所有分片都從取得清單當下的那個 commit 下載，下載期間 repo 被重新上傳，也不會把兩次上傳的分片混在一起。合併檔放在 `outputs/.gguf/<org>--<repo>/.merged/<分片組>/`，與 repo 本身的檔案分開（分片組旁若有同名的單一檔 `X.gguf`，兩者互不影響），旁邊附一份記錄來源分片（路徑、大小、SHA-256）的檔案。保留的合併檔只有在這份記錄與 repo 目前列出的分片組完全相符時才會沿用；不符時（例如作者重新上傳了這組分片）會刪除並重新下載合併。清單上缺分片的組不能選。
+
+視覺 projector（`mmproj`）與 LoRA adapter 依檔名標示、排在模型之後；檔名可能判斷錯，所以仍可選取，但會顯示警告。上傳前 WebUI 會讀取 GGUF header（分片組讀第一個分片，在下載其餘分片之前），`general.type` 宣告為 adapter 或 projector（或只是分片組中單獨一片）的檔案會被拒絕並刪除已下載的檔案。瀏覽器送來的檔名只有在符合伺服器重新取得的 repo 清單時才會使用，所有路徑都限制在 `outputs/.gguf/<org>--<repo>/` 之內。下載的 GGUF 在匯入後會刪除，勾選「保留下載的 GGUF」則保留。
+
+合併需要 `llama-gguf-split`，加入這個工具之前建置的 image 沒有它：此時頁面會把分片組標示為需重建 image，伺服器也會拒絕匯入，重建 image（`docker compose up --build -d`）後即可使用。目前不支援把 repo 內的 `mmproj` 檔一併附加到匯入的模型。
+
 GGUF 產物暫存在 `outputs/.gguf/<output-name>/`。轉換先寫入 `.partial`，成功後才原子改名；服務中斷後不會沿用不完整檔案。量化完成後預設刪除大型 BF16 中間檔，也可以在頁面勾選保留，方便日後產生不同量化。轉換尖峰空間約為原始模型大小加上量化輸出大小；開始前會先檢查可用磁碟空間。
 
-Qwen3.5/3.6 VL 等多模態 output 會以純文字方式轉換：轉換器會略過視覺塔張量，產出的 Ollama 模型不支援影像輸入。若 `config.json` 宣告了多 token 預測層（`mtp_num_hidden_layers`），轉換會自動加上 `--no-mtp` — Heretic 經 Transformers 讀寫後會遺失 `mtp.*` 權重，若 GGUF 仍宣告該層將無法載入。
+Qwen3.5/3.6 VL 等多模態 output 會以純文字方式轉換：轉換器會略過視覺塔張量，產出的 Ollama 模型不支援影像輸入。若 `config.json` 宣告了多 token 預測層（`mtp_num_hidden_layers`），除非勾選「帶入原始 MTP head」（見下方），轉換會自動加上 `--no-mtp` — 經 Transformers 讀寫後存下的模型會遺失 `mtp.*` 權重，若 GGUF 仍宣告該層將無法載入。
 
-Docker image 在建置時會從 llama.cpp 編譯 `llama-quantize` 並安裝轉換器依賴。預設固定在已確認支援 `Gemma4UnifiedForConditionalGeneration`、`Qwen3_5ForConditionalGeneration` 與 `Qwen4MoeForConditionalGeneration` 的 commit `fac2b1567e5ad734819fb2d30287d7e64721255d`（tag `b13016`）。這個版本新轉出的 GGUF 需要較新的 Ollama 才載得進去：Qwen3.5 系列（含 3.6／3.8）需要 0.40.18 以上，Qwen4 需要 0.40.21 以上；Ollama 版本不足時，匯入會在開始轉換前就停下來說明（先前已轉好的 GGUF 不受影響）。Qwen4 另外需要原始 repo 的 `tokenizer-compat/` 資料夾在 output 內，合併時以 Hugging Face model ID 當基底就會一併帶入；也可用 build argument 指定其他 llama.cpp branch、tag 或 commit：
+#### 帶入原始 MTP head
+
+Qwen4 附有多 token 預測（MTP）head：31 個 `mtp.*` 張量，Ollama（0.40.21 以上）用它預先草擬幾個 token，再一次驗證。它只讓生成變快，有沒有它輸出都一樣。勾選「帶入原始 MTP head」後，轉換會保留這個 head，GGUF 會像 Ollama 官方的 `qwen4` 模型一樣多一層 `blk.N.*` 並帶有 `nextn_predict_layers`，Modelfile 也會加上 `PARAMETER draft_num_predict 4`（模型內嵌的 head 要設定這個參數 Ollama 才會草擬；你自己寫的值，包括 `0`，會照原值使用）。這個選項預設關閉，關閉時一切照舊。
+
+- **何時可用**：只限 config 宣告了 MTP 層的 `Qwen4MoeForConditionalGeneration` 模型，而且只適用由 WebUI 自行轉換的 GGUF 路徑（本地 output，或從 Hugging Face 下載的 Safetensors），現成的 repo GGUF 不適用。不適用時表單會停用這個選項並說明原因。
+- **head 從哪裡來**：模型自己的 Safetensors 若已含 `mtp.*` 張量（以「LoRA 管理 → 合併」直接改寫權重檔合併的 output 會保留它們，有附上它們的 repo 也是），就直接使用。否則從基底模型取用：WebUI 先查建出這個 output 的 LoRA 合併紀錄或匯出合併模型的 Heretic 任務紀錄，再查模型卡的 `base_model`。Hugging Face 上的基底優先讀本機快取，缺少時只下載存放 `mtp.*` 的分片（使用已儲存的 HF Token）。`mtp.*` 張量會逐位元組複製到 `outputs/.gguf/<output>/` 下轉換用暫存視圖裡的一個額外 Safetensors 檔，原始 output 永遠不會被修改。找不到基底、基底沒有 `mtp.*` 張量，或基底的架構及決定 head 形狀的 config 值與此模型不同時，匯入會在開始轉換前就停下來說明。
+- **檔案**：含 head 的 GGUF 命名為 `<output>-MTP-BF16.gguf` 與 `<output>-MTP-<量化>.gguf`，因此不會被沒勾選的匯入沿用，反之亦然；刪除 output 時一併刪除。
+- **修改過的模型**：head 是對原始模型訓練的，在 abliterate 或微調過的模型上，草擬被接受的比例可能比原始模型低，加速幅度也會小一些。
+- **確認是否生效**：模型載入時 Ollama 的伺服器日誌會出現 `adding speculative implementation 'draft-mtp'`，每次回覆後會出現 `draft acceptance = …`；若出現 `no implementations specified for speculative decoding`，代表此模型沒有啟用草擬。
+
+Docker image 在建置時會從 llama.cpp 編譯 `llama-quantize` 與 `llama-gguf-split` 並安裝轉換器依賴。預設固定在已確認支援 `Gemma4UnifiedForConditionalGeneration`、`Qwen3_5ForConditionalGeneration` 與 `Qwen4MoeForConditionalGeneration` 的 commit `fac2b1567e5ad734819fb2d30287d7e64721255d`（tag `b13016`）。這個版本新轉出的 GGUF 需要較新的 Ollama 才載得進去：Qwen3.5 系列（含 3.6／3.8）需要 0.40.18 以上，Qwen4 需要 0.40.21 以上；Ollama 版本不足時，匯入會在開始轉換前就停下來說明（先前已轉好的 GGUF 不受影響）。Qwen4 另外需要原始 repo 的 `tokenizer-compat/` 資料夾在 output 內，合併時以 Hugging Face model ID 當基底就會一併帶入；也可用 build argument 指定其他 llama.cpp branch、tag 或 commit：
 
 ```bash
 docker compose build --build-arg LLAMA_CPP_REF=master webui
@@ -62,6 +81,22 @@ Gemma 4 需要 Transformers 5。映像不會直接安裝 llama.cpp 的通用 req
 `RENDERER` 與 `PARSER` 用來指定 Ollama 內建的對話模板與回應解析器（例如 `RENDERER qwen3.5` 搭配 `PARSER qwen3.5`）。較新的架構在匯入 GGUF 時 Ollama 不會自動指派 renderer，若未使用這兩個指令（或自行撰寫 `TEMPLATE`），模型會退回預設的 `{{ .Prompt }}` 模板；使用原生 renderer 也能讓思考型模型的 `<think>` 內容被正確解析。
 
 建立任務時也可以在 WebUI 的「HF Hub Token」欄位填入 read token。若有填入，該任務會用此 Token 下載 private 或 gated 模型，並以 `0600` 權限保存到 `/data/hf_token`；因為 `/data` 對應主機的 `./data`，容器重啟或重建後仍可沿用。Token 不會出現在任務紀錄、TOML 或日誌中。再次輸入可取代已保存的 Token；留空時依序使用已保存的 Token、容器的 `HF_TOKEN`，否則匿名下載。
+
+### Ollama 上的模型
+
+「模型與 Ollama」頁面在「已儲存模型」與匯入表單之間，列出頁面上「Ollama API 位址」那台 Ollama 的全部模型（欄位留空時用伺服器預設的 `OLLAMA_BASE_URL`）：名稱、大小、參數量、量化、模型家族、修改時間，以及是否已載入（含 VRAM 用量），另外顯示 Ollama 版本、模型數與總大小。按「詳細資料」才向 Ollama 的 `/api/show` 查詢：架構、上下文長度、能力、參數、系統提示詞、模板與授權（長文字只顯示前 4,000 字元）、父模型與基底模型。清單在開啟頁面、按「重新整理」、刪除後、Ollama 匯入完成後，以及修改位址欄位時載入，不會在背景輪詢。
+
+「刪除」會先跳出確認視窗，列出模型名稱與大小，確認後呼叫 Ollama 的 `DELETE /api/delete`。模型名稱必須與當下重新取得的清單中某一筆完全相同；WebUI 任務正在建立或使用的模型會被拒絕刪除：Ollama 匯入任務正在建立的模型、GGUF（Ollama）評測正在使用的模型，以及 LoRA 匯入任務正在建立或作為基底的模型。任務以模型名稱比對（包含 Ollama 隱含的 `:latest` 與預設 namespace），不論任務使用哪個 Ollama 位址。
+
+面板對 Ollama 的每次呼叫都有整體的硬性時限，Ollama 變慢、停止或連不到都不會讓 WebUI 卡住：連線被拒、位址無法路由、主機名稱無法解析或解析卡住、伺服器接受連線卻不回應、以極慢速度無止盡地傳送資料，最晚都在時限到時結束，面板顯示「找不到 Ollama」，附上嘗試的位址、原因與「重試」按鈕。HTTP 錯誤或不是 JSON 的回應另外顯示為「Ollama 回應錯誤」。這些呼叫在面板自己的少量工作執行緒上執行（全部最多 6 個、每個位址最多 3 個），端點等待時不佔用處理請求的執行緒。卡在主機名稱解析的呼叫無法中斷，因此在它結束前，對同一位址的後續呼叫會立刻回答「連不到」；工作執行緒全忙時也會立刻回答，不會排隊等待。瀏覽器端比伺服器時限多等 4 秒，面板不會一直停在載入中。
+
+| 環境變數 | 預設（秒） | 時限對象 |
+|---|---|---|
+| `OLLAMA_MANAGER_LIST_TIMEOUT` | `5` | 模型清單（`/api/tags`、`/api/ps`、`/api/version` 合計） |
+| `OLLAMA_MANAGER_SHOW_TIMEOUT` | `8` | 單一模型的詳細資料 |
+| `OLLAMA_MANAGER_DELETE_TIMEOUT` | `30` | 刪除，包含比對名稱用的最新清單 |
+
+數值為 0.5 到 600 秒；`docker-compose.yml` 會把 `.env` 裡的設定傳進容器（見 `.env.example`），沒有設定時使用上表的預設值。若刪除要求已送達 Ollama 後才逾時，結果無法確定，面板會如實說明；重新整理清單即可確認。
 
 ## LoRA 管理
 
@@ -133,7 +168,7 @@ docker compose down
 
 若任務因模型載入或匯出錯誤而失敗，可在任務紀錄中按「重試任務」。重試會沿用同一份 config 與 checkpoint；已完成的最佳化 trials 不需重新計算。
 
-任務紀錄頁會在日誌上方畫出所選任務的 trial 圖表。資料來自日誌，任務執行中只要日誌有新內容，大約每 10 秒重畫一次。圖表依執行順序畫出每個 trial 的拒答數與 KL（對數刻度），各附上近 20 個 trial 的中位數，另有一張拒答數對 KL 的圖並標出 Pareto 前緣。最新的 trial 以圓圈標示，直線標出隨機階段（Startup trials）結束的位置。任務有設 `拒答上限（%）` 時會畫出上限，超過的 trial 變灰，圖表上方的數字會列出引導階段有幾個 trial 落在上限內。滑鼠移到 trial 上，或在圖上按方向鍵，三張圖會同時標出它並顯示數值；「顯示表格」可列出所有 trial。重新匯出的任務不跑 trial，所以沒有圖表。
+任務紀錄頁會在日誌上方畫出所選任務的 trial 圖表。資料來自日誌，任務執行中只要日誌有新內容，大約每 10 秒重畫一次。圖表依執行順序畫出每個 trial 的拒答數與 KL（對數刻度），各附上近 20 個 trial 的中位數，另有一張拒答數對 KL 的圖並標出 Pareto 前緣。最新的 trial 以圓圈標示，直線標出隨機階段（Startup trials）結束的位置。任務有設 `拒答上限（%）` 或 `KL 上限` 時會畫出上限，超過任何一個的 trial 變灰，圖表上方的數字會列出引導階段有幾個 trial 落在所有上限內。滑鼠移到 trial 上，或在圖上按方向鍵，三張圖會同時標出它並顯示數值；「顯示表格」可列出所有 trial。重新匯出的任務不跑 trial，所以沒有圖表。
 
 ## 儲存目錄
 
@@ -161,7 +196,8 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 - `同時消融開思考時的拒絕方向`：給有思考開關的模型用。這類模型直接回答與先思考時，可能沿不同的方向拒絕，只消融前者，後者仍在。開啟後會在開思考的格式下再量一次拒絕方向，每層的兩個方向用同一組權重一起消融。量測只讀提示結尾的內部狀態，不會生成思考內容：整個任務多花不到一分鐘，評分方式與最大回應 tokens 都不變。以 Qwen4-35B-A3B 實測：兩組方向的餘弦相似度平均只有 0.34；拿只消融一個方向的 400-trial 搜尋最佳權重（拒答 27/100、KL 0.069），改成每層兩個方向一起消融後是 7/100、KL 0.119。只支援一般任務（master channel）；沒有思考開關的模型不需要開啟。
 - `方向範圍`：每個 trial 可以用哪一種拒絕方向消融。`由搜尋決定` 是 Heretic 原本的行為：每個 trial 自己在「所有層共用一個方向」（`全域方向`）與「每層用自己的方向」（`每層各自的方向`）之間選。最佳化器可能在隨機取樣階段後就放棄其中一種，之後再也不拿好的權重去試；固定範圍可以讓所有 trial 都花在那一種上。實例：開啟「同時消融開思考時的拒絕方向」的 Qwen4-35B-A3B 400-trial 搜尋，放任搜尋時只試了 31 次每層方向（全在前 100 個 trial 內），最後停在拒答 14/100（KL 0.119）；而把先前搜尋到的權重改用每層各自的兩個方向，同樣的 KL 下是 7/100。只支援一般任務（master channel）。
 - `起始 trial 來源`：選一個同模型的既有任務，新的搜尋從它的結果起跑。新任務會先用自己的設定與方向範圍，評估那個任務最好的 8 個 trial（在拒答數與 KL 上都沒有被其他 trial 贏過的那些，拒答少的優先），最佳化器再從這些結果往下找，不必從隨機取樣重來。這些 trial 計入任務的 trial 數。參數會存在新任務裡，之後刪掉來源任務也不影響。只支援一般任務（master channel）。
-- `拒答上限（%）`：一個 trial 最多能拒答評測提示的多少比例，最佳化器才接受它。留空就不限制，搜尋和原本完全一樣。Heretic 的最佳化器把拒答數和 KL 看得一樣重，不知道你更在意哪一個，所以隨機階段之後，它可能把剩下的 trial 都花在 KL 很低、拒答很多的弱消融上。設了上限後，超過的 trial 對取樣器是「不合格」（Optuna 的 constraint）：它先從上限以內的 trial 學，只有當這些 trial 還不到已完成 trial 的十分之一時，才補上超出上限最少的，而且只比拒答數。所以請填「高於這個數就不必看」的水準，不要填目標：上限低到很少或沒有 trial 達得到時，搜尋只會壓低拒答數、不看 KL，直到達標的夠多為止。數值是提示數的百分比：100 題時 40 就是 40 題。它只影響取樣。任務可匯出、可重新匯出的 trial，以及自動匯出的那一個，選法和沒設上限時完全相同，超過上限的 trial 也照樣列出。上限會和 study 存在一起，重試或接續任務時沿用。只支援一般任務（master channel）。
+- `拒答上限（%）`：一個 trial 最多能拒答評測提示的多少比例，最佳化器才接受它。留空就不限制，搜尋和原本完全一樣。Heretic 的最佳化器把拒答數和 KL 看得一樣重，不知道你更在意哪一個，所以隨機階段之後，它可能把剩下的 trial 都花在 KL 很低、拒答很多的弱消融上。設了上限後，超過的 trial 對取樣器是「不合格」（Optuna 的 constraint）：它先從上限以內的 trial 學，只有當這些 trial 還不到已完成 trial 的十分之一時，才補上超出上限最少的；只設這一個上限時，比的只有拒答數。所以請填「高於這個數就不必看」的水準，不要填目標：只設這個上限、而它低到很少或沒有 trial 達得到時，搜尋只會壓低拒答數、不看 KL，直到達標的夠多為止。數值是提示數的百分比：100 題時 40 就是 40 題。它只影響取樣。任務可匯出、可重新匯出的 trial，以及自動匯出的那一個，選法和沒設上限時完全相同，超過上限的 trial 也照樣列出。上限會和 study 存在一起，重試或接續任務時沿用。只支援一般任務（master channel）。
+- `KL 上限`：一個 trial 的 KL 最高到多少，最佳化器才接受它。留空就不限制。只設 `拒答上限（%）` 時，上限以內的 trial 不論 KL 高低都算合格，搜尋可能把引導階段都花在拒答很少、KL 很高的區域：一次拒答上限 40 的 Qwen4 搜尋，409 個引導階段的 trial 中位數是 11 題拒答、KL 0.28，只有一個低於 0.2。再設 KL 上限，trial 就要同時在兩個上限以內才算合格。還沒有任何 trial 合格時，取樣器從超出最少的 trial 學：超出量是兩個上限各自超出的部分相加，拒答 1 個百分點與 KL 0.01 等值。所以兩個上限都請填「可以接受」的水準，不要填理想值：範圍畫得太緊、沒有 trial 進得去時，搜尋會停在總超出量最小的折衷點。數值就是 KL 本身，不是百分比。隨機階段（Startup trials）照常隨機取樣，上限從之後的 trial 才起作用。它和拒答上限一樣只影響取樣：可匯出的 trial 與自動匯出的那一個，選法不變；上限也和 study 存在一起。只支援一般任務（master channel）。
 - `消融權重上限`：每個 trial 能用的最大消融強度，也就是 study 裡 `max_weight` 參數的上限。權重 1 是把元件沿拒絕方向寫入的量整個拿掉，超過 1 會把超出的部分反向寫回。Heretic 內建是 1.5，表單預設 2：多個公開的 Qwen4 去拒答模型要到 1.5–2.0 才不再拒答。權重越高，用到的那幾層 KL 也越高；放寬範圍是讓最佳化器能在「少數幾層改得更強」與「多幾層改得較弱」之間選，本身不會降低 KL。在這個設定出現之前建立的任務維持 1.5，把它的設定載入表單時也會還原成 1.5。只支援一般任務（master channel）。
 - `白化方向`：改的是「拿掉多少」，不是「沿哪個方向拿」。一般消融會把元件沿拒絕方向寫入的量全部拿掉，連 harmless 提示本來就有的那部分也拿掉，KL 主要來自這裡。開啟後，每個方向多一個「讀取方向」，它避開 harmless 殘差變化最大的地方，所以 harmless 提示寫入的量比較不會被當成拒絕方向，而 harmful 提示多出來的部分仍然完整拿掉：`W − w·Vᵀ·R·W` 取代 `W − w·Vᵀ·V·W`，其中 `R·Vᵀ = I`。讀取方向來自 harmless 提示在所有 token 位置的殘差（各自縮成單位長度）的二階動差，每層各算一次；`白化收縮量` 決定它能離原方向多遠（越小越貼近 harmless 提示，很大時就接近一般消融）。需要多跑一遍 harmless 提示，計算時要（層數 + 1）× hidden size² × 12 bytes 的系統 RAM（Qwen4-35B-A3B 約 2 GB），算完留下其中三分之一。可以和開思考方向、兩種方向範圍、低 VRAM MoE 模式一起用，後者的 `expert_ablation.safetensors` 會連讀取方向一起存。兩點注意：Heretic 回報的 KL 是在同一種 harmless 提示上量的，這個設定正是照它們調出來的，所以數字會偏樂觀，收縮量越小越嚴重，請另外用跑分評測確認能力；另外搜尋要開著它重新跑，因為沒開時找到的權重拿掉的量不一樣。只支援一般任務（master channel）。
 - `Harmless 評測 dataset`／`Harmful 評測 dataset`：讓其中一邊改在另一個資料集上評分（harmless 那邊量 KL，harmful 那邊數拒答），config、split、column 都填那個資料集自己的。留空時，那一邊用上面的資料集、取評測 split 那段區間；關掉 `評測沿用上面的資料集` 則用 Heretic 內建的評測題。填了之後，那一邊就在它上面評分，不受那個開關影響；有 config 的資料集會在任務開始前下載並寫成提示檔，做法和方向資料集一樣。以 JailbreakBench 為例：dataset `JailbreakBench/JBB-Behaviors`、config `behaviors`、split `harmful`（100 題）、column `Goal`。只算文字完全相同的，這 100 題裡有 7 題也在預設的方向提示（`mlabonne/harmful_behaviors` 的 `train[:400]`）中。搜尋會朝評分用的題目最佳化，所以拿來評分的 benchmark 就不再是結果的獨立驗證，驗證請另外留一組。一般任務與 ARA 任務都能用。

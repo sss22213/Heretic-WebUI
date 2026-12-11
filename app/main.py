@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from huggingface_hub import try_to_load_from_cache
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -40,9 +40,11 @@ from .dataset_resolver import list_dataset_configs
 from .heretic_version import HereticVersionManager
 from .lora_manager import LoRAManager, adapter_supported_by_ollama, suggest_merge_base
 from .study_journal import seed_trials as read_seed_trials
+from .ollama_models import OllamaModelService
 from .ollama_import import (
     OllamaClient,
     OllamaImportManager,
+    RepoListingError,
     list_repo_gguf_files,
     ollama_model_name_error,
 )
@@ -350,6 +352,14 @@ class JobRequest(BaseModel):
     # patch the sampler learns from the trials within the limit first; the
     # trials a study offers for export are the same with or without it.
     refusal_limit: float | None = Field(default=None, ge=0.0, lt=100.0)
+    # The highest KL divergence a trial may have for the optimizer to accept it;
+    # None is no limit. A refusal limit alone accepts every trial within it,
+    # whatever its KL: one Qwen4 study with a limit of 40 spent its 409 guided
+    # trials at a median of 11 refusals of 100 and KL 0.28, one of them below
+    # 0.2. With both, a trial has to be within both; while none is, the
+    # sampler learns from the ones that exceed them by the least in total (see
+    # the managed 0011 patch), where a percent of refusals counts as 0.01 of KL.
+    kl_limit: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     # A job whose study has already found good parameters for this model. The
     # new study evaluates the best of them first (see seed_trials), so the
     # optimizer starts from what is known instead of from random trials.
@@ -396,9 +406,9 @@ class JobRequest(BaseModel):
             raise ValueError("無效的 dataset config 名稱")
         return value
 
-    @field_validator("refusal_limit", mode="before")
+    @field_validator("refusal_limit", "kl_limit", mode="before")
     @classmethod
-    def blank_refusal_limit(cls, value):
+    def blank_limit(cls, value):
         # An empty form field means "no limit".
         return None if isinstance(value, str) and not value.strip() else value
 
@@ -496,9 +506,11 @@ class JobRequest(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def check_refusal_limit(self):
-        if self.heretic_channel != "master" and self.refusal_limit is not None:
-            raise ValueError("拒答上限只支援一般任務（master channel）")
+    def check_limits(self):
+        if self.heretic_channel != "master" and (
+            self.refusal_limit is not None or self.kl_limit is not None
+        ):
+            raise ValueError("拒答上限與 KL 上限只支援一般任務（master channel）")
         return self
 
     @field_validator("seed_trials")
@@ -577,6 +589,10 @@ class OllamaImportOptions(BaseModel):
     # Also convert the vision encoder to an mmproj GGUF and attach it, so the
     # Ollama model accepts images (GGUF import path, VL models only).
     attach_projector: bool = False
+    # Convert with the model's MTP head (Qwen4's draft tensors, from its own
+    # weights or else the base model's) and switch Ollama's draft decoding on.
+    # GGUF import path only; never for a ready-made repo GGUF.
+    include_mtp: bool = False
     modelfile: str = Field(default="FROM .", max_length=65536)
 
     @field_validator("base_url")
@@ -603,8 +619,10 @@ class OllamaImportRequest(OllamaImportOptions):
 class OllamaHFImportRequest(OllamaImportOptions):
     repo_id: str = Field(min_length=3, max_length=200, pattern=r"^[\w.-]+/[\w.-]+$")
     revision: str = Field(default="main", min_length=1, max_length=200)
-    # A file name from the repo selects the ready-made GGUF import path.
-    gguf_file: str | None = Field(default=None, max_length=300)
+    # A path from the repo's GGUF listing (a split set's first part names the
+    # whole set) selects the ready-made GGUF import path; the server resolves
+    # it against a fresh listing before using it.
+    gguf_file: str | None = Field(default=None, max_length=1000)
 
 
 class LoRADownloadRequest(BaseModel):
@@ -809,8 +827,9 @@ MASTER_SCORERS = (
     ("heretic.scorers.keyword_rate.KeywordRate", "minimize"),
     ("heretic.scorers.kl_divergence.KLDivergence", "minimize"),
 )
-# The one of them a refusal limit is for.
+# The one of them a refusal limit is for, and the one a KL limit is for.
 MASTER_REFUSAL_SCORER = "heretic.scorers.keyword_rate.KeywordRate"
+MASTER_KL_SCORER = "heretic.scorers.kl_divergence.KLDivergence"
 
 
 def dataset_section(header: str, source: tuple[str, str, str]) -> list[str]:
@@ -911,10 +930,10 @@ def trial_history(log_text: str, request: dict) -> dict:
 
     That is the trials in the order they ran, each with its place on the front
     (None when it is not on it) and whether it is above the job's refusal limit,
-    then how many trials the search starts with before the sampler guides it,
-    how many of those come from another job, the limit and the unmodified
-    model's refusal count. It reads the log, so it is as current as the log of
-    a job that is still running.
+    its KL limit, or either of them, then how many trials the search starts
+    with before the sampler guides it, how many of those come from another job,
+    the limits and the unmodified model's refusal count. It reads the log, so
+    it is as current as the log of a job that is still running.
     """
     trials, total, baseline = read_trial_log(log_text)
     trial_front(trials)
@@ -922,11 +941,17 @@ def trial_history(log_text: str, request: dict) -> dict:
     # In percent of the evaluation prompts, as the job form takes it. Heretic
     # compares rates, and so does this: a trial at the limit is within it.
     percent = request.get("refusal_limit")
+    # Heretic compares the divergence it measured, the log has four decimals of
+    # it: a trial within 0.00005 of the limit can be on the other side there.
+    kl_limit = request.get("kl_limit")
     for trial in trials:
         trial.setdefault("front_index", None)
-        trial["over_limit"] = (
+        trial["over_refusal_limit"] = (
             percent is not None and trial["refusals"] / trial["denominator"] - percent / 100 > 0
         )
+        trial["over_kl_limit"] = kl_limit is not None and trial["kl"] - kl_limit > 0
+        # What the optimizer goes by: a trial has to be within every limit.
+        trial["over_limit"] = trial["over_refusal_limit"] or trial["over_kl_limit"]
     return {
         "completed": len(trials),
         "total": total,
@@ -939,6 +964,7 @@ def trial_history(log_text: str, request: dict) -> dict:
             "percent": percent,
             "count": None if not denominator else percent * denominator / 100,
         },
+        "kl_limit": kl_limit,
         "baseline": baseline,
     }
 
@@ -1141,15 +1167,21 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
     else:
         # A top-level key, so it has to come before the first table header.
         lines.append(f"modifiers = [{{ plugin = {toml_string(MASTER_MODIFIER_PLUGIN)} }}]")
-        if request.refusal_limit is not None:
-            # Top-level too. constraint_upper exists through the managed 0011
-            # patch, in the unit of the score: KeywordRate's is the share of the
-            # prompts that match a marker, from 0 to 1.
+        # constraint_upper exists through the managed 0011 patch, in the unit
+        # of the score: KeywordRate's is the share of the prompts that match a
+        # marker, from 0 to 1, and KLDivergence's is the divergence itself.
+        limits = {
+            MASTER_REFUSAL_SCORER: None if request.refusal_limit is None else request.refusal_limit / 100,
+            MASTER_KL_SCORER: request.kl_limit,
+        }
+        if any(limit is not None for limit in limits.values()):
+            # Top-level too. Only a scorer with a limit is given the key, so a
+            # job with one limit renders as it did before there were two.
             scorers = []
             for plugin, optimization in MASTER_SCORERS:
                 entry = f"plugin = {toml_string(plugin)}, optimization = {toml_string(optimization)}"
-                if plugin == MASTER_REFUSAL_SCORER:
-                    entry += f", constraint_upper = {toml_value(request.refusal_limit / 100)}"
+                if limits.get(plugin) is not None:
+                    entry += f", constraint_upper = {toml_value(limits[plugin])}"
                 scorers.append(f"{{ {entry} }}")
             lines.append(f"scorers = [{', '.join(scorers)}]")
         lines.append("")
@@ -1788,7 +1820,10 @@ def system_info():
         "hf_token_saved": hf_token_store.get() is not None,
         "ollama_base_url": OLLAMA_BASE_URL,
         "gguf_tools_available": ollama_manager.gguf_tools_available(),
+        # Split GGUF sets from a repo need llama-gguf-split to merge them.
+        "gguf_split_available": ollama_manager.gguf_split_available(),
         "lm_eval_available": lm_eval_available(),
+        "ollama_manager_timeouts": ollama_model_service.timeouts,
     }
 
 
@@ -1884,6 +1919,9 @@ def create_ollama_import(request: OllamaImportRequest):
                 request.import_format,
                 request.keep_intermediate,
                 attach_projector=request.attach_projector,
+                include_mtp=request.include_mtp,
+                # Only a base model download for the MTP head needs the token.
+                hf_token=hf_token_store.get() if request.include_mtp else None,
             )
         )
     except ValueError as exc:
@@ -1908,10 +1946,13 @@ def create_ollama_hf_import(request: OllamaHFImportRequest):
                 hf_token_store.get(),
                 request.gguf_file,
                 attach_projector=request.attach_projector,
+                include_mtp=request.include_mtp,
             )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RepoListingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -2067,6 +2108,66 @@ def list_ollama_models(base_url: str | None = Query(default=None, max_length=500
         raise HTTPException(status_code=502, detail=f"無法取得 Ollama 模型清單：{exc}") from exc
 
 
+def ollama_models_in_use() -> dict[str, str]:
+    """Ollama model names a running WebUI task is creating or reading, by name
+    alone: the task's Ollama address may be another spelling of the same server.
+
+    Reads the managers' current tasks without their locks: this runs on the
+    event loop, which must not wait for a manager writing its log.
+    """
+    names: dict[str, str] = {}
+    item = ollama_manager.current
+    if item is not None and item.status in ("queued", "running") and item.model_name:
+        names[item.model_name] = f"Ollama 匯入任務正在建立此模型（{item.model_name}）"
+    for run in list(eval_manager.runs.values()):
+        if run.status in ("queued", "running") and run.backend == "ollama" and run.model_path:
+            names[run.model_path] = f"評測任務正在使用此模型（{run.model_path}）"
+    task = lora_manager.current
+    if task is not None and task.status in ("queued", "running") and task.operation == "import":
+        if task.base_model:
+            names[task.base_model] = f"LoRA 匯入任務以此模型為基底（{task.base_model}）"
+        if task.model_name:
+            names[task.model_name] = f"LoRA 匯入任務正在建立此模型（{task.model_name}）"
+    return names
+
+
+# The model manager on the Ollama page. Its endpoints are async and await
+# their worker threads, so a slow or unreachable Ollama holds none of the
+# threads the synchronous endpoints run on (see app/ollama_models.py).
+ollama_model_service = OllamaModelService(OLLAMA_BASE_URL, in_use=ollama_models_in_use)
+
+
+@app.get("/api/ollama/manager/models")
+async def list_ollama_manager_models(base_url: str | None = Query(default=None, max_length=500)):
+    try:
+        return await ollama_model_service.list_models(base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/ollama/manager/model")
+async def show_ollama_manager_model(
+    name: str = Query(min_length=1, max_length=500),
+    base_url: str | None = Query(default=None, max_length=500),
+):
+    try:
+        return await ollama_model_service.show_model(base_url, name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/ollama/manager/model")
+async def delete_ollama_manager_model(
+    name: str = Query(min_length=1, max_length=500),
+    base_url: str | None = Query(default=None, max_length=500),
+):
+    try:
+        status_code, body = await ollama_model_service.delete_model(base_url, name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(body, status_code=status_code)
+
+
 @app.get("/api/evals/task")
 def get_eval_task():
     return eval_manager.get_task()
@@ -2110,10 +2211,30 @@ def get_repo_gguf_files(
     repo_id = repo_id.strip()
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id):
         raise HTTPException(status_code=400, detail="Hugging Face repo ID 格式應為 organization/repository")
+    # Split sets come back as one entry each (named after the first part) and
+    # projectors/adapters are labelled and listed last; see repo_gguf_entries.
     try:
         return {"files": list_repo_gguf_files(repo_id, revision.strip() or "main", hf_token_store.get())}
+    except RepoListingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - surface any hub/network error to the UI
         raise HTTPException(status_code=502, detail=f"無法取得 GGUF 檔案清單：{exc}") from exc
+
+
+@app.get("/api/hf/mtp")
+def get_repo_mtp_status(
+    repo_id: str = Query(min_length=3, max_length=200),
+    revision: str = Query(default="main", min_length=1, max_length=200),
+):
+    """Whether importing this repo's Safetensors can bring in the MTP head, for the form.
+
+    Reads the repo's config, index and model card (and its base model's
+    config and index), never weights; a hub error comes back as the reason.
+    """
+    repo_id = repo_id.strip()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id):
+        raise HTTPException(status_code=400, detail="Hugging Face repo ID 格式應為 organization/repository")
+    return ollama_manager.repo_mtp_status(repo_id, revision.strip() or "main", hf_token_store.get())
 
 
 @app.get("/api/jobs")

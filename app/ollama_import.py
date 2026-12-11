@@ -10,17 +10,20 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+import yaml
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
 
 LLAMA_CPP_DIR = Path(os.getenv("LLAMA_CPP_DIR", "/opt/llama.cpp"))
@@ -201,28 +204,480 @@ def projector_request_error(resolved_format: str, directory: Path) -> str | None
     return None
 
 
+class RepoListingError(RuntimeError):
+    """The Hugging Face repo listing could not be fetched."""
+
+
+# llama.cpp's split naming (llama_split_path): <prefix>-00001-of-00003.gguf.
+# llama-gguf-split --merge finds the other parts by this name, next to the first.
+GGUF_SPLIT_NAME = re.compile(r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})\.gguf$")
+# More parts than any real split; a name claiming more is not grouped.
+GGUF_MAX_SPLIT_PARTS = 1000
+# Name heuristics for files that are not runnable models. Only a label for the
+# dropdown: the GGUF header decides after download (gguf_header_import_error).
+GGUF_PROJECTOR_NAME = re.compile(r"mmproj|projector", re.IGNORECASE)
+GGUF_ADAPTER_NAME = re.compile(r"(?:^|[-_.\s])(?:q?lora|adapter)(?:[-_.\s]|$)", re.IGNORECASE)
+
+
 def gguf_file_name_error(name: str) -> str | None:
-    """Why a repo file name is unusable as a direct GGUF import, if it is."""
+    """Why a repo path is unusable as a ready-made GGUF, if it is.
+
+    The path comes from the repo listing (or the client) and is joined under
+    outputs/.gguf/<output>/, so every segment has to be a plain name.
+    """
     if not name.endswith(".gguf"):
         return "檔案必須是 .gguf"
-    if "/" in name or "\\" in name or name.startswith("."):
-        return "GGUF 檔名不可包含路徑"
-    # Ollama takes one blob per model, and rejoining a split needs
-    # llama-gguf-split, so point at the single-file quants instead.
-    if re.search(r"-\d{5}-of-\d{5}\.gguf$", name):
-        return "分片的 GGUF 需要先合併，請改選單一檔案的量化版本"
+    if any(ord(char) < 32 for char in name):
+        return "GGUF 路徑不可包含控制字元"
+    if name.startswith("/") or "\\" in name:
+        return "GGUF 路徑必須是 repo 內的相對路徑，不可以 / 開頭或包含反斜線"
+    if any(not segment or segment.startswith(".") for segment in name.split("/")):
+        return "GGUF 路徑的每一段都必須是一般名稱（不可為空、. 、.. 或隱藏檔）"
     return None
 
 
-def list_repo_gguf_files(repo_id: str, revision: str, token: str | None = None) -> list[dict]:
-    """The importable GGUF files in a Hugging Face repo, largest quant last."""
-    info = HfApi().model_info(repo_id, revision=revision, token=token, files_metadata=True)
-    files = [
-        {"name": sibling.rfilename, "size": sibling.size or 0}
+def gguf_kind_from_name(name: str) -> str:
+    """Guess from the file name whether a GGUF is a model, projector or adapter."""
+    base = name.rsplit("/", 1)[-1]
+    if GGUF_PROJECTOR_NAME.search(base):
+        return "projector"
+    if GGUF_ADAPTER_NAME.search(base):
+        return "adapter"
+    return "model"
+
+
+def repo_gguf_entries(files: list[dict]) -> list[dict]:
+    """Group a repo listing's GGUF files into the choices an import can offer.
+
+    files holds {"name", "size"} per repo path. A split set
+    (<prefix>-0000N-of-0000M.gguf in one folder) becomes one entry named after
+    its first part, the only part a client may select; "missing" lists the part
+    numbers the listing lacks, and such a set cannot be imported. Models come
+    first, then projectors and adapters, each ordered by folder and name.
+    """
+    entries: list[dict] = []
+    sets: dict[tuple[str, int], dict[int, dict]] = {}
+
+    def part(file: dict) -> dict:
+        # sha256 (Git LFS) is what tells two uploads of one path apart.
+        return {"name": file["name"], "size": file["size"], "sha256": file.get("sha256")}
+
+    for file in files:
+        name = file["name"]
+        if gguf_file_name_error(name):
+            continue
+        match = GGUF_SPLIT_NAME.match(name)
+        if (
+            match
+            and 1 <= int(match["index"]) <= int(match["count"]) <= GGUF_MAX_SPLIT_PARTS
+            and gguf_file_name_error(f"{match['prefix']}.gguf") is None
+        ):
+            sets.setdefault((match["prefix"], int(match["count"])), {})[int(match["index"])] = file
+            continue
+        entries.append(
+            {
+                "name": name,
+                "display_name": name,
+                "size": file["size"],
+                "parts": [part(file)],
+                "part_count": 1,
+                "missing": [],
+            }
+        )
+    for (prefix, count), found in sets.items():
+        parts = [
+            found.get(index) or {"name": f"{prefix}-{index:05d}-of-{count:05d}.gguf", "size": 0}
+            for index in range(1, count + 1)
+        ]
+        entries.append(
+            {
+                "name": parts[0]["name"],
+                "display_name": f"{prefix}.gguf",
+                "size": sum(part["size"] for part in parts),
+                "parts": [part(file) for file in parts],
+                "part_count": count,
+                "missing": [index for index in range(1, count + 1) if index not in found],
+            }
+        )
+    kind_order = {"model": 0, "projector": 1, "adapter": 2}
+    for entry in entries:
+        entry["kind"] = gguf_kind_from_name(entry["display_name"])
+        entry["directory"] = entry["display_name"].rpartition("/")[0]
+    return sorted(
+        entries,
+        key=lambda entry: (
+            kind_order[entry["kind"]],
+            entry["directory"].lower(),
+            entry["display_name"].lower(),
+        ),
+    )
+
+
+def _lfs_sha256(sibling) -> str | None:
+    lfs = getattr(sibling, "lfs", None)
+    value = getattr(lfs, "sha256", None) or (lfs.get("sha256") if isinstance(lfs, dict) else None)
+    return value if isinstance(value, str) and value else None
+
+
+def fetch_repo_listing(
+    repo_id: str, revision: str, token: str | bool | None = None
+) -> tuple[str | None, list[dict]]:
+    """A fresh listing of a Hugging Face repo: the commit revision resolved to,
+    and every file with its size and, for Git LFS files (every GGUF of any
+    size), the SHA-256 of its content."""
+    try:
+        info = HfApi().model_info(repo_id, revision=revision, token=token, files_metadata=True)
+    except Exception as exc:  # noqa: BLE001 - any hub/network error means no listing
+        raise RepoListingError(f"無法取得 Hugging Face repo 檔案清單：{exc}") from exc
+    commit = getattr(info, "sha", None)
+    return (commit if isinstance(commit, str) and commit else None), [
+        {"name": sibling.rfilename, "size": sibling.size or 0, "sha256": _lfs_sha256(sibling)}
         for sibling in info.siblings or []
-        if gguf_file_name_error(sibling.rfilename) is None
     ]
-    return sorted(files, key=lambda entry: entry["name"])
+
+
+def fetch_repo_files(repo_id: str, revision: str, token: str | bool | None = None) -> list[dict]:
+    """Every file in a Hugging Face repo with its size, from a fresh listing."""
+    return fetch_repo_listing(repo_id, revision, token)[1]
+
+
+def list_repo_gguf_files(repo_id: str, revision: str, token: str | bool | None = None) -> list[dict]:
+    """The ready-made GGUF choices in a Hugging Face repo (see repo_gguf_entries)."""
+    return repo_gguf_entries(fetch_repo_files(repo_id, revision, token))
+
+
+def resolve_repo_gguf(entries: list[dict], selection: str) -> dict:
+    """The listing entry a client's selection names, or ValueError if it is not importable."""
+    error = gguf_file_name_error(selection)
+    if error:
+        raise ValueError(error)
+    entry = next((entry for entry in entries if entry["name"] == selection), None)
+    if entry is None:
+        raise ValueError(
+            f"repo 的檔案清單裡沒有可匯入的 GGUF「{selection}」；請重新整理清單後再選"
+            "（分片的 GGUF 以第一個分片代表整組）"
+        )
+    if entry["missing"]:
+        missing = "、".join(str(index) for index in entry["missing"][:10])
+        if len(entry["missing"]) > 10:
+            missing += f" 等 {len(entry['missing'])}"
+        raise ValueError(
+            f"{entry['display_name']} 的分片不完整：repo 缺少第 {missing} 個分片"
+            f"（共 {entry['part_count']} 個），無法合併匯入"
+        )
+    return entry
+
+
+def repo_gguf_local_path(directory: Path, name: str) -> Path:
+    """Where a repo file downloads under directory; never outside it."""
+    error = gguf_file_name_error(name)
+    if error:
+        raise ValueError(error)
+    path = directory.joinpath(*name.split("/"))
+    if not path.resolve().is_relative_to(directory.resolve()):
+        raise ValueError(f"GGUF 路徑超出下載目錄：{name}")
+    return path
+
+
+# Merged split sets live under <import dir>/.merged/, one folder per set. No
+# repo file downloads there (a hidden segment is never listed), so a merge and
+# a repo's own single-file X.gguf never share a path, and two sets sharing a
+# prefix (different part counts) never share a folder.
+MERGED_GGUF_DIR_NAME = ".merged"
+
+
+def merged_gguf_path(directory: Path, first_part: str) -> Path:
+    """Where a split set's merge lives: .merged/<prefix>-of-<count>/<name>.gguf.
+
+    The file keeps the set's name without the split suffix, which is the name
+    Ollama is given.
+    """
+    match = GGUF_SPLIT_NAME.match(first_part)
+    if not match:
+        raise ValueError(f"不是分片 GGUF 的檔名：{first_part}")
+    prefix = match["prefix"]
+    error = gguf_file_name_error(f"{prefix}.gguf")
+    if error:
+        raise ValueError(error)
+    path = directory.joinpath(
+        MERGED_GGUF_DIR_NAME,
+        *f"{prefix}-of-{match['count']}".split("/"),
+        f"{prefix.rsplit('/', 1)[-1]}.gguf",
+    )
+    if not path.resolve().is_relative_to(directory.resolve()):
+        raise ValueError(f"GGUF 路徑超出下載目錄：{first_part}")
+    return path
+
+
+def merge_record_path(merged: Path) -> Path:
+    """The record next to a merged GGUF of which repo files it was merged from."""
+    return merged.with_name(merged.name + ".merge.json")
+
+
+def _part_identity(part: dict) -> dict:
+    return {"name": part["name"], "size": part["size"], "sha256": part.get("sha256")}
+
+
+def merge_record_matches(merged: Path, repo_id: str, parts: list[dict]) -> bool:
+    """Whether merged is provably the merge of these listed parts.
+
+    Its record has to name the same repo and the same parts with the same
+    sizes and SHA-256, and the file has to be the size the merge wrote. No
+    record, an unreadable one, or a part whose SHA-256 the listing does not
+    give proves nothing.
+    """
+    if not parts or not all(part.get("sha256") for part in parts) or not merged.is_file():
+        return False
+    try:
+        record = json.loads(merge_record_path(merged).read_text(encoding="utf-8"))
+        return (
+            record["repo_id"] == repo_id
+            and record["parts"] == [_part_identity(part) for part in parts]
+            and record["merged_size"] == merged.stat().st_size
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def directory_size(root: Path) -> int:
+    """Bytes in the files under root (0 if it does not exist)."""
+    total = 0
+    for path in root.rglob("*"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def settled_size(directory: Path) -> int:
+    """Bytes under a download directory, without huggingface_hub's .cache.
+
+    .cache holds the .incomplete file a failed download resumes from, which
+    the next attempt's progress should count as already done.
+    """
+    return directory_size(directory) - directory_size(directory / ".cache")
+
+
+def repo_file_present(path: Path, size: int) -> bool:
+    """Whether a repo file is already downloaded: there, and the listed size when known.
+
+    hf_hub_download only moves a file into place once it is complete.
+    """
+    actual = file_size(path) if path.is_file() else 0
+    return actual > 0 and (not size or actual == size)
+
+
+def remove_files(paths: list[Path]) -> None:
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def prune_empty_dirs(start: Path, root: Path) -> None:
+    """Remove start and its parents up to and including root while they are empty."""
+    root = root.resolve()
+    current = start.resolve()
+    while current == root or current.is_relative_to(root):
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        if current == root:
+            return
+        current = current.parent
+
+
+def safetensors_repo_error(files: list[dict]) -> str | None:
+    """Why downloading this repo as Safetensors cannot produce a model, if it cannot.
+
+    The snapshot download takes every file the ignore patterns let through, and
+    complete_safetensors_directory only looks at the repo root, so a repo whose
+    weights sit in subfolders would download in full (hundreds of GB) and then
+    fail. Say what the repo has instead, before anything is downloaded.
+    """
+    names = {file["name"] for file in files}
+    if "model.safetensors" in names or "model.safetensors.index.json" in names:
+        return None
+    findings = []
+    gguf = repo_gguf_entries(files)
+    models = [entry for entry in gguf if entry["kind"] == "model" and not entry["missing"]]
+    if models:
+        split = sum(1 for entry in models if entry["part_count"] > 1)
+        findings.append(
+            f"repo 內有 {len(models)} 個現成的模型 GGUF"
+            + (f"（其中 {split} 個是分片組，匯入時會下載後合併）" if split else "")
+            + "，請在「現成 GGUF」選單選一個直接匯入"
+        )
+    elif gguf:
+        findings.append(f"repo 內只有 {len(gguf)} 個 GGUF，但看起來都不是模型（視覺 projector、LoRA adapter 或分片不完整）")
+    folders = sorted(
+        {
+            name.split("/", 1)[0]
+            for name in names
+            if "/" in name and name.endswith((".safetensors", "model.safetensors.index.json"))
+        }
+    )
+    if folders:
+        folder_bytes = sum(
+            file["size"]
+            for file in files
+            if file["name"].split("/", 1)[0] in folders and file["name"].endswith(".safetensors")
+        )
+        findings.append(
+            "Safetensors 權重只在子資料夾 "
+            + "、".join(f"{folder}/" for folder in folders)
+            + f"（共 {format_bytes(folder_bytes)}；不支援從子資料夾匯入）"
+        )
+    elif any(name.endswith(".safetensors") for name in names):
+        findings.append("根目錄的 .safetensors 沒有 model.safetensors.index.json 可對應")
+    if any(name.endswith((".bin", ".pt", ".pth")) for name in names) and not folders:
+        findings.append("PyTorch .bin/.pt 權重不支援")
+    if not findings:
+        findings.append("repo 內找不到 Safetensors 權重或 GGUF 檔")
+    return (
+        "此 repo 根目錄沒有 model.safetensors 或 model.safetensors.index.json，"
+        "無法下載 Safetensors 自行轉換，已在下載前停止。" + "；".join(findings) + "。"
+    )
+
+
+# GGUF metadata value types (ggml/include/gguf.h): fixed-size scalars by
+# struct format, then string (8) and array (9).
+_GGUF_SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+_GGUF_STRING = 8
+_GGUF_ARRAY = 9
+# Keys read_gguf_metadata returns unless told otherwise: what the import
+# needs to decide whether a file is a runnable model.
+GGUF_IDENTITY_KEYS = frozenset(
+    {"general.type", "general.architecture", "adapter.type", "split.count"}
+)
+# The metadata of a real model (tokenizer arrays included) is a few tens of MB;
+# a header that runs on past this is not one the import can use.
+GGUF_METADATA_LIMIT = 256 * 1024**2
+
+
+def read_gguf_metadata(
+    path: Path, keys: frozenset[str] = GGUF_IDENTITY_KEYS, limit: int = GGUF_METADATA_LIMIT
+) -> dict:
+    """The values of keys in a GGUF's metadata, reading only the header.
+
+    Walks the key/value section and seeks past values it does not need (the
+    tokenizer arrays), so a multi-GB file costs a few MB of reads at most.
+    Raises ValueError for anything that is not a readable little-endian GGUF v2/v3.
+    """
+    result: dict = {}
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+
+        def read(count: int) -> bytes:
+            data = handle.read(count)
+            if len(data) != count:
+                raise ValueError("GGUF header 不完整（檔案被截斷）")
+            return data
+
+        def unpack(fmt: str):
+            return struct.unpack("<" + fmt, read(struct.calcsize(fmt)))[0]
+
+        def skip(count: int) -> None:
+            if count < 0 or handle.tell() + count > min(size, limit):
+                raise ValueError("GGUF metadata 超出檔案或讀取上限")
+            handle.seek(count, os.SEEK_CUR)
+
+        def read_string(keep: bool) -> str | None:
+            length = unpack("Q")
+            if not keep or length > 64 * 1024:
+                skip(length)
+                return None
+            return read(length).decode("utf-8", errors="replace")
+
+        def read_value(value_type: int, keep: bool, depth: int = 0):
+            if value_type in _GGUF_SCALARS:
+                fmt = _GGUF_SCALARS[value_type]
+                if keep:
+                    return unpack(fmt)
+                skip(struct.calcsize(fmt))
+                return None
+            if value_type == _GGUF_STRING:
+                return read_string(keep)
+            if value_type == _GGUF_ARRAY and depth < 4:
+                element_type = unpack("I")
+                count = unpack("Q")
+                if element_type in _GGUF_SCALARS:
+                    skip(count * struct.calcsize(_GGUF_SCALARS[element_type]))
+                    return None
+                for _ in range(count):
+                    read_value(element_type, False, depth + 1)
+                    if handle.tell() > limit:
+                        raise ValueError("GGUF metadata 超出讀取上限")
+                return None
+            raise ValueError(f"GGUF metadata 含未知的值型別 {value_type}")
+
+        if read(4) != b"GGUF":
+            raise ValueError("不是 GGUF 檔（開頭不是 GGUF magic）")
+        version = unpack("I")
+        if version not in (2, 3):
+            raise ValueError(f"不支援的 GGUF 版本 {version}（只支援 little-endian v2/v3）")
+        unpack("Q")  # tensor count
+        kv_count = unpack("Q")
+        for _ in range(kv_count):
+            key = read_string(True) or ""
+            value_type = unpack("I")
+            value = read_value(value_type, key in keys)
+            if key in keys:
+                result[key] = value
+            if handle.tell() > limit:
+                raise ValueError("GGUF metadata 超出讀取上限")
+    return result
+
+
+def gguf_header_import_error(metadata: dict, expected_parts: int = 1) -> str | None:
+    """Why a GGUF with this metadata cannot be imported as an Ollama model, if it cannot.
+
+    general.type is what llama.cpp's writers set ("model", "adapter",
+    "mmproj", "imatrix"); projectors predating that key still say
+    general.architecture = "clip", adapters adapter.type.
+    """
+    kind = metadata.get("general.type")
+    if kind == "adapter" or metadata.get("adapter.type"):
+        return (
+            "這個 GGUF 的 header 宣告自己是 adapter（general.type = adapter），"
+            "是 LoRA 等需要搭配基底模型的檔案，不是可以單獨執行的模型，已拒絕匯入。"
+            "請改選模型檔；要套用 adapter 請用「LoRA 管理」。"
+        )
+    if kind == "mmproj" or metadata.get("general.architecture") == "clip":
+        return (
+            "這個 GGUF 的 header 宣告自己是視覺 projector（mmproj），"
+            "不是可以單獨執行的模型，已拒絕匯入。請改選模型檔。"
+        )
+    if isinstance(kind, str) and kind and kind != "model":
+        return f"這個 GGUF 的 header 宣告 general.type = {kind}，不是模型，已拒絕匯入。"
+    count = metadata.get("split.count")
+    if isinstance(count, int) and count > 1 and count != expected_parts:
+        if expected_parts == 1:
+            return (
+                f"這個 GGUF 是 {count} 個分片中的一個（split.count = {count}），"
+                "單獨一片無法載入；請改選整組分片或單一檔案的版本。"
+            )
+        return (
+            f"分片數不符：檔名顯示共 {expected_parts} 個分片，header 的 split.count 卻是 {count}，"
+            "無法合併。"
+        )
+    return None
 
 
 def model_has_vision(directory: Path) -> bool:
@@ -240,21 +695,315 @@ def projector_artifact_path(root: Path, output_name: str) -> Path:
     return root / GGUF_OUTPUT_DIR_NAME / output_name / f"{output_name}-mmproj-F16.gguf"
 
 
-def conversion_extra_args(source: Path) -> list[str]:
+def conversion_extra_args(source: Path, include_mtp: bool = False) -> list[str]:
     try:
         config = json.loads((source / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     text_config = config.get("text_config") or {}
     mtp_layers = text_config.get("mtp_num_hidden_layers", config.get("mtp_num_hidden_layers", 0))
-    if isinstance(mtp_layers, int) and mtp_layers > 0:
-        # Heretic's transformers round-trip drops the mtp.* head tensors while
-        # config.json keeps advertising them; converting with MTP then yields a
-        # GGUF whose block_count/nextn metadata reference tensors that do not
-        # exist ("missing tensor 'blk.N.attn_norm.weight'"). Ollama cannot use
-        # the MTP head for speculative decoding anyway, so always exclude it.
+    if isinstance(mtp_layers, int) and mtp_layers > 0 and not include_mtp:
+        # A model saved through Transformers has lost the mtp.* head tensors
+        # (Qwen4's class ignores mtp.* on load) while config.json keeps
+        # advertising them; converting with MTP then yields a GGUF whose
+        # block_count/nextn metadata reference tensors that do not exist
+        # ("missing tensor 'blk.N.attn_norm.weight'"). So the head is left out
+        # unless the import asks for it (include_mtp): then _ensure_gguf has
+        # made sure the conversion source holds every mtp.* tensor, and Ollama
+        # (0.40.21+ for Qwen4) drafts with it once the Modelfile sets
+        # draft_num_predict.
         return ["--no-mtp"]
     return []
+
+
+# Multi-token prediction (MTP): Qwen4 ships a draft head as mtp.* tensors,
+# which Ollama uses for speculative decoding. It changes how fast tokens come
+# out, never which tokens. Only Qwen4's layout has been checked against
+# Ollama's own qwen4 models, so the option is offered for it alone.
+MTP_ARCHITECTURES = frozenset({"Qwen4MoeForConditionalGeneration"})
+# The Modelfile parameter that switches drafting on. Ollama's Modelfile
+# reference: "embedded MTP tensors require setting this parameter"; its own
+# qwen4 models carry 4.
+MTP_DRAFT_PARAMETER = "draft_num_predict"
+MTP_DRAFT_TOKENS = 4
+# The file a head carried over from the base model is written to, in the
+# conversion's staging view only. llama.cpp reads the files the index names,
+# or without an index every "model*.safetensors".
+MTP_WEIGHT_FILE = "model-mtp.safetensors"
+SAFETENSORS_INDEX = "model.safetensors.index.json"
+# How many "this output was made from that output" steps to follow looking
+# for a base that still has its head.
+MTP_BASE_DEPTH = 4
+# Config values the mtp.* tensor shapes depend on (plus what makes the head
+# belong to the same model). A base that differs in any of them has a head
+# that does not fit the source.
+MTP_SHAPE_KEYS = (
+    "hidden_size", "vocab_size", "num_hidden_layers", "mtp_num_hidden_layers", "mtp",
+    "mtp_use_dedicated_embeddings", "num_attention_heads", "num_key_value_heads", "head_dim",
+    "num_experts", "moe_intermediate_size", "shared_expert_intermediate_size",
+    "hc_count", "hc_lowrank", "indexer_n_heads", "indexer_head_dim", "quantization_config",
+)
+SAFETENSORS_HEADER_LIMIT = 100 * 1024**2
+HF_REPO_ID = re.compile(r"[\w.-]+/[\w.-]+")
+MTP_FORMAT_ERROR = (
+    "帶入 MTP head 只適用 GGUF 匯入路徑（由 WebUI 內建的 llama.cpp 轉換）；"
+    "Safetensors 路徑是交給 Ollama 自行轉換，無法另外帶入"
+)
+
+
+class MtpUnavailable(ValueError):
+    """The MTP head cannot be brought into this import; code says why, for the UI."""
+
+    def __init__(self, message: str, code: str = "base") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class MtpTensor:
+    name: str
+    path: Path
+    dtype: str
+    shape: list[int]
+    # Where the tensor's bytes start in path, and how many there are.
+    offset: int
+    size: int
+
+
+@dataclass
+class MtpPlan:
+    # "source": the model's own weights hold the head; "base": it is copied
+    # from the base model into the conversion's staging view.
+    origin: str
+    base: str | None = None
+    found_by: str | None = None
+    tensors: list[MtpTensor] = field(default_factory=list)
+    # The base's files are not all on this machine yet: they are fetched when
+    # the import runs, so what is known so far was checked from what is.
+    pending: bool = False
+
+    @property
+    def size(self) -> int:
+        return sum(tensor.size for tensor in self.tensors)
+
+
+def read_model_config(directory: Path) -> dict:
+    try:
+        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def _flat_config(config: dict) -> dict:
+    text_config = config.get("text_config")
+    return {**config, **text_config} if isinstance(text_config, dict) else dict(config)
+
+
+def mtp_scope_error(config: dict) -> str | None:
+    """Why the MTP option does not apply to a model with this config.json, if it does not."""
+    architectures = [value for value in config.get("architectures") or [] if isinstance(value, str)]
+    if not MTP_ARCHITECTURES.intersection(architectures):
+        return (
+            f"帶入 MTP head 只支援 {'、'.join(sorted(MTP_ARCHITECTURES))}，"
+            f"此模型是 {'、'.join(architectures) or '未知架構'}"
+        )
+    layers = _flat_config(config).get("mtp_num_hidden_layers", 0)
+    if not isinstance(layers, int) or layers <= 0:
+        return "此模型的 config.json 沒有宣告 MTP 層（mtp_num_hidden_layers），沒有 MTP head 可帶入"
+    return None
+
+
+def mtp_config_mismatch(source: dict, base: dict) -> list[str]:
+    """The config values that differ between a source and the base its head would come from."""
+    flat_source, flat_base = _flat_config(source), _flat_config(base)
+    keys = ["architectures", *MTP_SHAPE_KEYS]
+    return [key for key in keys if flat_source.get(key) != flat_base.get(key)]
+
+
+def is_mtp_tensor_name(name: str) -> bool:
+    # The names llama.cpp's Qwen converters treat as the head: language_model.
+    # and a leading model. are dropped before they look for mtp.
+    name = name.replace("language_model.", "")
+    return name.removeprefix("model.").startswith("mtp.")
+
+
+def read_safetensors_header(path: Path) -> tuple[int, dict]:
+    """Where the data of a Safetensors file starts, and its tensor entries."""
+    with path.open("rb") as handle:
+        raw = handle.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"{path.name} 不是完整的 Safetensors 檔")
+        length = int.from_bytes(raw, "little")
+        if length > SAFETENSORS_HEADER_LIMIT:
+            raise ValueError(f"{path.name} 的 Safetensors header 超過讀取上限")
+        data = handle.read(length)
+    if len(data) != length:
+        raise ValueError(f"{path.name} 的 Safetensors header 不完整")
+    header = json.loads(data)
+    if not isinstance(header, dict):
+        raise ValueError(f"{path.name} 的 Safetensors header 格式錯誤")
+    header.pop("__metadata__", None)
+    return 8 + length, header
+
+
+def _mtp_tensors_in(path: Path, names: set[str] | None = None) -> list[MtpTensor]:
+    start, header = read_safetensors_header(path)
+    tensors = []
+    for name, entry in header.items():
+        if name in names if names is not None else is_mtp_tensor_name(name):
+            begin, end = entry["data_offsets"]
+            tensors.append(
+                MtpTensor(name, path, entry["dtype"], list(entry["shape"]), start + begin, end - begin)
+            )
+    return tensors
+
+
+def directory_mtp_tensors(directory: Path) -> list[MtpTensor]:
+    """The mtp.* tensors a Safetensors model directory holds, read from the headers.
+
+    With an index only the files it maps mtp.* names to are opened: llama.cpp
+    reads no file the index does not name, and stops on a name the files lack.
+    """
+    try:
+        index_path = directory / SAFETENSORS_INDEX
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+            files = sorted({weight_map[name] for name in weight_map if is_mtp_tensor_name(name)})
+        else:
+            files = ["model.safetensors"] if (directory / "model.safetensors").is_file() else []
+        tensors = []
+        for name in files:
+            if not isinstance(name, str) or Path(name).name != name:
+                raise ValueError(f"index 內的檔名無效：{name!r}")
+            tensors.extend(_mtp_tensors_in(directory / name))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise MtpUnavailable(f"無法讀取 {directory.name} 的權重 header：{exc}") from exc
+    return sorted(tensors, key=lambda tensor: tensor.name)
+
+
+def model_card_base(readme: Path) -> str | None:
+    """The Hugging Face model ID a model card's front matter names as base_model, if one."""
+    try:
+        # Only the front matter is read: it ends long before 64 KiB.
+        with readme.open("rb") as handle:
+            text = handle.read(64 * 1024).decode("utf-8", errors="replace")
+        match = re.match(r"---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.DOTALL)
+        metadata = yaml.safe_load(match.group(1)) if match else None
+    except (OSError, yaml.YAMLError):  # no card, or a broken one: no base named
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("base_model")
+    if isinstance(value, list):
+        value = value[0] if len(value) == 1 else None
+    # Only Hub IDs: a card is someone else's text, so no local paths from it.
+    if isinstance(value, str) and HF_REPO_ID.fullmatch(value.strip()):
+        return value.strip()
+    return None
+
+
+def recorded_merge_base(data_dir: Path, output_name: str) -> tuple[str, str] | None:
+    """The model a WebUI merge built output_name from, and which record says so.
+
+    A LoRA merge records its base (an output name, a /models path or a Hub
+    ID); a Heretic job exporting a merged model records the model it loaded.
+    Output names can be reused after a delete, so the newest record wins.
+    """
+    found: list[tuple[str, str, str]] = []
+
+    def records(pattern: str):
+        for path in data_dir.glob(pattern):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("status") == "completed":
+                yield record
+
+    for record in records("lora_tasks/*/task.json"):
+        base = record.get("base_model")
+        if record.get("operation") == "merge" and record.get("output_name") == output_name and isinstance(base, str):
+            found.append((str(record.get("finished_at") or ""), base, "LoRA 合併紀錄"))
+    for record in records("jobs/*/job.json"):
+        request = record.get("request") if isinstance(record.get("request"), dict) else {}
+        model = request.get("model")
+        if (
+            Path(str(record.get("output_directory") or "")).name == output_name
+            and request.get("export_strategy", "merge") == "merge"
+            and isinstance(model, str)
+        ):
+            found.append((str(record.get("finished_at") or ""), model, "Heretic 任務紀錄"))
+    if not found:
+        return None
+    _, base, source = max(found)
+    return base, source
+
+
+def mtp_base_location(reference: str, output_dir: Path) -> tuple[str, Path | str] | None:
+    """Where a recorded base model is: ("local", directory) or ("hf", repo ID)."""
+    reference = reference.strip()
+    if not reference:
+        return None
+    if reference.startswith("/"):
+        path = Path(reference)
+        # Records written in the container say /outputs/<name>.
+        return "local", (output_dir / path.name) if path.parent == Path("/outputs") else path
+    for prefix in ("./outputs/", "outputs/"):
+        rest = reference[len(prefix):]
+        if reference.startswith(prefix) and rest and "/" not in rest:
+            return "local", output_dir / rest
+    if "/" not in reference:
+        return "local", output_dir / reference
+    if HF_REPO_ID.fullmatch(reference):
+        return "hf", reference
+    return None
+
+
+def write_mtp_safetensors(tensors: list[MtpTensor], target: Path) -> int:
+    """Write tensors (names, dtypes, shapes and bytes unchanged) into one Safetensors file.
+
+    Returns the file's size. The bytes are copied in file order, so a base
+    on a hard disk is read front to back.
+    """
+    ordered = sorted(tensors, key=lambda tensor: (str(tensor.path), tensor.offset))
+    header: dict = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    for tensor in ordered:
+        header[tensor.name] = {
+            "dtype": tensor.dtype,
+            "shape": tensor.shape,
+            "data_offsets": [offset, offset + tensor.size],
+        }
+        offset += tensor.size
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    encoded += b" " * (-len(encoded) % 8)
+    with target.open("wb") as output:
+        output.write(len(encoded).to_bytes(8, "little"))
+        output.write(encoded)
+        for tensor in ordered:
+            with tensor.path.open("rb") as source:
+                source.seek(tensor.offset)
+                remaining = tensor.size
+                while remaining:
+                    chunk = source.read(min(remaining, 16 * 1024 * 1024))
+                    if not chunk:
+                        raise RuntimeError(f"{tensor.path.name} 在 {tensor.name} 的資料處提早結束")
+                    output.write(chunk)
+                    remaining -= len(chunk)
+    return 8 + len(encoded) + offset
+
+
+def mtp_modelfile_options(modelfile: str, include_mtp: bool) -> dict:
+    """The /api/create fields of a Modelfile, with drafting switched on for an MTP import.
+
+    A draft_num_predict the user wrote (0 included, which turns drafting off)
+    is kept as written.
+    """
+    options = parse_modelfile(modelfile)
+    if include_mtp:
+        options.setdefault("parameters", {}).setdefault(MTP_DRAFT_PARAMETER, MTP_DRAFT_TOKENS)
+    return options
 
 
 def llama_cpp_tools(llama_cpp_dir: Path | None = None) -> tuple[Path, Path]:
@@ -269,11 +1018,27 @@ def llama_cpp_tools(llama_cpp_dir: Path | None = None) -> tuple[Path, Path]:
     return converter, quantizer
 
 
-def gguf_artifact_paths(root: Path, output_name: str, quantize: str | None) -> tuple[Path, Path]:
+def llama_gguf_split_tool(llama_cpp_dir: Path | None = None) -> Path:
+    """llama.cpp's llama-gguf-split, which joins a split GGUF set into one file."""
+    llama_cpp_dir = llama_cpp_dir or LLAMA_CPP_DIR
+    candidates = (
+        llama_cpp_dir / "build" / "bin" / "llama-gguf-split",
+        llama_cpp_dir / "build" / "bin" / "Release" / "llama-gguf-split",
+        Path("/usr/local/bin/llama-gguf-split"),
+    )
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+def gguf_artifact_paths(
+    root: Path, output_name: str, quantize: str | None, include_mtp: bool = False
+) -> tuple[Path, Path]:
     directory = root / GGUF_OUTPUT_DIR_NAME / output_name
-    bf16 = directory / f"{output_name}-BF16.gguf"
+    # A GGUF with the MTP head has its own names, so an import never reuses
+    # (or overwrites) a conversion made with the other setting.
+    stem = f"{output_name}-MTP" if include_mtp else output_name
+    bf16 = directory / f"{stem}-BF16.gguf"
     if quantize:
-        final = directory / f"{output_name}-{quantize.upper()}.gguf"
+        final = directory / f"{stem}-{quantize.upper()}.gguf"
     else:
         final = bf16
     return bf16, final
@@ -429,7 +1194,16 @@ class OllamaImport:
     repo_id: str | None = None
     revision: str | None = None
     gguf_file: str | None = None
+    # The repo files behind gguf_file as the server's listing resolved them
+    # ({"name", "size"} each); more than one is a split set to merge.
+    gguf_parts: list[dict] = field(default_factory=list)
+    # The commit that listing resolved revision to: every part downloads from
+    # it, so a repo re-uploaded meanwhile cannot mix two uploads in one set.
+    gguf_commit: str | None = None
     attach_projector: bool = False
+    # Convert with the MTP head (Qwen4's draft tensors) and switch Ollama's
+    # draft decoding on; records from before the option load as False.
+    include_mtp: bool = False
 
 
 class OllamaClient:
@@ -552,6 +1326,9 @@ class OllamaImportManager:
 
     def __init__(self, output_dir: Path, data_dir: Path) -> None:
         self.output_dir = output_dir
+        # Where the job and LoRA-merge records live, which say what a merged
+        # output was built from (recorded_merge_base).
+        self.records_dir = data_dir
         self.data_dir = data_dir / "ollama_imports"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -607,6 +1384,7 @@ class OllamaImportManager:
                             "auto", model_architectures(directory)
                         ),
                         "has_vision": model_has_vision(directory),
+                        "mtp": self.mtp_status(directory, directory.name),
                     }
                 )
         return results
@@ -626,6 +1404,29 @@ class OllamaImportManager:
             # llama-quantize has no --help flag: it prints usage and exits 1.
             # Both 0 and 1 prove the binary executes; loader/arch failures
             # surface as OSError or exit codes >= 126.
+            return result.returncode in (0, 1)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def gguf_split_available(self) -> bool:
+        """Whether llama-gguf-split runs here, so split GGUF sets can be merged.
+
+        Images built before the tool was added lack it; the UI marks split
+        sets as needing a rebuild and start_from_hf refuses them.
+        """
+        tool = llama_gguf_split_tool()
+        if not tool.is_file() or not os.access(tool, os.X_OK):
+            return False
+        try:
+            result = subprocess.run(
+                [str(tool), "--help"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            # --help prints usage and exits 0 (no arguments exits 1); as with
+            # llama-quantize, codes >= 126 or OSError mean it cannot run.
             return result.returncode in (0, 1)
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -670,6 +1471,8 @@ class OllamaImportManager:
         import_format: str = "auto",
         keep_intermediate: bool = False,
         attach_projector: bool = False,
+        include_mtp: bool = False,
+        hf_token: str | None = None,
     ) -> OllamaImport:
         with self.lock:
             if self.current and self.current.status in ("queued", "running"):
@@ -684,6 +1487,14 @@ class OllamaImportManager:
                 error = projector_request_error(resolved_format, directory)
                 if error:
                     raise ValueError(error)
+            if include_mtp:
+                if resolved_format != "gguf":
+                    raise ValueError(MTP_FORMAT_ERROR)
+                # Everything that can be told from this machine alone, before
+                # anything starts: the architecture, where the head comes from,
+                # and that the base fits. A base still to be downloaded is
+                # checked again, fully, before the conversion.
+                self.mtp_plan(directory, output_name)
             item = OllamaImport(
                 id=uuid.uuid4().hex[:12],
                 status="queued",
@@ -702,10 +1513,13 @@ class OllamaImportManager:
                 resolved_format=resolved_format,
                 keep_intermediate=keep_intermediate,
                 attach_projector=attach_projector,
+                include_mtp=include_mtp,
             )
             self.current = item
             self._persist(item)
-            threading.Thread(target=self._run, args=(item.id,), daemon=True).start()
+            # The token only reaches a base model download for the MTP head.
+            args = (item.id, hf_token) if include_mtp else (item.id,)
+            threading.Thread(target=self._run, args=args, daemon=True).start()
             return item
 
     def start_from_hf(
@@ -721,6 +1535,7 @@ class OllamaImportManager:
         hf_token: str | None = None,
         gguf_file: str | None = None,
         attach_projector: bool = False,
+        include_mtp: bool = False,
     ) -> OllamaImport:
         repo_id = repo_id.strip()
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo_id):
@@ -736,6 +1551,13 @@ class OllamaImportManager:
                     "現成 GGUF 沒有可轉換的視覺權重，無法附加 projector；"
                     "請改下載 Safetensors 自行轉換，或選一個 repo 內的 mmproj 檔另行匯入"
                 )
+            if include_mtp:
+                raise ValueError(
+                    "現成 GGUF 已經轉換完成，無法另外帶入 MTP head；"
+                    "請改下載 Safetensors 自行轉換"
+                )
+        if include_mtp and import_format == "safetensors":
+            raise ValueError(MTP_FORMAT_ERROR)
         with self.lock:
             if self.current and self.current.status in ("queued", "running"):
                 raise RuntimeError("已有 Ollama 匯入任務正在執行")
@@ -749,6 +1571,34 @@ class OllamaImportManager:
                 raise RuntimeError(
                     f"outputs/{output_name} 已存在但不完整，請先在模型清單刪除它再重新下載"
                 )
+        # Checked against a fresh listing, outside the lock (it is a network
+        # call): the client's file name only picks an entry the server found
+        # itself, and a Safetensors download that cannot work stops here.
+        parts: list[dict] = []
+        commit: str | None = None
+        if gguf_file is not None:
+            commit, files = fetch_repo_listing(repo_id, revision, hf_token)
+            entry = resolve_repo_gguf(repo_gguf_entries(files), gguf_file)
+            parts = entry["parts"]
+            if len(parts) > 1 and not self.gguf_split_available():
+                raise RuntimeError(
+                    f"{entry['display_name']} 分成 {len(parts)} 個分片，要用 llama-gguf-split 合併後才能匯入，"
+                    "但目前的 WebUI image 沒有可執行的 llama-gguf-split。"
+                    "請重建 image（docker compose up --build -d）後再匯入，或改選單一檔案的 GGUF。"
+                )
+        elif not complete_safetensors_directory(directory):
+            error = safetensors_repo_error(fetch_repo_files(repo_id, revision, hf_token))
+            if error:
+                raise ValueError(error)
+        if include_mtp:
+            # Before the download: from the repo's config, index and model
+            # card (or the earlier download's files), never its weights.
+            status = self.repo_mtp_status(repo_id, revision, hf_token)
+            if not status["available"]:
+                raise ValueError(status["detail"])
+        with self.lock:
+            if self.current and self.current.status in ("queued", "running"):
+                raise RuntimeError("已有 Ollama 匯入任務正在執行")
             item = OllamaImport(
                 id=uuid.uuid4().hex[:12],
                 status="queued",
@@ -765,12 +1615,325 @@ class OllamaImportManager:
                 repo_id=repo_id,
                 revision=revision,
                 gguf_file=gguf_file,
+                gguf_parts=parts,
+                gguf_commit=commit,
                 attach_projector=attach_projector,
+                include_mtp=include_mtp,
             )
             self.current = item
             self._persist(item)
             threading.Thread(target=self._run, args=(item.id, hf_token), daemon=True).start()
             return item
+
+    def _mtp_references(self, output_name: str, directory: Path) -> list[tuple[str, str]]:
+        """Where an output's base model may be, most reliable first, with where each came from.
+
+        The WebUI's own record of the merge that built the output says exactly
+        which model it loaded; a model card's base_model is the publisher's
+        word for it, so it only comes after.
+        """
+        references = []
+        recorded = recorded_merge_base(self.records_dir, output_name)
+        if recorded:
+            references.append(recorded)
+        card = model_card_base(directory / "README.md")
+        if card and all(card != reference for reference, _ in references):
+            references.append((card, "模型卡（README.md）的 base_model"))
+        return references
+
+    def mtp_plan(
+        self,
+        directory: Path,
+        output_name: str,
+        *,
+        hf_token: str | None = None,
+        fetch: str = "none",
+        item: OllamaImport | None = None,
+    ) -> MtpPlan:
+        """Where the MTP head of an import of directory comes from; MtpUnavailable says why none can.
+
+        fetch "none" looks at this machine only: a Hub base whose files are
+        not cached comes back pending. "metadata" fetches a Hub base's config
+        and index; "weights" (with an item to report to) also downloads the
+        base shards that hold mtp.*, and only those.
+        """
+        config = read_model_config(directory)
+        error = mtp_scope_error(config)
+        if error:
+            raise MtpUnavailable(error, "architecture")
+        own = directory_mtp_tensors(directory)
+        if own:
+            return MtpPlan("source", tensors=own)
+        references = self._mtp_references(output_name, directory)
+        if not references:
+            raise MtpUnavailable(
+                f"{directory.name} 的權重沒有 mtp.* 張量，也找不到它的基底模型"
+                "（沒有 WebUI 的合併或任務紀錄，模型卡也沒有 base_model）",
+                "no_base",
+            )
+        problems = []
+        for reference, found_by in references:
+            try:
+                return self._mtp_from_reference(
+                    reference, found_by, config, hf_token, fetch, item, 0, {output_name}
+                )
+            except MtpUnavailable as exc:
+                problems.append(f"{found_by}指向的 {reference}：{exc}")
+        raise MtpUnavailable(
+            f"{directory.name} 的權重沒有 mtp.* 張量，基底模型也無法提供：" + "；".join(problems)
+        )
+
+    def _mtp_from_reference(
+        self,
+        reference: str,
+        found_by: str,
+        config: dict,
+        hf_token: str | None,
+        fetch: str,
+        item: OllamaImport | None,
+        depth: int,
+        seen: set[str],
+    ) -> MtpPlan:
+        location = mtp_base_location(reference, self.output_dir)
+        if location is None:
+            raise MtpUnavailable("無法辨識的模型位置")
+        kind, value = location
+        if kind == "hf":
+            return self._hub_mtp_plan(str(value), found_by, config, hf_token, fetch, item)
+        base = Path(value)
+        if not complete_safetensors_directory(base):
+            raise MtpUnavailable("找不到這個模型，或它的 Safetensors 權重不完整")
+        mismatch = mtp_config_mismatch(config, read_model_config(base))
+        if mismatch:
+            raise MtpUnavailable(f"與此模型的 config 不符（{'、'.join(mismatch)}），它的 MTP head 不適用")
+        in_outputs = base.resolve().parent == self.output_dir.resolve()
+        label = f"outputs/{base.name}" if in_outputs else str(base)
+        tensors = directory_mtp_tensors(base)
+        if tensors:
+            return MtpPlan("base", base=label, found_by=found_by, tensors=tensors)
+        # An output that lost its head as well: follow what it was made from.
+        problems = []
+        if in_outputs and depth < MTP_BASE_DEPTH and base.name not in seen:
+            for next_reference, next_found_by in self._mtp_references(base.name, base):
+                try:
+                    return self._mtp_from_reference(
+                        next_reference, f"{found_by} → {label} 的{next_found_by}", config,
+                        hf_token, fetch, item, depth + 1, seen | {base.name},
+                    )
+                except MtpUnavailable as exc:
+                    problems.append(f"{next_reference}：{exc}")
+        raise MtpUnavailable(
+            "這個模型的權重同樣沒有 mtp.* 張量" + (f"（再往上找：{'；'.join(problems)}）" if problems else "")
+        )
+
+    def _hub_file(
+        self, repo_id: str, filename: str, revision: str | None, hf_token: str | None, fetch: bool,
+        code: str = "base",
+    ) -> Path | None:
+        """A Hub file from the huggingface_hub cache, fetched when allowed; None if neither."""
+        try:
+            return Path(
+                hf_hub_download(repo_id, filename, revision=revision, token=hf_token, local_files_only=True)
+            )
+        except Exception:  # noqa: BLE001 - not cached (or no cache at all)
+            if not fetch:
+                return None
+        try:
+            return Path(hf_hub_download(repo_id, filename, revision=revision, token=hf_token))
+        except Exception as exc:  # noqa: BLE001 - any hub/network error
+            raise MtpUnavailable(f"無法從 Hugging Face 取得 {repo_id} 的 {filename}：{exc}", code) from exc
+
+    def _hub_mtp_plan(
+        self,
+        repo_id: str,
+        found_by: str,
+        config: dict,
+        hf_token: str | None,
+        fetch: str,
+        item: OllamaImport | None,
+    ) -> MtpPlan:
+        """The head of a Hugging Face base: cached files first, then only what holds mtp.*."""
+        config_path = self._hub_file(repo_id, "config.json", None, hf_token, fetch != "none")
+        if config_path is None:
+            return MtpPlan("base", base=repo_id, found_by=found_by, pending=True)
+        mismatch = mtp_config_mismatch(config, read_model_config(config_path.parent))
+        if mismatch:
+            raise MtpUnavailable(f"與此模型的 config 不符（{'、'.join(mismatch)}），它的 MTP head 不適用")
+        # Every later file comes from the commit the config came from.
+        commit = config_path.parent.name
+        index_path = self._hub_file(repo_id, SAFETENSORS_INDEX, commit, hf_token, fetch != "none")
+        if index_path is None:
+            return MtpPlan("base", base=repo_id, found_by=found_by, pending=True)
+        try:
+            weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+            shard_of = {name: weight_map[name] for name in weight_map if is_mtp_tensor_name(name)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise MtpUnavailable(f"無法解析 {SAFETENSORS_INDEX}：{exc}") from exc
+        if not shard_of:
+            raise MtpUnavailable("這個模型的權重沒有 mtp.* 張量")
+        shards = sorted(set(shard_of.values()))
+        if any(not isinstance(shard, str) or Path(shard).name != shard for shard in shards):
+            raise MtpUnavailable(f"{SAFETENSORS_INDEX} 內的檔名無效")
+        paths = {shard: self._hub_file(repo_id, shard, commit, hf_token, False) for shard in shards}
+        missing = [shard for shard, path in paths.items() if path is None]
+        if missing:
+            if fetch != "weights" or item is None:
+                return MtpPlan("base", base=repo_id, found_by=found_by, pending=True)
+            paths.update(self._download_mtp_shards(item, repo_id, commit, missing, hf_token, config_path.parent))
+        tensors = []
+        for shard in shards:
+            wanted = {name for name, holder in shard_of.items() if holder == shard}
+            try:
+                found = _mtp_tensors_in(paths[shard], wanted)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise MtpUnavailable(f"無法讀取 {shard} 的 header：{exc}") from exc
+            if len(found) != len(wanted):
+                raise MtpUnavailable(f"{shard} 缺少 index 所列的 mtp.* 張量")
+            tensors.extend(found)
+        return MtpPlan(
+            "base", base=repo_id, found_by=found_by, tensors=sorted(tensors, key=lambda tensor: tensor.name)
+        )
+
+    def _download_mtp_shards(
+        self,
+        item: OllamaImport,
+        repo_id: str,
+        commit: str,
+        shards: list[str],
+        hf_token: str | None,
+        cache_path: Path,
+    ) -> dict[str, Path]:
+        """Download the base shards that hold mtp.* into the Hugging Face cache."""
+        try:
+            sizes = {file["name"]: file["size"] for file in fetch_repo_files(repo_id, commit, hf_token)}
+        except RepoListingError:  # the sizes only feed the space check and progress
+            sizes = {}
+        total = sum(sizes.get(shard, 0) for shard in shards)
+        free = shutil.disk_usage(cache_path).free
+        if total and free < int(total * 1.05):
+            raise RuntimeError(
+                f"下載 MTP 基底分片的空間不足：{len(shards)} 個分片約需 {format_bytes(int(total * 1.05))}，"
+                f"Hugging Face 快取所在磁碟只有 {format_bytes(free)} 可用。"
+            )
+        self._set_phase(item, "downloading")
+        with self.lock:
+            item.bytes_total = total
+            item.bytes_completed = 0
+            self._persist(item)
+        self._log(
+            item,
+            f"MTP head 所在的基底分片不在本機快取，從 Hugging Face 下載 {len(shards)} 個分片：{repo_id}"
+            + (f"（{format_bytes(total)}）" if total else ""),
+        )
+        paths = {}
+        done = 0
+        for index, shard in enumerate(shards, start=1):
+            self._log(
+                item,
+                f"下載基底分片 {index}/{len(shards)}：{shard}"
+                + (f"（{format_bytes(sizes[shard])}）" if sizes.get(shard) else ""),
+            )
+            try:
+                path = Path(hf_hub_download(repo_id, shard, revision=commit, token=hf_token))
+            except Exception as exc:  # noqa: BLE001 - any hub/network error
+                raise MtpUnavailable(f"下載 {repo_id} 的 {shard} 失敗：{exc}") from exc
+            paths[shard] = path
+            done += sizes.get(shard) or file_size(path)
+            with self.lock:
+                item.bytes_completed = min(done, total) if total else done
+                self._persist(item)
+        self._log(item, "基底分片下載完成（存於 Hugging Face 快取，之後的匯入可直接使用）")
+        with self.lock:  # the conversion that follows reports no byte progress
+            item.bytes_total = 0
+            item.bytes_completed = 0
+            self._persist(item)
+        return paths
+
+    @staticmethod
+    def _mtp_status(plan: MtpPlan) -> dict:
+        return {
+            "available": True,
+            "code": None,
+            "detail": None,
+            "origin": plan.origin,
+            "base": plan.base,
+            "found_by": plan.found_by,
+            "tensors": len(plan.tensors),
+            "size": plan.size,
+            "pending": plan.pending,
+        }
+
+    def mtp_status(self, directory: Path, output_name: str) -> dict:
+        """Whether an import of this output can bring in the MTP head, for the form.
+
+        Looks at this machine only (no network): a Hub base not cached yet is
+        reported as available but pending, and checked in full at import time.
+        """
+        try:
+            return self._mtp_status(self.mtp_plan(directory, output_name))
+        except MtpUnavailable as exc:
+            return {"available": False, "code": exc.code, "detail": str(exc)}
+
+    def repo_mtp_status(self, repo_id: str, revision: str, hf_token: str | None) -> dict:
+        """mtp_status for a Hugging Face repo to download, from its config, index and model card."""
+        directory = self.output_dir / repo_id.replace("/", "--")
+        if complete_safetensors_directory(directory):
+            return self.mtp_status(directory, directory.name)
+        try:
+            return self._mtp_status(self._remote_mtp_plan(repo_id, revision, hf_token))
+        except MtpUnavailable as exc:
+            return {"available": False, "code": exc.code, "detail": str(exc)}
+
+    def _remote_mtp_plan(self, repo_id: str, revision: str, hf_token: str | None) -> MtpPlan:
+        config_path = self._hub_file(repo_id, "config.json", revision, hf_token, True, "remote")
+        assert config_path is not None
+        config = read_model_config(config_path.parent)
+        error = mtp_scope_error(config)
+        if error:
+            raise MtpUnavailable(error, "architecture")
+        commit = config_path.parent.name
+        try:
+            index_path = Path(hf_hub_download(repo_id, SAFETENSORS_INDEX, revision=commit, token=hf_token))
+            weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        except LocalEntryNotFoundError as exc:  # offline: unknown, not absent
+            raise MtpUnavailable(f"無法取得 {repo_id} 的 {SAFETENSORS_INDEX}：{exc}", "remote") from exc
+        except EntryNotFoundError:  # a single model.safetensors: no index to read names from
+            weight_map = {}
+        except Exception as exc:  # noqa: BLE001 - any hub/network or parse error
+            raise MtpUnavailable(f"無法取得 {repo_id} 的 {SAFETENSORS_INDEX}：{exc}", "remote") from exc
+        if any(is_mtp_tensor_name(name) for name in weight_map):
+            # Its own head; the downloaded headers are checked before converting.
+            return MtpPlan("source", pending=True)
+        try:
+            base = model_card_base(Path(hf_hub_download(repo_id, "README.md", revision=commit, token=hf_token)))
+        except Exception:  # noqa: BLE001 - no card, or none reachable: no base named
+            base = None
+        if base is None or base == repo_id:
+            raise MtpUnavailable(
+                f"{repo_id} 的權重沒有 mtp.* 張量，模型卡也沒有可用的 base_model，找不到基底模型", "no_base"
+            )
+        return self._hub_mtp_plan(base, "模型卡（README.md）的 base_model", config, hf_token, "metadata", None)
+
+    def _prepare_mtp(self, item: OllamaImport, source: Path, hf_token: str | None) -> MtpPlan:
+        """Settle where the head comes from, downloading base shards if needed, or stop the import."""
+        try:
+            plan = self.mtp_plan(source, item.output_name, hf_token=hf_token, fetch="weights", item=item)
+        except MtpUnavailable as exc:
+            raise RuntimeError(f"無法帶入 MTP head：{exc}") from exc
+        if plan.origin == "source":
+            self._log(
+                item,
+                f"MTP head：此模型的權重已有 {len(plan.tensors)} 個 mtp.* 張量（{format_bytes(plan.size)}），"
+                "直接轉換，不加 --no-mtp",
+            )
+        else:
+            self._log(
+                item,
+                f"MTP head：此模型的權重沒有 mtp.* 張量，改從基底模型 {plan.base}（依{plan.found_by}）"
+                f"帶入 {len(plan.tensors)} 個張量（{format_bytes(plan.size)}）；"
+                "只複製到轉換用的暫存視圖，原始 output 不會被修改",
+            )
+        return plan
 
     def _ensure_download(self, item: OllamaImport, directory: Path, hf_token: str | None) -> None:
         if complete_safetensors_directory(directory):
@@ -779,20 +1942,24 @@ class OllamaImportManager:
         self._set_phase(item, "downloading")
         ignore = list(self.HF_IGNORE_PATTERNS)
         try:
-            info = HfApi().model_info(
-                item.repo_id, revision=item.revision, token=hf_token, files_metadata=True
-            )
+            files = fetch_repo_files(item.repo_id, item.revision, hf_token)
+        except RepoListingError:  # the total is cosmetic; snapshot_download reports real errors
+            files = None
+        if files is not None:
+            # start_from_hf has already refused such a repo; this keeps any
+            # other route into the download from fetching it all to fail after.
+            error = safetensors_repo_error(files)
+            if error:
+                raise RuntimeError(error)
             total = sum(
-                sibling.size or 0
-                for sibling in info.siblings or []
-                if not any(fnmatch.fnmatch(sibling.rfilename, pattern) for pattern in ignore)
+                file["size"]
+                for file in files
+                if not any(fnmatch.fnmatch(file["name"], pattern) for pattern in ignore)
             )
             with self.lock:
                 item.bytes_total = total
                 item.bytes_completed = 0
                 self._persist(item)
-        except Exception:  # noqa: BLE001 - the total is cosmetic; snapshot_download reports real errors
-            pass
 
         # Staging keyed by output name (not import id) so a failed download
         # resumes from the partial files on retry.
@@ -820,24 +1987,13 @@ class OllamaImportManager:
         self._log(item, f"下載完成：outputs/{directory.name}")
 
     @contextmanager
-    def _download_progress(self, item: OllamaImport, root: Path):
-        """Report bytes on disk under root while a download runs."""
-
-        def directory_size() -> int:
-            total = 0
-            for path in root.rglob("*"):
-                try:
-                    if path.is_file():
-                        total += path.stat().st_size
-                except OSError:
-                    continue
-            return total
-
+    def _progress_monitor(self, item: OllamaImport, measure):
+        """Set item.bytes_completed from measure() every few seconds while the block runs."""
         stop = threading.Event()
 
         def monitor() -> None:
             while not stop.wait(3):
-                done = directory_size()
+                done = measure()
                 with self.lock:
                     item.bytes_completed = min(done, item.bytes_total) if item.bytes_total else done
                     self._persist(item)
@@ -850,55 +2006,261 @@ class OllamaImportManager:
             stop.set()
             thread.join()
 
-    def _ensure_repo_gguf(self, item: OllamaImport, hf_token: str | None) -> Path:
-        """Fetch one pre-built GGUF from a repo; nothing to convert or quantize."""
-        assert item.gguf_file is not None
-        directory = self.output_dir / GGUF_OUTPUT_DIR_NAME / item.output_name
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / item.gguf_file
-        if target.is_file() and target.stat().st_size > 0:
-            self._log(item, f"沿用既有 GGUF：{target.name}")
-        else:
-            expected = 0
-            try:
-                for entry in list_repo_gguf_files(item.repo_id, item.revision, hf_token):
-                    if entry["name"] == item.gguf_file:
-                        expected = entry["size"]
-            except Exception:  # noqa: BLE001 - hf_hub_download reports real errors
-                pass
-            free = shutil.disk_usage(directory).free
-            if expected and free < int(expected * 1.05):
-                raise RuntimeError(
-                    f"下載空間不足：{item.gguf_file} 約需 {format_bytes(int(expected * 1.05))}，"
-                    f"目前只有 {format_bytes(free)} 可用。"
-                )
-            with self.lock:
-                item.bytes_total = expected
-                item.bytes_completed = 0
-                self._persist(item)
-            self._set_phase(item, "downloading")
+    @contextmanager
+    def _download_progress(self, item: OllamaImport, root: Path, baseline: int = 0):
+        """Report bytes on disk under root while a download runs.
+
+        baseline is what root already held that the download's progress must
+        not count, such as GGUFs kept from earlier imports of the same repo.
+        """
+        with self._progress_monitor(item, lambda: max(0, directory_size(root) - baseline)):
+            yield
+
+    def _download_repo_file(
+        self, item: OllamaImport, name: str, path: Path, directory: Path, hf_token: str | None
+    ) -> None:
+        hf_hub_download(
+            repo_id=item.repo_id,
+            filename=name,
+            revision=item.gguf_commit or item.revision,
+            token=hf_token,
+            local_dir=directory,
+        )
+        shutil.rmtree(directory / ".cache", ignore_errors=True)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"下載完成但找不到 {name}")
+
+    def _check_repo_gguf(
+        self, item: OllamaImport, path: Path, downloaded: list[Path], expected_parts: int = 1
+    ) -> None:
+        """Refuse a GGUF whose header says it is no model, deleting what was fetched for it.
+
+        The dropdown's projector/adapter labels are guesses from file names;
+        this is the server's own check, on the file itself (the first part of
+        a split set carries the whole header).
+        """
+        try:
+            metadata = read_gguf_metadata(path)
+            error = gguf_header_import_error(metadata, expected_parts)
+        except (OSError, ValueError) as exc:
+            metadata, error = {}, f"無法讀取 {path.name} 的 GGUF header：{exc}"
+        if error is None:
             self._log(
                 item,
-                f"從 Hugging Face 下載 GGUF：{item.repo_id}@{item.revision} / {item.gguf_file}"
-                + (f"（{format_bytes(expected)}）" if expected else ""),
+                f"GGUF header：general.type = {metadata.get('general.type') or '（未標示）'}，"
+                f"architecture = {metadata.get('general.architecture') or '（未標示）'}",
             )
-            with self._download_progress(item, directory):
-                hf_hub_download(
-                    repo_id=item.repo_id,
-                    filename=item.gguf_file,
-                    revision=item.revision,
-                    token=hf_token,
-                    local_dir=directory,
+            return
+        for file in downloaded:
+            file.unlink(missing_ok=True)
+        prune_empty_dirs(path.parent, self.output_dir / GGUF_OUTPUT_DIR_NAME / item.output_name)
+        self._log(item, "已刪除無法匯入的 GGUF 下載檔")
+        raise RuntimeError(error)
+
+    def _ensure_repo_gguf(self, item: OllamaImport, hf_token: str | None) -> Path:
+        """Fetch a pre-built GGUF from a repo; nothing to convert or quantize.
+
+        A split set is merged into one file first (_ensure_merged_repo_gguf):
+        Ollama takes a single blob per model.
+        """
+        assert item.gguf_file is not None
+        directory = self.output_dir / GGUF_OUTPUT_DIR_NAME / item.output_name
+        if not item.gguf_parts:
+            # start_from_hf always resolves the parts; anything else gets the
+            # same fresh-listing check before a file name is used.
+            commit, files = fetch_repo_listing(item.repo_id, item.revision, hf_token)
+            entry = resolve_repo_gguf(repo_gguf_entries(files), item.gguf_file)
+            with self.lock:
+                item.gguf_parts = entry["parts"]
+                item.gguf_commit = commit
+                self._persist(item)
+        parts = item.gguf_parts
+        paths = [repo_gguf_local_path(directory, part["name"]) for part in parts]
+        directory.mkdir(parents=True, exist_ok=True)
+        if len(parts) > 1:
+            target = self._ensure_merged_repo_gguf(item, parts, paths, directory, hf_token)
+        else:
+            target = paths[0]
+            expected = parts[0]["size"]
+            if repo_file_present(target, expected):
+                self._log(item, f"沿用既有 GGUF：{target.name}")
+            else:
+                free = shutil.disk_usage(directory).free
+                if expected and free < int(expected * 1.05):
+                    raise RuntimeError(
+                        f"下載空間不足：{item.gguf_file} 約需 {format_bytes(int(expected * 1.05))}，"
+                        f"目前只有 {format_bytes(free)} 可用。"
+                    )
+                with self.lock:
+                    item.bytes_total = expected
+                    item.bytes_completed = 0
+                    self._persist(item)
+                self._set_phase(item, "downloading")
+                self._log(
+                    item,
+                    f"從 Hugging Face 下載 GGUF：{item.repo_id}@{item.revision} / {item.gguf_file}"
+                    + (f"（{format_bytes(expected)}）" if expected else ""),
                 )
-            shutil.rmtree(directory / ".cache", ignore_errors=True)
-            if not target.is_file() or target.stat().st_size == 0:
-                raise RuntimeError(f"下載完成但找不到 {item.gguf_file}")
-            self._log(item, f"下載完成：{format_bytes(target.stat().st_size)}")
+                with self._download_progress(item, directory, settled_size(directory)):
+                    self._download_repo_file(item, parts[0]["name"], target, directory, hf_token)
+                self._log(item, f"下載完成：{format_bytes(target.stat().st_size)}")
+            self._check_repo_gguf(item, target, [target])
         with self.lock:
             item.artifact_path = str(target)
             item.bytes_total = target.stat().st_size
             item.bytes_completed = 0
             self._persist(item)
+        return target
+
+    def _ensure_merged_repo_gguf(
+        self,
+        item: OllamaImport,
+        parts: list[dict],
+        paths: list[Path],
+        directory: Path,
+        hf_token: str | None,
+    ) -> Path:
+        """Download every part of a split GGUF set and merge them into one file, or reuse one.
+
+        The merge lives in its own folder under .merged/ (merged_gguf_path)
+        with a record of the parts it came from (repo path, size, SHA-256). A
+        kept merge is reused only when that record matches the set the listing
+        shows now; anything else in that folder is an older upload of the set,
+        or unproven, and is deleted and merged again. The merge writes to
+        .partial and renames on success. Parts already on disk from a failed
+        attempt are reused only when their SHA-256 still matches the listing,
+        so a failed import resumes without mixing uploads; they are deleted
+        once the merge has succeeded.
+        """
+        root = self.output_dir / GGUF_OUTPUT_DIR_NAME / item.output_name
+        target = merged_gguf_path(directory, parts[0]["name"])
+        record = merge_record_path(target)
+        total = sum(part["size"] for part in parts)
+        if merge_record_matches(target, item.repo_id, parts):
+            self._log(item, f"沿用既有合併 GGUF：{target.name}（與 repo 目前的 {len(parts)} 個分片相符）")
+            remove_files(paths)  # left behind if the last run stopped right after the merge
+            prune_empty_dirs(paths[0].parent, root)
+            self._check_repo_gguf(item, target, [target, record])
+            return target
+        tool = llama_gguf_split_tool()
+        if not self.gguf_split_available():
+            raise RuntimeError(
+                f"找不到可執行的 llama-gguf-split：{tool}，無法合併分片 GGUF。"
+                "請重建 WebUI image（docker compose up --build -d）或設定 LLAMA_CPP_DIR。"
+            )
+        if target.exists() or record.exists():
+            # Only this code writes in the set's .merged/ folder: what is there
+            # is an earlier upload's merge, or one nothing vouches for.
+            remove_files([target, record])
+            self._log(
+                item,
+                f"既有的合併 GGUF 無法證明是 repo 目前這組分片合併而成（上游可能已重新上傳，或缺少合併紀錄），"
+                f"已刪除並重新下載合併：{target.name}",
+            )
+        temporary = target.with_suffix(target.suffix + ".partial")
+        temporary.unlink(missing_ok=True)
+        for part, path in zip(parts, paths):
+            if part.get("sha256") and repo_file_present(path, part["size"]):
+                self._log(item, f"驗證既有分片的 SHA-256：{path.name}")
+                if file_sha256(path) != part["sha256"]:
+                    path.unlink()
+                    self._log(item, f"既有分片與 repo 目前的內容不符，將重新下載：{path.name}")
+        missing = [
+            (part, path) for part, path in zip(parts, paths)
+            if not repo_file_present(path, part["size"])
+        ]
+        download_bytes = sum(part["size"] for part, _ in missing)
+        # The parts and the merged copy are on disk together until the merge ends.
+        required = int((download_bytes + total) * 1.05)
+        free = shutil.disk_usage(directory).free
+        if total and free < required:
+            raise RuntimeError(
+                f"分片 GGUF 空間不足：要下載 {len(missing)} 個分片（{format_bytes(download_bytes)}），"
+                f"再合併成約 {format_bytes(total)} 的單一檔，預估至少需要 {format_bytes(required)}，"
+                f"目前只有 {format_bytes(free)} 可用。"
+            )
+
+        with self.lock:
+            item.bytes_total = total
+            item.bytes_completed = 0
+            self._persist(item)
+        self._set_phase(item, "downloading")
+        self._log(
+            item,
+            f"從 Hugging Face 下載分片 GGUF：{item.repo_id}@{item.revision} / {target.name}"
+            f"（{len(parts)} 個分片，共 {format_bytes(total)}）",
+        )
+        # Parts already on disk count as done; anything else in the folder does not.
+        baseline = settled_size(directory) - (total - download_bytes)
+        with self._download_progress(item, directory, baseline):
+            for index, (part, path) in enumerate(zip(parts, paths), start=1):
+                if repo_file_present(path, part["size"]):
+                    self._log(item, f"沿用既有分片 {index}/{len(parts)}：{path.name}")
+                else:
+                    self._log(
+                        item,
+                        f"下載分片 {index}/{len(parts)}：{part['name']}（{format_bytes(part['size'])}）",
+                    )
+                    self._download_repo_file(item, part["name"], path, directory, hf_token)
+                if index == 1:
+                    # The first part holds the header: refuse a non-model
+                    # before fetching the rest of the set.
+                    self._check_repo_gguf(item, path, paths, len(parts))
+        self._log(item, f"下載完成：{len(parts)} 個分片")
+
+        self._set_phase(item, "merging")
+        with self.lock:
+            item.bytes_total = total
+            item.bytes_completed = 0
+            self._persist(item)
+        self._log(item, f"合併 {len(parts)} 個分片 → {target.name}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with self._progress_monitor(item, lambda: file_size(temporary)):
+                self._run_process(item, [str(tool), "--merge", str(paths[0]), str(temporary)])
+            if not temporary.is_file() or temporary.stat().st_size == 0:
+                raise RuntimeError("llama-gguf-split 未產生合併後的 GGUF")
+        except Exception as exc:
+            temporary.unlink(missing_ok=True)
+            prune_empty_dirs(target.parent, root)
+            raise RuntimeError(
+                f"合併分片失敗：{exc}。已下載的分片保留在 outputs/{GGUF_OUTPUT_DIR_NAME}/{item.output_name}/，"
+                "重試時不必重新下載；若是分片本身損壞，請刪除該資料夾後再匯入。"
+            ) from exc
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        # The record of what was merged goes in before the file, since a record
+        # without its file proves nothing (merge_record_matches). It is only
+        # written when it is true: every part downloaded from the listed commit
+        # or checked against the listing's SHA-256 above. Without it the merge
+        # is used now but never reused.
+        if item.gguf_commit and all(part.get("sha256") for part in parts):
+            record_temporary = record.with_name(record.name + ".tmp")
+            record_temporary.write_text(
+                json.dumps(
+                    {
+                        "repo_id": item.repo_id,
+                        "revision": item.revision,
+                        "commit": item.gguf_commit,
+                        "parts": [_part_identity(part) for part in parts],
+                        "merged_size": temporary.stat().st_size,
+                        "merged_at": utc_now(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            record_temporary.replace(record)
+        temporary.replace(target)
+        remove_files(paths)
+        prune_empty_dirs(paths[0].parent, root)
+        self._log(
+            item,
+            f"合併完成：{target.name}（{format_bytes(target.stat().st_size)}），已刪除 {len(parts)} 個分片檔",
+        )
+        self._check_repo_gguf(item, target, [target, record])
         return target
 
     def _set_phase(self, item: OllamaImport, phase: str) -> None:
@@ -920,13 +2282,23 @@ class OllamaImportManager:
             raise RuntimeError(f"無法啟動 GGUF 工具：{exc}") from exc
         assert process.stdout is not None
         for line in process.stdout:
-            self._log(item, line.rstrip())
+            # llama-gguf-split moves the cursor back over "..." before "done".
+            self._log(item, re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).rstrip())
         return_code = process.wait()
         if return_code != 0:
             raise RuntimeError(f"GGUF 工具執行失敗（exit code {return_code}）")
 
     @contextmanager
-    def _conversion_source(self, item: OllamaImport, source: Path, artifact_dir: Path):
+    def _conversion_source(
+        self, item: OllamaImport, source: Path, artifact_dir: Path, mtp: MtpPlan | None = None
+    ):
+        """The directory llama.cpp converts: source itself, or a staging view of it.
+
+        The view links every file of source and replaces only what has to
+        differ: a normalized tokenizer_config.json, and for an MTP head taken
+        from the base model one extra weight file holding just the mtp.*
+        tensors, with the index extended to name it.
+        """
         config_path = source / "tokenizer_config.json"
         try:
             config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -934,12 +2306,22 @@ class OllamaImportManager:
         except (OSError, ValueError, TypeError):
             changed = False
             normalized = {}
-        if not changed:
+        carry = mtp is not None and mtp.origin == "base"
+        if not changed and not carry:
             yield source
             return
 
-        staging = artifact_dir / f".source-{item.id}"
-        shutil.rmtree(staging, ignore_errors=True)
+        mtp_file = MTP_WEIGHT_FILE
+        counter = 1
+        while (source / mtp_file).exists():
+            counter += 1
+            mtp_file = f"model-mtp-{counter}.safetensors"
+        staging_root = artifact_dir / f".source-{item.id}"
+        # llama.cpp names the model (general.name, general.finetune) after the
+        # directory it converts, so a view with a head carried over is named
+        # like the output itself: the GGUF says what a direct conversion says.
+        staging = staging_root / source.name if carry else staging_root
+        shutil.rmtree(staging_root, ignore_errors=True)
         staging.mkdir(parents=True)
         try:
             for path in source.rglob("*"):
@@ -948,24 +2330,54 @@ class OllamaImportManager:
                 relative = path.relative_to(source)
                 target = staging / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if relative.as_posix() == "tokenizer_config.json":
+                if changed and relative.as_posix() == "tokenizer_config.json":
                     target.write_text(
                         json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8"
                     )
+                elif carry and relative.as_posix() == SAFETENSORS_INDEX:
+                    # With an index llama.cpp reads only the files it names, and
+                    # stops on any tensor it does not list.
+                    index = json.loads(path.read_text(encoding="utf-8"))
+                    index["weight_map"] = {
+                        **index["weight_map"], **{tensor.name: mtp_file for tensor in mtp.tensors}
+                    }
+                    metadata = index.get("metadata")
+                    if isinstance(metadata, dict) and isinstance(metadata.get("total_size"), (int, float)):
+                        metadata["total_size"] = metadata["total_size"] + mtp.size
+                    target.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
                 else:
                     target.symlink_to(path.resolve())
-            self._log(
-                item,
-                "已建立相容的 tokenizer metadata 暫存視圖（原始 output 不會被修改）",
-            )
+            if changed:
+                self._log(
+                    item,
+                    "已建立相容的 tokenizer metadata 暫存視圖（原始 output 不會被修改）",
+                )
+            if carry:
+                self._log(
+                    item,
+                    f"複製 MTP 張量：{len(mtp.tensors)} 個 mtp.* 張量（{format_bytes(mtp.size)}）"
+                    f"自 {mtp.base} → 暫存視圖的 {mtp_file}",
+                )
+                written = write_mtp_safetensors(mtp.tensors, staging / mtp_file)
+                self._log(
+                    item,
+                    f"已寫入 {mtp_file}（{format_bytes(written)}，名稱、型別、形狀與位元組皆與基底相同；"
+                    "原始 output 不會被修改）",
+                )
             yield staging
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(staging_root, ignore_errors=True)
 
     def _ensure_gguf(
-        self, item: OllamaImport, source: Path, ollama_version: str | None = None
+        self,
+        item: OllamaImport,
+        source: Path,
+        ollama_version: str | None = None,
+        hf_token: str | None = None,
     ) -> Path:
-        bf16_path, final_path = gguf_artifact_paths(self.output_dir, item.output_name, item.quantize)
+        bf16_path, final_path = gguf_artifact_paths(
+            self.output_dir, item.output_name, item.quantize, item.include_mtp
+        )
         final_path.parent.mkdir(parents=True, exist_ok=True)
         if final_path.is_file() and final_path.stat().st_size > 0:
             self._log(item, f"沿用既有 GGUF：{final_path.name}")
@@ -995,11 +2407,15 @@ class OllamaImportManager:
             )
             if blocker:
                 raise RuntimeError(blocker)
+        mtp = self._prepare_mtp(item, source, hf_token) if item.include_mtp and missing_bf16 else None
+        # A head carried over from the base is copied into the staging view
+        # and then converted, so it is on disk twice while the BF16 is written.
+        carried = mtp.size if mtp is not None and mtp.origin == "base" else 0
         required = 0
         if missing_bf16:
-            required += source_size
+            required += source_size + 2 * carried
         if item.quantize and missing_final:
-            required += int(source_size * QUANTIZED_SIZE_RATIOS[item.quantize])
+            required += int((source_size + carried) * QUANTIZED_SIZE_RATIOS[item.quantize])
         free = shutil.disk_usage(final_path.parent).free
         if required and free < int(required * 1.05):
             raise RuntimeError(
@@ -1012,10 +2428,10 @@ class OllamaImportManager:
             self._log(item, f"轉換 Safetensors → BF16 GGUF：{bf16_path.name}")
             temporary = bf16_path.with_suffix(bf16_path.suffix + ".partial")
             temporary.unlink(missing_ok=True)
-            extra_args = conversion_extra_args(source)
+            extra_args = conversion_extra_args(source, item.include_mtp)
             if extra_args:
                 self._log(item, f"此架構需要額外轉換參數：{' '.join(extra_args)}")
-            with self._conversion_source(item, source, final_path.parent) as conversion_source:
+            with self._conversion_source(item, source, final_path.parent, mtp) as conversion_source:
                 self._run_process(
                     item,
                     [
@@ -1188,10 +2604,18 @@ class OllamaImportManager:
                 error = projector_request_error(item.resolved_format, directory)
                 if error:
                     raise RuntimeError(error)
+            if item.include_mtp and item.resolved_format != "gguf":
+                raise RuntimeError(MTP_FORMAT_ERROR)
             client = OllamaClient(item.base_url)
             version = client.version().get("version", "未知")
             self._log(item, f"已連線至 Ollama {version}：{item.base_url}")
             self._log(item, f"匯入路徑：{item.resolved_format}")
+            if item.include_mtp:
+                # Drafting with the head needs an Ollama that loads it and
+                # knows draft_num_predict, whether or not the GGUF is new.
+                blocker = ollama_gguf_version_error(version, model_architectures(directory))
+                if blocker:
+                    raise RuntimeError(blocker)
             if item.resolved_format == "safetensors":
                 compatibility_error = ollama_compatibility_error(
                     version, model_architectures(directory)
@@ -1206,7 +2630,7 @@ class OllamaImportManager:
                     gguf_path = self._ensure_repo_gguf(item, hf_token)
                     upload = [gguf_path]
                 else:
-                    gguf_path = self._ensure_gguf(item, directory, version)
+                    gguf_path = self._ensure_gguf(item, directory, version, hf_token)
                     upload = [gguf_path]
                     if item.attach_projector:
                         projector = self._ensure_projector(item, directory)
@@ -1224,11 +2648,22 @@ class OllamaImportManager:
             quantize_label = item.quantize or "不量化"
             self._set_phase(item, "creating")
             self._log(item, f"建立 Ollama model：{item.model_name}（{quantize_label}）")
+            options = mtp_modelfile_options(item.modelfile, item.include_mtp)
+            if item.include_mtp:
+                drafts = options["parameters"][MTP_DRAFT_PARAMETER]
+                if MTP_DRAFT_PARAMETER in parse_modelfile(item.modelfile).get("parameters", {}):
+                    self._log(item, f"Modelfile 已設定 PARAMETER {MTP_DRAFT_PARAMETER} {drafts}，照原值使用")
+                else:
+                    self._log(
+                        item,
+                        f"加入 PARAMETER {MTP_DRAFT_PARAMETER} {drafts}：Ollama 載入後以 MTP head "
+                        "預先草擬 token，只影響生成速度，不改變輸出",
+                    )
             response = client.create(
                 item.model_name,
                 digests,
                 create_quantize,
-                parse_modelfile(item.modelfile),
+                options,
             )
             if response.get("status") != "success":
                 raise RuntimeError(f"Ollama 未回報成功：{response}")
@@ -1240,10 +2675,13 @@ class OllamaImportManager:
             if item.gguf_file and not item.keep_intermediate and item.artifact_path:
                 artifact = Path(item.artifact_path)
                 artifact.unlink(missing_ok=True)
-                try:
-                    artifact.parent.rmdir()
-                except OSError:
-                    pass
+                if len(item.gguf_parts) > 1:
+                    merge_record_path(artifact).unlink(missing_ok=True)
+                # A file from a repo subfolder (or a merge's .merged/ folder)
+                # leaves its folders behind too.
+                prune_empty_dirs(
+                    artifact.parent, self.output_dir / GGUF_OUTPUT_DIR_NAME / item.output_name
+                )
                 self._log(item, "已移除下載的 GGUF（勾選「保留」可重複匯入不需重新下載）")
             with self.lock:
                 item.status = "completed"

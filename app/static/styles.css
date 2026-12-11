@@ -67,6 +67,7 @@ h2 { margin: 0; font-size: 16px; line-height: 1.3; font-weight: 500; letter-spac
 .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--primary-focus); box-shadow: 0 0 0 2px rgba(94,105,209,.28); }
 .field input::placeholder, .field textarea::placeholder { color: var(--ink-tertiary); }
 .field small { color: var(--ink-tertiary); font-weight: 400; }
+.field small.field-warning { padding-left: 8px; color: var(--ink-muted); border-left: 2px solid #c47f17; }
 .notice { margin-top: 18px; padding: 12px 14px; color: var(--ink-subtle); background: var(--canvas); border: 1px solid var(--hairline); border-left: 2px solid var(--primary); border-radius: 8px; font-size: 12px; }
 .toggle-field { min-height: 62px; display: flex; align-items: center; gap: 11px; padding-top: 16px; cursor: pointer; }
 .toggle-field input { position: absolute; opacity: 0; }
@@ -77,6 +78,9 @@ h2 { margin: 0; font-size: 16px; line-height: 1.3; font-weight: 500; letter-spac
 .toggle-field strong, .toggle-field small { display: block; font-size: 12px; }
 .toggle-field strong { color: var(--ink-muted); font-weight: 500; }
 .toggle-field small { margin-top: 3px; color: var(--ink-tertiary); font-weight: 400; }
+.toggle-field:has(input:disabled) { cursor: not-allowed; }
+.toggle-field input:disabled + .toggle { opacity: .45; }
+.toggle-field small.toggle-note { padding-left: 8px; color: var(--ink-muted); border-left: 2px solid var(--hairline-strong); }
 details summary { list-style: none; display: grid; grid-template-columns: 32px 1fr auto; align-items: center; gap: 12px; cursor: pointer; }
 details summary::-webkit-details-marker { display: none; }
 .summary-copy strong, .summary-copy small { display: block; }
@@ -274,4 +278,60 @@ details[open] .chevron { transform: rotate(180deg); }
   .model-card { grid-template-columns: 34px minmax(0, 1fr) 34px; padding: 12px; }
   .modal-actions { flex-direction: column-reverse; }
   .version-actions { align-items: stretch; flex-direction: column; }
+}
+
+/* Ollama model manager: the models of the Ollama server at the page's address. */
+.ollama-manager-tools { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.ollama-manager-tools .secondary { min-height: 34px; padding: 6px 12px; font-size: 13px; }
+.ollama-manager-status:not(:empty) { margin-bottom: 12px; }
+.ollama-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; color: var(--ink-subtle); font-size: 12px; }
+.ollama-summary strong { color: var(--ink-muted); font-weight: 500; }
+.ollama-address { min-width: 0; max-width: 100%; overflow: hidden; color: var(--ink-tertiary); text-overflow: ellipsis; white-space: nowrap; font: 11px/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace; }
+.ollama-warning { margin: 6px 0 0; color: var(--ink-tertiary); font-size: 11px; }
+.ollama-state { padding: 18px 20px; background: var(--canvas); border: 1px solid var(--hairline); border-radius: 10px; }
+.ollama-state.loading { display: flex; align-items: center; gap: 10px; color: var(--ink-subtle); font-size: 12px; overflow-wrap: anywhere; }
+.ollama-state.unreachable, .ollama-state.error { border-left: 2px solid #c47f17; }
+.ollama-state h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
+.ollama-state p { margin: 4px 0; color: var(--ink-subtle); font-size: 12px; overflow-wrap: anywhere; }
+.ollama-state code, .ollama-state .ollama-technical code { color: var(--ink-muted); font: 12px/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace; word-break: break-all; }
+.ollama-state .ollama-technical code { color: var(--ink-tertiary); font-size: 11px; }
+.ollama-state .ollama-hint { margin-top: 10px; color: var(--ink-tertiary); }
+.ollama-state .secondary { margin-top: 14px; }
+.ollama-spinner { width: 14px; height: 14px; flex: 0 0 auto; display: inline-block; border: 2px solid var(--hairline-strong); border-top-color: var(--primary-hover); border-radius: 50%; animation: ollama-spin .8s linear infinite; }
+@keyframes ollama-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ollama-spinner { animation: none; } }
+.ollama-model-list { display: grid; gap: 8px; max-height: 640px; overflow-y: auto; transition: opacity .15s; }
+.ollama-model-list[aria-busy="true"] { opacity: .5; }
+.ollama-model { min-width: 0; background: var(--canvas); border: 1px solid var(--hairline); border-radius: 10px; }
+.ollama-model:hover { border-color: var(--hairline-strong); }
+.ollama-model-main { padding: 12px 14px; display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+.ollama-model-title { min-width: 0; display: flex; align-items: center; gap: 8px; }
+.ollama-model-title strong { min-width: 0; }
+.ollama-model-actions { display: flex; align-items: center; gap: 4px; }
+.ollama-model-actions .secondary { min-height: 32px; padding: 5px 10px; font-size: 12px; }
+.status-badge.loaded { color: var(--ink); border-color: var(--success); }
+.model-delete:disabled { opacity: .3; cursor: not-allowed; }
+.model-delete:disabled:hover { color: var(--ink-tertiary); background: transparent; border-color: transparent; }
+.ollama-model-details { padding: 14px 14px 16px; border-top: 1px solid var(--hairline); }
+.ollama-details-note { margin: 0; display: flex; align-items: center; gap: 8px; color: var(--ink-subtle); font-size: 12px; overflow-wrap: anywhere; }
+.ollama-details-note + .secondary { margin-top: 10px; }
+.ollama-facts { margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px 16px; }
+.ollama-facts div { min-width: 0; }
+.ollama-facts dt { color: var(--ink-tertiary); font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }
+.ollama-facts dd { margin: 3px 0 0; color: var(--ink-muted); font: 12px/1.45 ui-monospace, "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
+.ollama-facts + .ollama-text, .ollama-facts + .ollama-details-note { margin-top: 14px; }
+.ollama-text + .ollama-text { margin-top: 6px; }
+.ollama-text summary { padding: 2px 0; display: flex; align-items: baseline; gap: 8px; color: var(--ink-subtle); font-size: 12px; cursor: pointer; }
+.ollama-text summary::before { content: "▸"; width: 10px; color: var(--ink-tertiary); }
+.ollama-text[open] summary::before { content: "▾"; }
+.ollama-text summary:hover { color: var(--ink-muted); }
+.ollama-text summary small { color: var(--ink-tertiary); font-size: 11px; }
+.ollama-text pre { max-height: 280px; margin: 8px 0 0; padding: 10px 12px; overflow: auto; color: var(--ink-muted); background: var(--surface-1); border: 1px solid var(--hairline); border-radius: 8px; white-space: pre-wrap; word-break: break-word; font: 11px/1.55 ui-monospace, "SFMono-Regular", Consolas, monospace; }
+.ollama-delete-modal code { white-space: normal; word-break: break-all; }
+.ollama-delete-modal .ollama-delete-size { margin: 10px 0 0; color: var(--ink-tertiary); font: 12px/1.4 ui-monospace, "SFMono-Regular", Consolas, monospace; }
+.ollama-delete-modal .ollama-delete-error { margin: 14px 0 0; padding: 10px 12px; color: var(--ink-muted); background: var(--canvas); border: 1px solid var(--hairline); border-left: 2px solid #c47f17; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .ollama-model-main { grid-template-columns: minmax(0, 1fr) auto; padding: 12px; }
+  .ollama-model-main .model-icon { display: none; }
+  .ollama-model-actions .secondary { min-height: 34px; }
 }

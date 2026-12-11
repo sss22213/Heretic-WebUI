@@ -34,8 +34,10 @@ async function setLanguage(locale, persist = true) {
   applyTranslations();
   renderJobs();
   renderOutputs();
+  renderRepoGgufOptions();
   if (state.selectedId) updateSelected();
   renderTrialChart();
+  ollamaModels.render();
   if (persist) {
     try {
       await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: locale }) });
@@ -86,7 +88,7 @@ function showView(name) {
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === name));
   $(`#${name}View`).classList.add('active');
   if (name === 'jobs') refreshJobs();
-  if (name === 'ollama') { refreshOutputs(); refreshOllamaImport(); }
+  if (name === 'ollama') { refreshOutputs(); refreshOllamaImport(); ollamaModels.refresh(); }
   if (name === 'lora') { refreshOutputs().then(refreshLoras); refreshLoraTask(); }
   if (name === 'evals') { refreshOutputs().then(refreshEvals); refreshEvalTask(); }
   if (name === 'versions') { refreshHereticVersion(false, 'master'); refreshHereticVersion(false, 'ara'); }
@@ -157,7 +159,7 @@ function renderOutputs() {
 }
 
 async function refreshOutputs() {
-  try { state.outputs = await api('/api/outputs'); renderOutputs(); }
+  try { state.outputs = await api('/api/outputs'); renderOutputs(); updateMtpField(); }
   catch (error) { toast(`模型清單更新失敗：${error?.message || error}`); }
 }
 
@@ -569,13 +571,14 @@ async function refreshOllamaImport() {
   try {
     const item = await api('/api/ollama/import');
     if (!item) return;
+    ollamaModels.noteImport(item);
     state.importLoaded = true;
     $('#ollamaImportPanel').hidden = false;
     $('#ollamaStatus').className = `status-badge ${item.status}`;
     $('#ollamaStatus').textContent = statusLabel(item.status);
     $('#ollamaImportTitle').textContent = `${item.output_name} → ${item.model_name}`;
     const percent = item.bytes_total ? Math.min(100, Math.round(item.bytes_completed * 100 / item.bytes_total)) : 0;
-    const phase = t({ queued: 'statusQueued', downloading: 'phaseDownloading', converting_bf16: 'phaseConverting', converting_projector: 'phaseProjector', quantizing: 'phaseQuantizing', uploading: 'phaseUploading', creating: 'phaseCreating', completed: 'statusCompleted', failed: 'statusFailed' }[item.phase] || 'phasePreparing');
+    const phase = t({ queued: 'statusQueued', downloading: 'phaseDownloading', converting_bf16: 'phaseConverting', converting_projector: 'phaseProjector', quantizing: 'phaseQuantizing', merging: 'phaseMerging', uploading: 'phaseUploading', creating: 'phaseCreating', completed: 'statusCompleted', failed: 'statusFailed' }[item.phase] || 'phasePreparing');
     $('#ollamaProgress').textContent = item.bytes_total ? `${phase} · ${percent}% · ${formatBytes(item.bytes_completed)} / ${formatBytes(item.bytes_total)}` : phase;
     $('#ollamaProgressBar').style.width = `${percent}%`;
     const consoleElement = $('#ollamaConsole');
@@ -675,10 +678,11 @@ function formPayload(form) {
   // Only the master form has these; the other one must not send them at all.
   ['max_weight_limit', 'whitening_shrinkage'].forEach((key) => { if (form.elements[key]) values[key] = Number(form.elements[key].value); });
   // Blank is "no limit", which is not the same as a limit of 0.
-  if ('refusal_limit' in values) {
-    if (values.refusal_limit.trim() === '') delete values.refusal_limit;
-    else values.refusal_limit = Number(values.refusal_limit);
-  }
+  ['refusal_limit', 'kl_limit'].forEach((key) => {
+    if (!(key in values)) return;
+    if (values[key].trim() === '') delete values[key];
+    else values[key] = Number(values[key]);
+  });
   if (form.elements.ara_lora_rank) values.ara_lora_rank = Number(form.elements.ara_lora_rank.value);
   if (!values.output_name) delete values.output_name;
   if (!values.hf_token) delete values.hf_token;
@@ -771,6 +775,7 @@ $('#ollamaOutput').addEventListener('change', (event) => {
   if (event.target.value && !$('#ollamaModelName').value) $('#ollamaModelName').value = event.target.value.toLowerCase().replace(/[^a-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
   $('#ollamaFormatHelp').textContent = output?.recommended_format === 'gguf' ? t('autoGgufHelp') : t('autoSafeHelp');
   updateProjectorField();
+  updateMtpField();
 });
 $('#ollamaSourceMode').addEventListener('change', (event) => {
   const hf = event.target.value === 'hf';
@@ -789,9 +794,20 @@ $('#ollamaSourceMode').addEventListener('change', (event) => {
 });
 // A repo shipping ready-made GGUF quants can skip the local conversion: the
 // chosen file uploads to Ollama as-is, so quantize/import-path do not apply.
+// A split set is one entry (named after its first part) that the server
+// downloads in full and merges. Projectors and adapters are guessed from the
+// file name, so they stay selectable, listed last with a warning; the server
+// reads the downloaded file's header and refuses them itself.
 let ggufFilesRequest = 0;
+let repoGgufFiles = [];
+// From /api/system; without llama-gguf-split the server refuses split sets.
+let ggufSplitAvailable = true;
+// What /api/hf/mtp said about the repo in the form (null while unknown).
+let repoMtpStatus = null;
+let repoMtpRequest = 0;
 function updateGgufMode() {
-  const direct = !$('#ollamaGgufSelect').disabled && Boolean($('#ollamaGgufSelect').value);
+  const select = $('#ollamaGgufSelect');
+  const direct = !select.disabled && Boolean(select.value);
   $('#ollamaQuantize').disabled = direct;
   $('#ollamaImportFormat').disabled = direct;
   // A ready-made GGUF carries no vision weights to convert.
@@ -802,33 +818,122 @@ function updateGgufMode() {
   $('#ollamaKeepHelp').dataset.i18n = direct ? 'keepGgufHelp' : 'keepBf16Help';
   $('#ollamaKeepTitle').textContent = t($('#ollamaKeepTitle').dataset.i18n);
   $('#ollamaKeepHelp').textContent = t($('#ollamaKeepHelp').dataset.i18n);
+  const kind = direct ? select.selectedOptions[0]?.dataset.kind : '';
+  const warning = $('#ollamaGgufWarning');
+  warning.hidden = !kind || kind === 'model';
+  warning.dataset.i18n = kind === 'projector' ? 'ggufProjectorWarning' : 'ggufAdapterWarning';
+  warning.textContent = t(warning.dataset.i18n);
+  updateMtpField();
+}
+// The MTP head toggle. The server decides, per output (/api/outputs) and per
+// repo (/api/hf/mtp), whether a head can be brought in and from where; the
+// page only adds what the form itself rules out (a ready-made GGUF, the
+// Safetensors path) and shows the reason next to the disabled toggle.
+function currentMtpStatus() {
+  if ($('#ollamaSourceMode').value === 'hf') {
+    if ($('#ollamaGgufSelect').value) return { available: false, code: 'gguf_file' };
+    if (!/^[\w.-]+\/[\w.-]+$/.test($('#ollamaRepoId').value.trim())) return { available: false, code: 'no_source' };
+    return repoMtpStatus || { available: false, code: 'checking' };
+  }
+  const output = state.outputs.find((entry) => entry.name === $('#ollamaOutput').value);
+  if (!output) return { available: false, code: 'no_source' };
+  return output.mtp || { available: false, code: 'architecture' };
+}
+function mtpNoteText(status) {
+  if (status.available) {
+    if (status.origin === 'source') return status.pending ? t('mtpFromRepo') : t('mtpFromSource', { count: status.tensors });
+    return t('mtpFromBase', { base: status.base || '?', count: status.tensors }) + (status.pending ? ` ${t('mtpPending')}` : '');
+  }
+  const key = {
+    architecture: 'mtpReasonArchitecture', no_base: 'mtpReasonNoBase', gguf_file: 'mtpReasonGgufFile',
+    format: 'mtpReasonFormat', checking: 'mtpReasonChecking', no_source: 'mtpReasonNoSource', remote: 'mtpReasonRemote',
+  }[status.code] || 'mtpReasonBase';
+  // The server's own words only where they say what the short reason cannot.
+  return ['base', 'remote'].includes(status.code) && status.detail ? `${t(key)} ${status.detail}` : t(key);
+}
+function updateMtpField() {
+  let status = currentMtpStatus();
+  const format = $('#ollamaImportFormat');
+  if (status.available && !format.disabled && format.value === 'safetensors') status = { available: false, code: 'format' };
+  const box = $('#ollamaIncludeMtp');
+  box.disabled = !status.available;
+  if (box.disabled) box.checked = false;
+  const note = $('#ollamaMtpNote');
+  note.textContent = mtpNoteText(status);
+  note.hidden = !note.textContent;
+}
+async function detectRepoMtp() {
+  const repo = $('#ollamaRepoId').value.trim();
+  const requestId = ++repoMtpRequest;
+  repoMtpStatus = null;
+  updateMtpField();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
+  let status;
+  try {
+    const revision = $('#ollamaRevision').value.trim() || 'main';
+    status = await api(`/api/hf/mtp?repo_id=${encodeURIComponent(repo)}&revision=${encodeURIComponent(revision)}`);
+  } catch (error) { status = { available: false, code: 'remote', detail: error?.message || String(error) }; }
+  if (requestId !== repoMtpRequest) return;
+  repoMtpStatus = status;
+  updateMtpField();
+}
+function ggufEntryLabel(file) {
+  const kindLabel = { projector: 'ggufKindProjector', adapter: 'ggufKindAdapter' }[file.kind];
+  const details = [];
+  if (file.missing?.length) details.push(t('ggufIncomplete', { missing: file.missing.slice(0, 5).join(', ') + (file.missing.length > 5 ? ', …' : ''), count: file.part_count }));
+  else {
+    if (file.part_count > 1) details.push(t('ggufParts', { count: file.part_count }));
+    details.push(formatBytes(file.size));
+    if (file.part_count > 1 && !ggufSplitAvailable) details.push(t('ggufNeedsRebuild'));
+  }
+  return `${kindLabel ? `[${t(kindLabel)}] ` : ''}${file.display_name || file.name} · ${details.join(' · ')}`;
+}
+function renderRepoGgufOptions() {
+  const select = $('#ollamaGgufSelect');
+  const previous = select.value;
+  // DOM properties, never innerHTML: every name here comes from the repo.
+  const option = (value, text) => { const element = document.createElement('option'); element.value = value; element.textContent = text; return element; };
+  const none = option('', t('ggufNone'));
+  none.dataset.i18n = 'ggufNone';
+  const models = document.createElement('optgroup'); models.label = t('ggufGroupModels');
+  const others = document.createElement('optgroup'); others.label = t('ggufGroupOther');
+  repoGgufFiles.forEach((file) => {
+    const element = option(file.name, ggufEntryLabel(file));
+    element.dataset.kind = file.kind;
+    element.disabled = Boolean(file.missing?.length) || (file.part_count > 1 && !ggufSplitAvailable);
+    (file.kind === 'model' ? models : others).append(element);
+  });
+  select.replaceChildren(none, ...[models, others].filter((group) => group.children.length));
+  const kept = Array.from(select.options).find((entry) => entry.value === previous && !entry.disabled);
+  select.value = kept ? previous : '';
+  const modelCount = repoGgufFiles.filter((file) => file.kind === 'model').length;
+  let help = repoGgufFiles.length ? t('ggufFound', { models: modelCount, others: repoGgufFiles.length - modelCount }) : t('ggufFileHelp');
+  if (!ggufSplitAvailable && repoGgufFiles.some((file) => file.part_count > 1)) help += ` ${t('ggufSplitToolMissing')}`;
+  $('#ollamaGgufHelp').textContent = help;
+  updateGgufMode();
 }
 async function detectRepoGgufFiles() {
   const repo = $('#ollamaRepoId').value.trim();
-  const select = $('#ollamaGgufSelect');
   const requestId = ++ggufFilesRequest;
-  const none = `<option value="">${escapeHtml(t('ggufNone'))}</option>`;
-  select.innerHTML = none;
-  $('#ollamaGgufHelp').textContent = t('ggufFileHelp');
-  updateGgufMode();
+  repoGgufFiles = [];
+  renderRepoGgufOptions();
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
   try {
     const revision = $('#ollamaRevision').value.trim() || 'main';
     const data = await api(`/api/hf/gguf/files?repo_id=${encodeURIComponent(repo)}&revision=${encodeURIComponent(revision)}`);
     if (requestId !== ggufFilesRequest) return;
-    const files = data.files || [];
-    select.innerHTML = none + files.map((file) =>
-      `<option value="${escapeHtml(file.name)}">${escapeHtml(file.name)} · ${formatBytes(file.size)}</option>`
-    ).join('');
-    if (files.length) $('#ollamaGgufHelp').textContent = t('ggufFound', { count: files.length });
+    repoGgufFiles = data.files || [];
+    renderRepoGgufOptions();
   } catch (_) { /* Listing is a convenience; the Safetensors path still works. */ }
 }
 $('#ollamaGgufSelect').addEventListener('change', updateGgufMode);
-$('#ollamaRevision').addEventListener('change', detectRepoGgufFiles);
+$('#ollamaImportFormat').addEventListener('change', updateMtpField);
+$('#ollamaRevision').addEventListener('change', () => { detectRepoGgufFiles(); detectRepoMtp(); });
 $('#ollamaRepoId').addEventListener('change', (event) => {
   const repo = event.target.value.trim();
   if (repo && !$('#ollamaModelName').value) $('#ollamaModelName').value = (repo.split('/').pop() || '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
   detectRepoGgufFiles();
+  detectRepoMtp();
 });
 $('#loraSelect').addEventListener('change', (event) => {
   const item = state.loras.find((entry) => entry.name === event.target.value);
@@ -905,6 +1010,7 @@ async function openTrialsModal() {
 }
 $('#exportTrialsButton').addEventListener('click', openTrialsModal);
 initTrialChart();
+ollamaModels.init();
 $('#loadSettingsButton').addEventListener('click', () => {
   const job = state.jobs.find((entry) => entry.id === state.selectedId);
   if (job) loadJobSettings(job);
@@ -943,6 +1049,7 @@ $('#ollamaForm').addEventListener('submit', async (event) => {
   values.keep_intermediate = event.target.elements.keep_intermediate.checked;
   const projector = event.target.elements.attach_projector;
   values.attach_projector = !projector.disabled && !$('#ollamaProjectorField').hidden && projector.checked;
+  values.include_mtp = !$('#ollamaIncludeMtp').disabled && $('#ollamaIncludeMtp').checked;
   const hfMode = $('#ollamaSourceMode').value === 'hf';
   if (hfMode && !values.revision) values.revision = 'main';
   if (!values.gguf_file) delete values.gguf_file;
@@ -1087,9 +1194,12 @@ async function initialize() {
     $('#healthText').textContent = health.heretic_available ? t('serviceReady') : t('hereticMissing');
     $('#gpuInfo').textContent = system.gpu;
     $('#ollamaBaseUrl').value = system.ollama_base_url;
+    ollamaModels.configure(system);
     $('#loraBaseUrl').value = system.ollama_base_url;
     $('#evalBaseUrl').value = system.ollama_base_url;
     if (!system.gguf_tools_available) $('#ollamaNotice').textContent = t('toolsMissing');
+    ggufSplitAvailable = system.gguf_split_available !== false;
+    if (repoGgufFiles.length) renderRepoGgufOptions();
     if (system.lm_eval_available === false) {
       $('#evalNotice').textContent = '目前映像缺少 lm-eval，請重新建置 WebUI image（docker compose up --build -d）後再執行評測。';
       const button = $('#evalSubmitButton'); button.disabled = true; button.dataset.unavailable = '1';

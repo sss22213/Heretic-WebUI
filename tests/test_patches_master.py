@@ -1753,11 +1753,11 @@ def test_a_scorer_has_no_limit_unless_the_config_gives_it_one(patched):
 
 
 def test_the_webui_names_the_scorers_heretic_runs_by_default(patched):
-    # A job with a refusal limit has to name the scorers to give one of them
-    # the limit. They must be the ones Heretic would have run anyway, in its
-    # order: the trial a job exports is picked by its position in a list
-    # sorted by the objectives in that order.
-    from app.main import MASTER_REFUSAL_SCORER, MASTER_SCORERS
+    # A job with a refusal limit or a KL limit has to name the scorers to give
+    # one of them its limit. They must be the ones Heretic would have run
+    # anyway, in its order: the trial a job exports is picked by its position
+    # in a list sorted by the objectives in that order.
+    from app.main import MASTER_KL_SCORER, MASTER_REFUSAL_SCORER, MASTER_SCORERS
 
     default = _keyword(_settings_field(patched, "scorers").value, "default")
     assert isinstance(default, ast.List)
@@ -1770,6 +1770,7 @@ def test_the_webui_names_the_scorers_heretic_runs_by_default(patched):
         )
     assert tuple(entries) == MASTER_SCORERS
     assert MASTER_REFUSAL_SCORER == MASTER_SCORERS[0][0]
+    assert MASTER_KL_SCORER == MASTER_SCORERS[1][0]
 
 
 def _constraint_values(patched, limits: dict[str, float | None], values: dict[str, float]):
@@ -1798,6 +1799,13 @@ def test_constraint_values_say_how_far_a_score_is_above_its_limit(patched):
     assert below["Keywords"] < 0 and below["KL divergence"] == -0.25
     # A limit of zero is a limit.
     assert _constraint_values(patched, {"Keywords": 0.0}, {"Keywords": 0.02}) == {"Keywords": 0.02}
+    # Two limits: each score against its own, in its own unit. The sampler adds
+    # up what is above zero, so 3 refusals in 100 count like 0.03 of KL.
+    both = _constraint_values(
+        patched, {"Keywords": 0.4, "KL divergence": 0.12}, {"Keywords": float(43 / 100), "KL divergence": 0.084}
+    )
+    assert list(both) == ["Keywords", "KL divergence"]
+    assert both["Keywords"] == pytest.approx(0.03) and both["KL divergence"] == pytest.approx(-0.036)
 
 
 def _objective(patched) -> ast.FunctionDef:
