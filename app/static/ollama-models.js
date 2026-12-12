@@ -11,6 +11,13 @@
 //
 // Everything Ollama sends (names, templates, licenses) is untrusted text and
 // goes through esc() or textContent; attributes carry list indices, not names.
+//
+// Each row can also be pushed to ollama.com (POST /api/ollama/push): the push
+// is a background task of the server's, one at a time, run by the Ollama
+// server itself. Its card above the list follows GET /api/ollama/push, polled
+// every second while the push is active and every ten seconds otherwise, only
+// while the page is open and the tab visible (app.js calls openPage() and
+// leavePage()); the task comes from the server, so a reload shows it again.
 
 const ollamaModels = (() => {
   // Seconds the browser waits past the server's deadline for its answer.
@@ -21,6 +28,13 @@ const ollamaModels = (() => {
     details: new Map(), lastImport: null,
     pendingDelete: null, deleting: false, returnFocus: null,
   };
+  // The push to ollama.com: the server's current or last task, the stored
+  // namespace, the open form (one at a time, drawn from here like the details)
+  // and the action under way ('cancel', 'retry' or 'remove').
+  const push = {
+    task: null, namespace: null, loaded: false, error: null, timer: 0, request: 0, accountRequest: 0,
+    form: null, busy: '', actionError: null, shape: '',
+  };
   const el = (selector) => document.querySelector(selector);
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
@@ -30,14 +44,18 @@ const ollamaModels = (() => {
   const pageOpen = () => el('#ollamaView')?.classList.contains('active');
   const typedAddress = () => (el('#ollamaBaseUrl')?.value || '').trim();
 
-  // fetch with a deadline of its own; never throws.
-  async function request(path, { method = 'GET', seconds, signal } = {}) {
+  // fetch with a deadline of its own; never throws. `body` is sent as JSON.
+  async function request(path, { method = 'GET', seconds, signal, body } = {}) {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), seconds * 1000);
     const forward = () => controller.abort();
     signal?.addEventListener('abort', forward);
+    const headers = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
     try {
-      const response = await fetch(path, { method, signal: controller.signal, headers: { Accept: 'application/json' } });
+      const response = await fetch(path, {
+        method, signal: controller.signal, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      });
       const data = await response.json().catch(() => ({}));
       return { ok: response.ok, status: response.status, data };
     } catch (error) {
@@ -162,11 +180,17 @@ const ollamaModels = (() => {
 
   function renderModel(model, index) {
     const open = panel.details.get(index)?.open;
+    // The server marks what its tasks use; the active push is marked here too,
+    // so its models show as in use without waiting for the list to reload.
+    const inUse = model.in_use || pushUse(model.name);
+    const pushing = push.task?.active ? push.task : null;
+    const formOpen = push.form?.name === model.name;
     const badges = [
       model.loaded ? `<span class="status-badge loaded" title="${esc(model.expires_at ? t('omLoadedUntil', { time: when(model.expires_at) }) : '')}">${esc(t('omLoaded'))}${model.size_vram ? ` · ${esc(formatBytes(model.size_vram))}` : ''}</span>` : '',
-      model.in_use ? `<span class="status-badge running" title="${esc(model.in_use)}">${esc(t('omInUse'))}</span>` : '',
+      inUse ? `<span class="status-badge running" title="${esc(inUse)}">${esc(t('omInUse'))}</span>` : '',
     ].join('');
-    const deleteLabel = model.in_use ? model.in_use : t('omDeleteModel', { name: model.name });
+    const deleteLabel = inUse || t('omDeleteModel', { name: model.name });
+    const pushTitle = inUse || (pushing ? t('opBusyTitle', { target: pushing.target }) : t('opPushTitle', { name: model.name }));
     return `
       <article class="ollama-model" data-om-model="${index}">
         <div class="ollama-model-main">
@@ -177,10 +201,12 @@ const ollamaModels = (() => {
           </div>
           <div class="ollama-model-actions">
             <button type="button" class="secondary" data-om-toggle="${index}" data-om-key="toggle-${index}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="ollamaModelDetails${index}">${esc(t(open ? 'omHideDetails' : 'omShowDetails'))}</button>
-            <button type="button" class="model-delete" data-om-delete="${index}" data-om-key="delete-${index}" ${model.in_use ? 'disabled' : ''} title="${esc(deleteLabel)}" aria-label="${esc(deleteLabel)}">×</button>
+            <button type="button" class="secondary" data-op-open="${index}" data-om-key="push-${index}" aria-expanded="${formOpen ? 'true' : 'false'}" aria-controls="ollamaPushForm${index}" ${inUse || pushing ? 'disabled' : ''} title="${esc(pushTitle)}" aria-label="${esc(t('opPushTitle', { name: model.name }))}">${esc(t('opPushButton'))}</button>
+            <button type="button" class="model-delete" data-om-delete="${index}" data-om-key="delete-${index}" ${inUse ? 'disabled' : ''} title="${esc(deleteLabel)}" aria-label="${esc(deleteLabel)}">×</button>
           </div>
         </div>
         <div class="ollama-model-details" id="ollamaModelDetails${index}" ${open ? '' : 'hidden'}>${open ? renderDetails(index) : ''}</div>
+        <div class="ollama-push-form-region" id="ollamaPushForm${index}" ${formOpen ? '' : 'hidden'}>${formOpen ? pushFormHtml(index) : ''}</div>
       </article>`;
   }
 
@@ -188,17 +214,24 @@ const ollamaModels = (() => {
     const status = el('#ollamaManagerStatus');
     const list = el('#ollamaManagerList');
     if (!status || !list) return;
-    // Re-rendering replaces the buttons; keep the keyboard where it was.
-    const focusKey = document.activeElement?.dataset?.omKey;
+    // Re-rendering replaces the buttons; keep the keyboard where it was (and
+    // the caret, in the push form's name field).
+    const focused = document.activeElement;
+    const focusKey = focused?.dataset?.omKey;
+    const caret = focusKey && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd] : null;
     const data = panel.data;
+    // A push form of a model no longer in the list closes.
+    if (push.form && panel.phase === 'ok' && !data.models.some((model) => model.name === push.form.name)) push.form = null;
     el('#ollamaManagerCount').textContent = panel.phase === 'ok' ? number(data.count) : '—';
     list.setAttribute('aria-busy', panel.phase === 'loading' ? 'true' : 'false');
     if (panel.phase === 'idle') {
       status.innerHTML = ''; list.innerHTML = '';
     } else if (panel.phase === 'loading') {
       status.innerHTML = `<div class="ollama-state loading"><span class="ollama-spinner" aria-hidden="true"></span><span>${esc(t('omLoading', { address: panel.address || '—', seconds: panel.timeouts.list }))}</span></div>`;
-      // The same server's list stays, dimmed, until the answer replaces it.
+      // The same server's list stays, dimmed, until the answer replaces it
+      // (drawn again from it, so a push form opened or closed meanwhile shows).
       if (!panel.data) list.innerHTML = '';
+      else if (panel.data.models.length) list.innerHTML = panel.data.models.map(renderModel).join('');
     } else if (panel.phase === 'ok') {
       status.innerHTML = renderSummary(data);
       list.innerHTML = data.models.length
@@ -208,7 +241,13 @@ const ollamaModels = (() => {
       status.innerHTML = renderProblem(panel.problem);
       list.innerHTML = '';
     }
-    if (focusKey) list.querySelector(`[data-om-key="${focusKey}"]`)?.focus();
+    if (focusKey) {
+      const target = list.querySelector(`[data-om-key="${focusKey}"]`);
+      target?.focus();
+      if (caret && target?.setSelectionRange) target.setSelectionRange(caret[0], caret[1]);
+    }
+    updateForm();
+    renderPush();
   }
 
   function renderDetails(index) {
@@ -297,7 +336,7 @@ const ollamaModels = (() => {
 
   function openDelete(index, trigger) {
     const model = panel.data?.models[index];
-    if (!model || model.in_use) return;
+    if (!model || model.in_use || pushUse(model.name)) return;
     // Deleted from the server the list came from, which the dialog names.
     panel.pendingDelete = { name: model.name, size: model.size, address: panel.data.base_url || panel.address };
     panel.returnFocus = trigger;
@@ -364,6 +403,633 @@ const ollamaModels = (() => {
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   }
 
+  // --- push to ollama.com ---------------------------------------------------
+
+  const PUSH_POLL = { active: 1000, idle: 10000 };
+  // Seconds the browser waits: the account check is one /api/me within the
+  // server's 15 s, the copy's removal one list and one delete within its 30 s;
+  // the other calls answer at once.
+  const PUSH_SECONDS = { status: 10, account: 15 + BROWSER_MARGIN, start: 15, cancel: 10, removeCopy: 60 };
+  const PUSH_PLACEHOLDER = 'your-name/model:tag';
+  // The hub name rules the server checks (Ollama's types/model/name.go and the
+  // import form's 80-character segments), so obvious mistakes show while typing.
+  const NAMESPACE_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
+  const PART_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+  const SEGMENT_LIMIT = 80;
+
+  // A model name as Ollama compares it (canonical_model_name in app/ollama_models.py).
+  function canonicalName(name) {
+    let value = String(name || '').trim().toLowerCase().replace(/^registry\.ollama\.ai\//, '');
+    if (value.startsWith('library/') && !value.slice(8).includes('/')) value = value.slice(8);
+    if (!value.split('/').pop().includes(':')) value += ':latest';
+    return value;
+  }
+
+  // Why a model is in use by the active push, as the server words it; null when it is not.
+  function pushUse(name) {
+    const task = push.task;
+    if (!task?.active) return null;
+    const own = canonicalName(name);
+    return [task.source, task.target].some((item) => canonicalName(item) === own)
+      ? t('opInUseReason', { source: task.source, target: task.target }) : null;
+  }
+
+  const namespaceOf = (text) => {
+    const value = String(text || '').trim();
+    return value.includes('/') ? value.split('/')[0] : '';
+  };
+  const withTag = (text) => {
+    const value = String(text || '').trim();
+    return value.split('/').pop().includes(':') ? value : `${value}:latest`;
+  };
+  // The model's own name and tag under a namespace: hf.co/org/repo:Q4_K_M becomes <namespace>/repo:Q4_K_M.
+  const defaultTarget = (source, namespace) => {
+    const own = String(source).split('/').pop();
+    return namespace ? `${namespace}/${own}` : own;
+  };
+
+  // What is wrong with a hub name, as [key, variables]; null when nothing is.
+  function targetProblem(text) {
+    const value = String(text || '').trim();
+    if (!value) return ['opNameEmpty'];
+    if (value.length > 250) return ['opNameTooLong', { count: number(value.length) }];
+    const pieces = value.split('/');
+    if (pieces.length > 2) return ['opNameSlashes'];
+    if (pieces.length === 1 || !pieces[0]) return ['opNameNoNamespace'];
+    const [namespace, rest] = pieces;
+    if (/[.:]/.test(namespace)) return ['opNameNamespaceHost'];
+    const colon = rest.indexOf(':');
+    const model = colon < 0 ? rest : rest.slice(0, colon);
+    const tag = colon < 0 ? null : rest.slice(colon + 1);
+    const segments = [['namespace', namespace], ['model', model]].concat(tag === null ? [] : [['tag', tag]]);
+    for (const [part, segment] of segments) {
+      if (!segment) return part === 'tag' ? ['opNameTagEmpty'] : ['opNamePartEmpty', { part: t(`opPart_${part}`) }];
+      if (segment.length > SEGMENT_LIMIT) {
+        return ['opNamePartLong', { part: t(`opPart_${part}`), value: segment, count: number(segment.length), limit: SEGMENT_LIMIT }];
+      }
+    }
+    if (!NAMESPACE_PATTERN.test(namespace)) return ['opNameNamespaceChars'];
+    if (namespace.toLowerCase() === 'library') return ['opNameLibrary'];
+    if (!PART_PATTERN.test(model)) return ['opNameModelChars'];
+    if (tag !== null && tag.includes(':')) return ['opNameColons'];
+    if (tag !== null && !PART_PATTERN.test(tag)) return ['opNameTagChars'];
+    return null;
+  }
+
+  // A refused or failed call in words: the server's own (zh-TW) detail, or what the browser saw.
+  function refusalText(result) {
+    if (result.browserTimeout) return t('omReasonBrowser', { seconds: result.seconds });
+    if (result.offline) return t('omWebuiOffline');
+    const detail = result.data?.detail;
+    if (Array.isArray(detail)) return detail.map((item) => item.msg).join(', ');
+    return detail || `HTTP ${result.status}`;
+  }
+
+  // A link only to ollama.com over https; any other address the server relays stays text.
+  function ollamaLink(url, label) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && (parsed.hostname === 'ollama.com' || parsed.hostname.endsWith('.ollama.com'))) {
+        return `<a href="${esc(parsed.href)}" target="_blank" rel="noopener noreferrer">${esc(label || url)}</a>`;
+      }
+    } catch (_) { /* not an address */ }
+    return `<code>${esc(url)}</code>`;
+  }
+
+  function durationText(seconds) {
+    const value = Math.max(0, Number(seconds) || 0);
+    const [amount, unit] = value < 90 ? [Math.round(value), 'second']
+      : value < 5400 ? [Math.round(value / 60), 'minute'] : [Math.round(value / 360) / 10, 'hour'];
+    try {
+      return new Intl.NumberFormat(state.locale, { style: 'unit', unit, unitDisplay: 'long', maximumFractionDigits: 1 }).format(amount);
+    } catch (_) { return `${amount} ${unit}`; }
+  }
+
+  // Unchanged text and markup are not rewritten, so a poll keeps a selection
+  // or a button under the pointer.
+  const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+  const setHtml = (node, html) => { if (node && node.opHtml !== html) { node.innerHTML = html; node.opHtml = html; } };
+
+  // The form under a model's row. Its parts that change while typing or with
+  // the account check are filled by updateForm(), never the field itself.
+  function pushFormHtml(index) {
+    const form = push.form;
+    const id = `ollamaPushTarget${index}`;
+    return `
+      <form class="ollama-push-form" data-op-form novalidate aria-labelledby="ollamaPushFormTitle${index}">
+        <h3 id="ollamaPushFormTitle${index}">${esc(t('opTitle'))}</h3>
+        <dl class="ollama-facts ollama-push-source">
+          <div><dt>${esc(t('opSource'))}</dt><dd>${esc(form.name)}</dd></div>
+          <div><dt>${esc(t('opServer'))}</dt><dd>${esc(form.address || '—')}</dd></div>
+        </dl>
+        <div class="field">
+          <label for="${id}">${esc(t('opTargetLabel'))}</label>
+          <input id="${id}" data-op-target data-om-key="push-target" value="${esc(form.value)}" placeholder="${esc(PUSH_PLACEHOLDER)}" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="${id}Help ${id}Problem">
+          <small id="${id}Help">${esc(t('opTargetHelp'))}</small>
+          <small class="field-warning" id="${id}Problem" data-op-problem hidden></small>
+        </div>
+        <p class="ollama-push-copy-note" data-op-copy-note hidden></p>
+        <div class="ollama-push-account" data-op-account aria-live="polite"></div>
+        <ul class="ollama-push-notes">${['opNoteSignin', 'opNoteLimit', 'opNoteHub'].map((key) => `<li>${esc(t(key))}</li>`).join('')}</ul>
+        <p class="ollama-push-alert" data-op-busy hidden></p>
+        <p class="ollama-push-alert" data-op-form-error role="alert" hidden></p>
+        <div class="ollama-push-actions">
+          <button type="button" class="secondary" data-op-close data-om-key="push-close">${esc(t('opClose'))}</button>
+          <button type="submit" class="primary" data-op-start data-om-key="push-start">${esc(t('opStart'))}</button>
+        </div>
+      </form>`;
+  }
+
+  // The answer of GET /api/ollama/push/account, as the contract lists its kinds.
+  function accountHtml(form) {
+    const account = form.account;
+    if (!account || account.phase === 'loading') {
+      return `<p class="ollama-details-note"><span class="ollama-spinner" aria-hidden="true"></span>${esc(t('opAccountChecking'))}</p>`;
+    }
+    const result = account.result;
+    const data = result.ok ? (result.data || {}) : {};
+    const multiline = (text) => (text ? `<p class="ollama-push-multiline">${esc(text)}</p>` : '');
+    const raw = (text) => (text ? `<div class="ollama-push-raw"><span>${esc(t('opRawText'))}</span><pre>${esc(text)}</pre></div>` : '');
+    const hint = (key) => `<p class="ollama-push-hint">${esc(t(key))}</p>`;
+    let tone = 'warn';
+    let body;
+    if (!result.ok) {
+      body = `<p>${esc(t('opAccountFailed', { error: refusalText(result) }))}</p>`;
+    } else if (data.status === 'signed_in') {
+      const user = String(data.user || '');
+      const namespace = namespaceOf(form.value);
+      body = `<p>${esc(t('opAccountSignedIn', { user }))}${data.plan ? ` <small>(${esc(data.plan)})</small>` : ''}</p>`;
+      if (namespace && user && namespace.toLowerCase() !== user.toLowerCase()) body += `<p>${esc(t('opAccountMismatch', { namespace, user }))}</p>`;
+      else tone = 'ok';
+    } else if (data.status === 'not_signed_in') {
+      body = `<p><strong>${esc(t('opAccountNotSignedIn'))}</strong></p>${multiline(data.detail)}`
+        + `${data.signin_url ? `<p>${ollamaLink(data.signin_url, t('opSigninLink'))}</p>` : ''}${raw(data.raw)}${hint('opAccountNotSignedInHint')}`;
+    } else if (data.status === 'unreachable') {
+      // The reason in the page's language, as the list states it; the technical error after it.
+      const key = `omReason_${data.reason}`;
+      const reason = t(key) === key ? (data.message || data.detail || data.reason || '') : t(key);
+      body = `<p><strong>${esc(t('opAccountUnreachable'))}</strong></p><p>${esc(t('omReason'))} ${esc(reason)}</p>`
+        + `${data.error && !reason.includes(data.error) ? `<p class="ollama-push-hint"><code>${esc(data.error)}</code></p>` : ''}${hint('opAccountUnreachableHint')}`;
+    } else {
+      body = `<p><strong>${esc(t('opAccountUnknown'))}</strong>${data.http_status ? ` <code>HTTP ${esc(data.http_status)}</code>` : ''}</p>`
+        + `${multiline(data.detail)}${raw(data.raw)}${hint('opAccountUnknownHint')}`;
+    }
+    return `<div class="ollama-push-account-body ${tone}">${body}</div>`
+      + `<button type="button" class="chart-button" data-op-recheck data-om-key="push-recheck">${esc(t('opRecheck'))}</button>`;
+  }
+
+  function updateForm() {
+    const form = push.form;
+    const node = el('[data-op-form]');
+    if (!form || !node) return;
+    const problem = targetProblem(form.value);
+    const problemNode = node.querySelector('[data-op-problem]');
+    problemNode.hidden = !problem;
+    setText(problemNode, problem ? t(problem[0], problem[1]) : '');
+    node.querySelector('[data-op-target]').setAttribute('aria-invalid', problem ? 'true' : 'false');
+    const copyNote = node.querySelector('[data-op-copy-note]');
+    copyNote.hidden = Boolean(problem);
+    const same = canonicalName(form.value) === canonicalName(form.name);
+    setText(copyNote, problem ? '' : (same ? t('opNoCopyNote') : t('opCopyNote', { target: withTag(form.value) })));
+    setHtml(node.querySelector('[data-op-account]'), accountHtml(form));
+    const active = push.task?.active ? push.task : null;
+    const busy = node.querySelector('[data-op-busy]');
+    busy.hidden = !active;
+    setText(busy, active ? t('opFormBusy', { target: active.target }) : '');
+    const error = node.querySelector('[data-op-form-error]');
+    error.hidden = !form.error;
+    setText(error, form.error || '');
+    const start = node.querySelector('[data-op-start]');
+    start.disabled = Boolean(problem) || form.starting || Boolean(active);
+    setText(start, t(form.starting ? 'opStarting' : 'opStart'));
+  }
+
+  // `value` reopens the form with a name to correct (after a failed push).
+  function openPushForm(index, value = null) {
+    const model = panel.data?.models[index];
+    if (!model) return;
+    if (push.form?.name === model.name && value === null) { closePushForm(); return; }
+    push.form = {
+      name: model.name, address: panel.data.base_url || panel.address,
+      value: value ?? defaultTarget(model.name, push.namespace), edited: value !== null,
+      account: { phase: 'loading' }, error: null, starting: false,
+    };
+    render();
+    const input = el('[data-op-target]');
+    if (input) {
+      // Without a namespace yet, the caret waits where it goes.
+      const caret = namespaceOf(input.value) ? input.value.length : 0;
+      input.focus();
+      input.setSelectionRange(caret, caret);
+      input.closest('.ollama-model')?.scrollIntoView({ block: 'nearest' });
+    }
+    checkAccount();
+  }
+
+  function closePushForm() {
+    const name = push.form?.name;
+    push.form = null;
+    push.accountRequest += 1;
+    render();
+    const index = (panel.data?.models || []).findIndex((model) => model.name === name);
+    if (index >= 0) el(`[data-op-open="${index}"]`)?.focus();
+  }
+
+  async function checkAccount() {
+    const form = push.form;
+    if (!form) return;
+    const id = ++push.accountRequest;
+    form.account = { phase: 'loading' };
+    updateForm();
+    const result = await request(`/api/ollama/push/account${query({ base_url: form.address })}`, { seconds: PUSH_SECONDS.account });
+    if (id !== push.accountRequest || push.form !== form) return;
+    form.account = { phase: 'done', result };
+    // An empty namespace becomes the signed-in account's.
+    const user = result.ok && result.data?.status === 'signed_in' ? String(result.data.user || '') : '';
+    if (user && !namespaceOf(form.value)) {
+      form.value = `${user}/${form.value.trim().replace(/^\/+/, '')}`;
+      const input = el('[data-op-target]');
+      if (input) input.value = form.value;
+    }
+    updateForm();
+  }
+
+  function noteTyping(input) {
+    const form = push.form;
+    if (!form) return;
+    form.value = input.value;
+    form.edited = true;
+    form.error = null;
+    updateForm();
+  }
+
+  async function startFromForm() {
+    const form = push.form;
+    if (!form || form.starting || push.task?.active) return;
+    if (targetProblem(form.value)) { el('[data-op-target]')?.focus(); return; }
+    form.starting = true;
+    form.error = null;
+    updateForm();
+    const outcome = await startPush({
+      source: form.name, target: form.value.trim(), base_url: form.address || null,
+      replace_existing: false, ignore_namespace_mismatch: false,
+    });
+    form.starting = false;
+    if (push.form !== form) return;
+    if (outcome.ok) {
+      push.form = null;
+      render();
+      showPushCard();
+    } else {
+      form.error = outcome.message;
+      updateForm();
+    }
+  }
+
+  // POST /api/ollama/push; the server's message when it refuses.
+  async function startPush(body) {
+    const result = await request('/api/ollama/push', { method: 'POST', body, seconds: PUSH_SECONDS.start });
+    const task = result.ok ? result.data?.task : null;
+    if (task) {
+      // A poll sent before the start would bring back the task before it.
+      push.request += 1;
+      Object.assign(push, { task, loaded: true, error: null, actionError: null });
+      if (task.namespace) push.namespace = task.namespace;
+      renderPush();
+      schedulePush();
+      refresh();
+      toast(t('opStarted', { target: task.target }));
+      return { ok: true };
+    }
+    // Another push runs, or the answer did not come in time: show what the server has.
+    if (result.browserTimeout || result.status === 409) loadPush().then(schedulePush);
+    return { ok: false, message: refusalText(result) };
+  }
+
+  function showPushCard() {
+    const card = el('#ollamaPush');
+    if (!card || card.hidden) return;
+    card.scrollIntoView({ block: 'nearest' });
+    card.querySelector('#ollamaPushTitle')?.focus({ preventScroll: true });
+  }
+
+  async function cancelPush() {
+    const task = push.task;
+    if (!task?.active || task.status === 'cancelling' || push.busy) return;
+    if (!window.confirm(t('opConfirmCancel', { target: task.target }))) return;
+    push.busy = 'cancel';
+    push.actionError = null;
+    renderPush();
+    const result = await request('/api/ollama/push/cancel', { method: 'POST', seconds: PUSH_SECONDS.cancel });
+    push.busy = '';
+    if (result.ok && result.data?.task) {
+      push.request += 1;
+      push.task = result.data.task;
+      toast(t('opCancelSent'));
+    } else if (result.status !== 409) {
+      push.actionError = refusalText(result);
+    }
+    renderPush();
+    // 409: it had ended meanwhile; the next answer shows how.
+    if (!result.ok) loadPush().then(schedulePush);
+    else schedulePush();
+  }
+
+  // The same push again. The flags the last request carried stay, since a
+  // retry after target_exists can still end in namespace_mismatch.
+  async function retryPush(action) {
+    const task = push.task;
+    if (!task || task.active || push.busy) return;
+    if (action === 'replace' && !window.confirm(t('opConfirmReplace', { target: task.target, source: task.source }))) return;
+    push.busy = 'retry';
+    push.actionError = null;
+    renderPush();
+    const outcome = await startPush({
+      source: task.source, target: task.target, base_url: task.base_url || null,
+      replace_existing: Boolean(task.replace_existing) || action === 'replace',
+      ignore_namespace_mismatch: Boolean(task.ignore_namespace_mismatch) || action === 'ignore',
+    });
+    push.busy = '';
+    if (!outcome.ok) push.actionError = outcome.message;
+    renderPush();
+    if (outcome.ok) showPushCard();
+  }
+
+  function editTarget() {
+    const task = push.task;
+    if (!task) return;
+    const index = (panel.data?.models || []).findIndex((model) => canonicalName(model.name) === canonicalName(task.source));
+    if (index < 0) {
+      push.actionError = t('opModelGone', { name: task.source });
+      renderPush();
+      return;
+    }
+    openPushForm(index, task.target);
+  }
+
+  async function removeCopy() {
+    const task = push.task;
+    if (!task?.copy_removable || push.busy) return;
+    if (!window.confirm(t('opConfirmRemoveCopy', { target: task.target, source: task.source }))) return;
+    push.busy = 'remove';
+    push.actionError = null;
+    renderPush();
+    const result = await request('/api/ollama/push/remove-copy', { method: 'POST', seconds: PUSH_SECONDS.removeCopy });
+    push.busy = '';
+    if (result.ok && result.data?.status === 'ok') {
+      if (result.data.task) { push.request += 1; push.task = result.data.task; }
+      toast(t('opCopyRemovedToast', { name: result.data.removed || task.target }));
+    } else {
+      push.actionError = refusalText(result);
+    }
+    renderPush();
+    // The list has one name fewer, or may not be what it showed any more.
+    if (result.ok || result.browserTimeout || [404, 504].includes(result.status)) refresh();
+    // A refusal changes what is offered (404: the copy is gone).
+    if (!result.ok) loadPush();
+  }
+
+  async function copyCommand(button) {
+    const code = button.parentElement?.querySelector('[data-op-command]');
+    if (!code) return;
+    // The clipboard API needs a secure page; otherwise the command is selected.
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      toast(t('opCopied'));
+    } catch (_) {
+      window.getSelection().selectAllChildren(code);
+      toast(t('opCopyFailed'));
+    }
+  }
+
+  // The main action goes last, rightmost like the form's start button (on top on a phone).
+  function retryHtml(task) {
+    const kind = task.status === 'cancelled' ? 'cancelled' : task.error_kind;
+    const disabled = push.busy ? ' disabled' : '';
+    const button = (action, label, style = 'secondary') => `<button type="button" class="${style}" data-op-retry="${action}" data-op-key="retry-${action}"${disabled}>${esc(label)}</button>`;
+    const edit = `<button type="button" class="secondary" data-op-edit data-op-key="edit"${disabled}>${esc(t('opEditName'))}</button>`;
+    let note = '';
+    let buttons;
+    if (kind === 'target_exists') {
+      note = t('opReplaceNote', { target: task.target, source: task.source });
+      buttons = [edit, button('replace', t('opReplaceButton', { target: task.target }), 'danger')];
+    } else if (kind === 'namespace_mismatch') {
+      note = t('opMismatchNote', { namespace: task.namespace, user: task.signed_in_as || t('opUnknownUser') });
+      buttons = [edit, button('ignore', t('opIgnoreButton', { namespace: task.namespace }))];
+    } else if (kind === 'not_found') {
+      buttons = [`<button type="button" class="secondary" data-om-retry data-op-key="refresh">${esc(t('opRefreshList'))}</button>`];
+    } else if (kind === 'not_signed_in') {
+      buttons = [edit, button('plain', t('opRetrySignedIn'))];
+    } else {
+      buttons = [edit, button('plain', t(kind === 'cancelled' ? 'opRetryCancelled' : 'opRetry'))];
+    }
+    return `${note ? `<p class="ollama-push-multiline">${esc(note)}</p>` : ''}<div class="ollama-push-actions">${buttons.join('')}</div>`;
+  }
+
+  // The name the push copied the model to on the server, and its removal.
+  function copyHtml(task) {
+    if (task.copy_removed) return `<p class="ollama-push-hint">${esc(t('opCopyRemoved', { target: task.target }))}</p>`;
+    if (!task.copy_removable) return '';
+    return `
+      <div class="ollama-push-copy">
+        <p>${esc(t('opCopyKept', { target: task.target }))}</p>
+        <p class="ollama-push-hint">${esc(t('opCopyRemoveHelp', { target: task.target, source: task.source }))}</p>
+        ${task.status === 'completed' ? '' : `<p class="ollama-push-hint">${esc(t('opCopyKeepForRetry'))}</p>`}
+        <button type="button" class="secondary" data-op-remove-copy data-op-key="remove-copy"${push.busy ? ' disabled' : ''}>${esc(t(push.busy === 'remove' ? 'opRemovingCopy' : 'opRemoveCopy', { target: task.target }))}</button>
+      </div>`;
+  }
+
+  function outcomeHtml(task) {
+    const replaced = task.replaced_existing ? `<p class="ollama-push-hint">${esc(t('opReplacedNote', { target: task.target }))}</p>` : '';
+    if (task.status === 'completed') {
+      return `
+        <div class="ollama-push-outcome completed">
+          <p>${esc(t('opDoneText'))} ${task.hub_url ? ollamaLink(task.hub_url) : `<code>${esc(task.target)}</code>`}</p>
+          ${task.pull_command ? `<p class="ollama-push-hint">${esc(t('opPullLabel'))}</p><div class="ollama-push-command"><code data-op-command>${esc(task.pull_command)}</code><button type="button" class="chart-button" data-op-copy data-op-key="copy">${esc(t('opCopy'))}</button></div>` : ''}
+          ${replaced}
+          <p class="ollama-push-hint">${esc(t('opNoteHub'))}</p>
+        </div>${copyHtml(task)}`;
+    }
+    if (!['failed', 'cancelled'].includes(task.status)) return '';
+    const cancelled = task.status === 'cancelled';
+    // Ollama's own words keep their line breaks; the server's zh-TW text too.
+    const parts = [
+      cancelled ? `<p>${esc(t('opCancelledText'))}</p>` : '',
+      task.error ? `<p class="ollama-push-multiline${cancelled ? ' ollama-push-hint' : ''}">${esc(task.error)}</p>` : '',
+      task.raw_error ? `<div class="ollama-push-raw"><span>${esc(t('opRawText'))}</span><pre>${esc(task.raw_error)}</pre></div>` : '',
+      task.signin_url ? `<p>${ollamaLink(task.signin_url, t('opSigninLink'))}</p>` : '',
+      replaced,
+    ];
+    return `<div class="ollama-push-outcome ${cancelled ? 'cancelled' : 'failed'}">${parts.join('')}${retryHtml(task)}</div>${copyHtml(task)}`;
+  }
+
+  function pushCardHtml() {
+    const task = push.task;
+    const stale = push.error ? `<p class="ollama-push-alert" role="status">${esc(t('opStatusError', { error: push.error }))}</p>` : '';
+    if (!task) return stale;
+    const cancelling = task.status === 'cancelling' || push.busy === 'cancel';
+    const meta = [
+      task.base_url ? `<span class="ollama-address" title="${esc(task.base_url)}">${esc(task.base_url)}</span>` : '',
+      task.signed_in_as ? `<span>${esc(t('opMetaAccount', { user: task.signed_in_as }))}</span>` : '',
+      task.started_at || task.created_at ? `<span>${esc(t('opMetaStarted', { time: when(task.started_at || task.created_at) }))}</span>` : '',
+      task.finished_at ? `<span>${esc(t('opMetaFinished', { time: when(task.finished_at) }))}</span>` : '',
+    ].join('');
+    const warnings = (task.warnings || []).length
+      ? `<ul class="ollama-push-warnings">${task.warnings.map((text) => `<li>${esc(text)}</li>`).join('')}</ul>` : '';
+    const active = task.active ? `
+      <div class="ollama-push-cancel">
+        <button type="button" class="danger" data-op-cancel data-op-key="cancel"${cancelling || push.busy ? ' disabled' : ''}>${esc(t(cancelling ? 'opCancelling' : 'opCancel'))}</button>
+        <p>${esc(t('opCancelHelp'))}</p>
+      </div>
+      <p class="ollama-push-hint">${esc(t('opRunsInOllama', { idle: durationText(task.idle_timeout ?? 600) }))}</p>` : '';
+    return `
+      ${stale}
+      <div class="ollama-push-head">
+        <span class="status-badge ${task.active ? 'running' : esc(task.status)}">${esc(t(`opStatus_${task.status}`))}</span>
+        <h3 id="ollamaPushTitle" tabindex="-1">${esc(t('opTitle'))}</h3>
+        <span class="ollama-push-percent" data-op-live="percent"></span>
+      </div>
+      <p class="ollama-push-names"><code>${esc(task.source)}</code><span class="ollama-push-arrow" aria-hidden="true">→</span><span class="sr-only">${esc(t('opArrow'))}</span><code>${esc(task.target)}</code></p>
+      <div class="ollama-summary ollama-push-meta">${meta}</div>
+      <div class="progress-track" role="progressbar" aria-label="${esc(t('opProgress'))}" aria-valuemin="0" aria-valuemax="100" data-op-live="track"><div data-op-live="bar"></div></div>
+      <dl class="ollama-facts ollama-push-stats">
+        <div><dt>${esc(t('opStatOllama'))}</dt><dd data-op-live="line"></dd></div>
+        <div><dt>${esc(t('opStatBytes'))}</dt><dd data-op-live="bytes"></dd></div>
+        ${task.active ? `<div><dt>${esc(t('opStatRate'))}</dt><dd data-op-live="rate"></dd></div><div><dt>${esc(t('opStatEta'))}</dt><dd data-op-live="eta"></dd></div>` : ''}
+        <div><dt>${esc(t('opStatLayers'))}</dt><dd data-op-live="layers"></dd></div>
+      </dl>
+      ${warnings}${outcomeHtml(task)}${active}
+      ${push.actionError ? `<p class="ollama-push-alert" role="alert">${esc(push.actionError)}</p>` : ''}
+      <div class="ollama-push-log"><span>${esc(t('opLog'))}</span><pre data-op-live="log" tabindex="0"></pre></div>`;
+  }
+
+  // What changes with every poll: bytes, rate, status line and log.
+  function updatePushLive() {
+    const area = el('#ollamaPush');
+    const task = push.task;
+    if (!area || !task) return;
+    const live = (name) => area.querySelector(`[data-op-live="${name}"]`);
+    const done = Number(task.bytes_completed) || 0;
+    const total = Number(task.bytes_total) || 0;
+    let percent = task.percent !== null && task.percent !== undefined && Number.isFinite(Number(task.percent))
+      ? Number(task.percent) : (total ? (done * 100) / total : null);
+    if (task.status === 'completed') percent = 100;
+    if (percent !== null) percent = Math.min(100, Math.max(0, percent));
+    setText(live('percent'), percent === null ? '' : `${new Intl.NumberFormat(state.locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(percent)}%`);
+    const bar = live('bar');
+    if (bar) bar.style.width = `${percent ?? 0}%`;
+    const track = live('track');
+    if (track) {
+      if (percent === null) track.removeAttribute('aria-valuenow');
+      else track.setAttribute('aria-valuenow', percent.toFixed(1));
+    }
+    // Ollama's status text is English and raw; before the first one, what the task does.
+    setText(live('line'), task.status_line || (task.active ? t(`opPhase_${task.status}`, { target: task.target }) : '—'));
+    setText(live('bytes'), total ? `${formatBytes(done)} / ${formatBytes(total)}` : (done ? formatBytes(done) : '—'));
+    const rate = Number(task.rate_bytes_per_s) || 0;
+    setText(live('rate'), rate > 0 ? `${formatBytes(rate)}/s` : '—');
+    setText(live('eta'), rate > 0 && total > done ? t('opEta', { time: durationText((total - done) / rate) }) : '—');
+    setText(live('layers'), task.layers_seen ? `${number(task.layers_done || 0)} / ${number(task.layers_seen)}` : '—');
+    const log = live('log');
+    if (log) {
+      const text = (task.log || []).join('\n') || t('opLogEmpty');
+      if (log.textContent !== text) {
+        const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+        log.textContent = text;
+        if (nearBottom) log.scrollTop = log.scrollHeight;
+      }
+    }
+  }
+
+  // The card is redrawn when what it offers changes, otherwise only its live parts.
+  function renderPush() {
+    const area = el('#ollamaPush');
+    if (!area) return;
+    const task = push.task;
+    area.hidden = !task && !push.error;
+    if (area.hidden) {
+      area.innerHTML = '';
+      push.shape = '';
+    } else {
+      const shape = JSON.stringify([state.locale, push.busy, push.actionError, push.error, task && [
+        task.id, task.status, task.error_kind, task.error, task.raw_error, task.signin_url, task.hub_url, task.pull_command,
+        task.copy_removable, task.copy_removed, task.replaced_existing, task.signed_in_as, task.warnings, task.started_at, task.finished_at,
+      ]]);
+      if (shape !== push.shape) {
+        const focusKey = document.activeElement?.dataset?.opKey;
+        area.innerHTML = pushCardHtml();
+        push.shape = shape;
+        if (focusKey) area.querySelector(`[data-op-key="${focusKey}"]`)?.focus();
+      }
+      updatePushLive();
+    }
+    updateForm();
+  }
+
+  // What a poll brings that the rest of the panel needs: a push that started
+  // (here or in another tab) or ended changes which models are in use, and a
+  // finished copy puts the target name in the list.
+  function noteChange(previous, task) {
+    // A restarted WebUI no longer knows the push: its marks in the list go.
+    if (!task) { if (previous?.active && pageOpen()) refresh(); return; }
+    const same = previous && previous.id === task.id;
+    const started = task.active && !same;
+    const ended = same && previous.active && !task.active;
+    const copied = same && previous.status === 'copying' && task.status !== 'copying' && task.copied;
+    if ((started || ended || copied) && pageOpen()) refresh();
+    if (ended) toast(t(`opDone_${task.status}`, { target: task.target }));
+  }
+
+  async function loadPush() {
+    const id = ++push.request;
+    const result = await request('/api/ollama/push', { seconds: PUSH_SECONDS.status });
+    if (id !== push.request) return;
+    const data = result.ok ? result.data : null;
+    if (!data || typeof data !== 'object' || !('task' in data)) {
+      // The last task stays, under the reason it may be out of date.
+      push.error = data ? t('omBadAnswer') : refusalText(result);
+      renderPush();
+      return;
+    }
+    const previous = push.task;
+    const wasLoaded = push.loaded;
+    Object.assign(push, { task: data.task, loaded: true, error: null });
+    if (data.namespace !== undefined) {
+      const known = push.namespace;
+      push.namespace = data.namespace;
+      // A form opened before the stored namespace came in gets it, unless typed in.
+      const form = push.form;
+      if (form && !form.edited && !known && data.namespace && !namespaceOf(form.value)) {
+        form.value = defaultTarget(form.name, data.namespace);
+        const input = el('[data-op-target]');
+        if (input) input.value = form.value;
+      }
+    }
+    if (wasLoaded) noteChange(previous, push.task);
+    renderPush();
+  }
+
+  function stopPushPolling() {
+    window.clearTimeout(push.timer);
+    push.timer = 0;
+  }
+
+  function schedulePush() {
+    stopPushPolling();
+    if (document.hidden || !pageOpen()) return;
+    push.timer = window.setTimeout(async () => {
+      push.timer = 0;
+      await loadPush();
+      schedulePush();
+    }, push.task?.active ? PUSH_POLL.active : PUSH_POLL.idle);
+  }
+
+  async function openPage() {
+    stopPushPolling();
+    await loadPush();
+    schedulePush();
+  }
+
   // --- hooks for app.js -----------------------------------------------------
 
   function init() {
@@ -375,6 +1041,28 @@ const ollamaModels = (() => {
       else if (button.dataset.omToggle !== undefined) toggleDetails(Number(button.dataset.omToggle));
       else if (button.dataset.omDetailsRetry !== undefined) loadDetails(Number(button.dataset.omDetailsRetry));
       else if (button.dataset.omDelete !== undefined) openDelete(Number(button.dataset.omDelete), button);
+      else if (button.dataset.opOpen !== undefined) openPushForm(Number(button.dataset.opOpen));
+      else if (button.hasAttribute('data-op-close')) closePushForm();
+      else if (button.hasAttribute('data-op-recheck')) checkAccount();
+      else if (button.hasAttribute('data-op-cancel')) cancelPush();
+      else if (button.dataset.opRetry !== undefined) retryPush(button.dataset.opRetry);
+      else if (button.hasAttribute('data-op-edit')) editTarget();
+      else if (button.hasAttribute('data-op-remove-copy')) removeCopy();
+      else if (button.hasAttribute('data-op-copy')) copyCommand(button);
+    });
+    el('#ollamaManager').addEventListener('submit', (event) => {
+      if (!event.target.matches('[data-op-form]')) return;
+      event.preventDefault();
+      startFromForm();
+    });
+    el('#ollamaManager').addEventListener('input', (event) => { if (event.target.matches('[data-op-target]')) noteTyping(event.target); });
+    el('#ollamaManager').addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && event.target.closest?.('[data-op-form]')) closePushForm();
+    });
+    // The push polls only while someone can see it.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopPushPolling();
+      else if (pageOpen()) openPage();
     });
     // The address field is the panel's address too: a committed change reloads it.
     el('#ollamaBaseUrl').addEventListener('change', () => { if (pageOpen()) refresh(); });
@@ -404,5 +1092,5 @@ const ollamaModels = (() => {
     if (finished && pageOpen()) refresh();
   }
 
-  return { init, configure, refresh, render, noteImport };
+  return { init, configure, refresh, render, noteImport, openPage, leavePage: stopPushPolling };
 })();

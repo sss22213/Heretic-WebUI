@@ -424,11 +424,14 @@ class LoRAManager:
         hf_token: str | None = None,
         source: str = "library",
         lora_alpha: float | None = None,
+        strategy: str = "auto",
     ) -> LoRATask:
         name = self.validate_name(name)
         output_name = self.validate_name(output_name)
         if lora_alpha is not None and not lora_alpha > 0:
             raise ValueError("lora_alpha 必須大於 0")
+        if strategy not in ("auto", "patch"):
+            raise ValueError("無效的合併方式")
         adapter_root = self.output_root if source == "outputs" else self.root
         if adapter_root is None:
             raise ValueError("此部署不支援 outputs 來源的 adapter")
@@ -477,7 +480,7 @@ class LoRAManager:
         )
         threading.Thread(
             target=self._merge,
-            args=(task.id, directory, base, output_dir, hf_repo, hf_token, lora_alpha),
+            args=(task.id, directory, base, output_dir, hf_repo, hf_token, lora_alpha, strategy),
             daemon=True,
         ).start()
         return task
@@ -503,6 +506,7 @@ class LoRAManager:
         hf_repo: str | None = None,
         hf_token: str | None = None,
         lora_alpha: float | None = None,
+        strategy: str = "auto",
     ) -> None:
         with self.lock:
             task = self.current
@@ -543,6 +547,12 @@ class LoRAManager:
             if lora_alpha is not None:
                 command += ["--lora-alpha", f"{lora_alpha:g}"]
                 self._log(task, f"以 lora_alpha = {lora_alpha:g} 覆寫 adapter 設定（有效強度 = lora_alpha ÷ r）")
+            if strategy == "patch":
+                # The base of a low-VRAM MoE job holds tensors that loading and
+                # saving the model again would drop or lay out anew (Qwen4's MTP
+                # head, its fused experts), with or without an expert ablation.
+                command += ["--strategy", "patch"]
+                self._log(task, "此 adapter 來自低 VRAM MoE 任務，以直接改寫權重檔的方式合併")
             self._log(task, f"執行：{shlex.join(command)}")
             shutil.rmtree(staging, ignore_errors=True)
             try:

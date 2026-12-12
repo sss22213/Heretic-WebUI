@@ -1,0 +1,111 @@
+diff --git a/src/heretic/model.py b/src/heretic/model.py
+index 48d964b..93b575c 100644
+--- a/src/heretic/model.py
++++ b/src/heretic/model.py
+@@ -934,6 +934,52 @@ class Model:
+         # tensors of shape (prompt, component).
+         module_io: ModuleIO = []
+ 
++        # The number of token positions the layers receive, which is the length of
++        # the longest prompt (the others are padded to it). Set by a hook on the
++        # first layer, which runs before the modules of every layer.
++        positions: list[int] = []
++
++        def count_positions(
++            module: Module,
++            args: tuple[Any, ...],
++            kwargs: dict[str, Any],
++        ) -> None:
++            hidden_states = args[0] if args else kwargs.get("hidden_states")
++
++            # Shape (prompt, position, component), or with more dimensions after
++            # the position for models with several residual streams.
++            if isinstance(hidden_states, Tensor) and hidden_states.dim() >= 3:
++                positions.append(hidden_states.shape[1])
++
++        def at_end_of_prompts(tensor: Tensor, component: str) -> Tensor:
++            """
++            Returns the rows of a module input or output at the end of each prompt.
++
++            Most modules see shape (prompt, position, component). Some blocks run a
++            module on the tokens of all prompts flattened into one dimension, such
++            as the shared expert of Qwen's MoE models, which gets
++            hidden_states.view(-1, hidden_size): one row per prompt and position,
++            the positions of each prompt in a row. A tensor with any other number
++            of rows holds only some of the tokens (like the input of an expert
++            that a router chose for them), which has no end of prompt to take.
++            """
++            if tensor.dim() == 3:
++                return tensor[:, -1, :]
++
++            if (
++                tensor.dim() == 2
++                and positions
++                and tensor.shape[0] == len(prompts) * positions[0]
++            ):
++                return tensor.reshape(len(prompts), positions[0], -1)[:, -1, :]
++
++            raise Exception(
++                f"Cannot find the end of each prompt in the {component} I/O of shape "
++                f"{tuple(tensor.shape)}: expected (prompt, position, component), or "
++                f"({len(prompts)} prompts * "
++                f"{positions[0] if positions else 'unknown'} positions, component)."
++            )
++
+         def get_hook(
+             layer_index: int,
+             component: str,
+@@ -958,12 +1004,11 @@ class Model:
+                 # Each module should be invoked at most once per inference step.
+                 assert module_index not in module_io[layer_index][component]
+ 
+-                # inputs[0] and outputs have shape (prompt, position, component),
+-                # so this extracts the input/output at the end of each prompt.
++                # This extracts the input/output at the end of each prompt.
+                 # Move to CPU to decouple from device assignments, which can
+                 # change between model reloads in multi-GPU configurations.
+-                input = inputs[0][:, -1, :].detach().clone().cpu()
+-                output = outputs[:, -1, :].detach().clone().cpu()
++                input = at_end_of_prompts(inputs[0], component).detach().clone().cpu()
++                output = at_end_of_prompts(outputs, component).detach().clone().cpu()
+ 
+                 # The modules associated with a component (e.g. expert MLPs)
+                 # are not necessarily invoked in order, nor are all of them
+@@ -973,7 +1018,12 @@ class Model:
+ 
+             return hook
+ 
+-        hook_handles: list[RemovableHandle] = []
++        hook_handles: list[RemovableHandle] = [
++            self.get_layers()[0].register_forward_pre_hook(
++                count_positions,
++                with_kwargs=True,
++            )
++        ]
+ 
+         for layer_index in range(len(self.get_layers())):
+             for component, modules in self.get_layer_modules(layer_index).items():
+@@ -984,14 +1034,15 @@ class Model:
+                         )
+                     )
+ 
+-        self.generate(
+-            prompts,
+-            max_new_tokens=1,
+-            use_cache=False,
+-        )
+-
+-        for hook_handle in hook_handles:
+-            hook_handle.remove()
++        try:
++            self.generate(
++                prompts,
++                max_new_tokens=1,
++                use_cache=False,
++            )
++        finally:
++            for hook_handle in hook_handles:
++                hook_handle.remove()
+ 
+         return module_io
+ 

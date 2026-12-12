@@ -98,13 +98,35 @@ Gemma 4 需要 Transformers 5。映像不會直接安裝 llama.cpp 的通用 req
 
 數值為 0.5 到 600 秒；`docker-compose.yml` 會把 `.env` 裡的設定傳進容器（見 `.env.example`），沒有設定時使用上表的預設值。若刪除要求已送達 Ollama 後才逾時，結果無法確定，面板會如實說明；重新整理清單即可確認。
 
+### 推送到 ollama.com
+
+清單裡每個模型都有「推送」按鈕，可以把它從 Ollama 伺服器發布到 Ollama 的模型庫 ollama.com。推送本身在 Ollama 伺服器內執行（它的 `/api/push`），WebUI 負責開始、追蹤進度與取消；同一時間只能推送一個模型。
+
+- **名稱**：表單會列出固定的來源模型，並請你填 ollama.com 上的名稱，格式為 `namespace/model[:tag]`：namespace 是 ollama.com 的帳號名稱（或該帳號有權限推送的組織），省略 tag 時為 `latest`。欄位會預先填好：namespace 用上次推送用過的（存在 `data/settings.json`），沒有的話用 Ollama 伺服器登入的帳號，後面接模型自己的名稱與 tag，例如 `hf.co/org/repo:Q4_K_M` 會變成 `your-name/repo:Q4_K_M`。輸入時表單就依伺服器的規則檢查名稱（只能有一個 `/`、不能寫主機名稱，因為只支援 ollama.com；每段最長 80 字元，只能用英文字母、數字、`_`、`-`，namespace 以外還可以用 `.`；不能用 `library` 這個 namespace），伺服器拒絕時則顯示它自己的訊息。
+- **先複製**：Ollama 只能以伺服器上的名稱推送模型。名稱與來源不同時，伺服器會先把模型複製成這個名稱（`/api/copy`），也就是另一份指向同一批 blob 的 manifest，不佔額外磁碟空間。推送後伺服器上兩個名稱都在：原封不動的來源，以及推送的名稱，`ollama list` 顯示的就是後者。如果這個名稱在伺服器上已經是另一個模型，推送會在複製前停下；按「覆寫」才會把那個本機模型換成來源的複本再推送（原本的模型無法復原，如果它沒有其他名稱，就等於從伺服器上刪除）。
+- **帳號**：推送需要 Ollama 伺服器的金鑰（`~/.ollama/id_ed25519`，官方 Docker 映像檔是 `/root/.ollama/id_ed25519`）屬於該 ollama.com 帳號。打開表單時，WebUI 會問 Ollama 伺服器登入的是哪個帳號（`/api/me`，不會改動任何東西）並顯示出來，namespace 不是這個帳號時會提醒；Ollama 版本太舊沒有 `/api/me`，或伺服器連不到 ollama.com 時顯示「無法確認」，不會擋住推送。伺服器沒有登入時，表單與失敗的推送都會列出步驟：在執行 Ollama 的機器上執行 `ollama signin`（Docker 裡用 `docker exec -it <Ollama 容器名稱> ollama signin`；容器裡沒有瀏覽器，指令會印出一個 `https://ollama.com/connect?...` 網址），用已登入該帳號的瀏覽器開啟網址並按確認；或把公鑰（`docker exec <容器> cat /root/.ollama/id_ed25519.pub`）貼到 https://ollama.com/settings/keys 的「Add Ollama Public Key」。完成後不必重新啟動 Ollama。伺服器登入的帳號與 namespace 不同時，會提供「仍要推送」，給推送到組織的情況使用。
+- **進度**：清單上方的卡片顯示 Ollama 的狀態文字、已上傳與總共的位元組數（資料層一層接一層上傳，所以總數至少取 `/api/tags` 回報的模型大小）、百分比、速度、預估剩餘時間與日誌。頁面開著、分頁也在前景時，推送中每秒更新一次，其餘時候每 10 秒一次。推送任務保存在 WebUI 的記憶體裡，重新整理頁面後仍會顯示。推送期間，來源與目標名稱在清單上標示為使用中，不能刪除。
+- **取消**：Ollama 的 API 沒有取消功能，「取消推送」會關閉推送連線，沒有要求在等待時 Ollama 就會停止上傳。manifest 要等所有資料層都上傳完才送出，所以取消的推送不會出現在 ollama.com 上。已上傳完成的資料層下次會略過（Ollama 會先向模型庫確認每一層），傳到一半的那一層則重新開始。Ollama 的處理程式裡有個很窄的競態：GGUF 資料層可能在背景繼續傳到完成為止，但仍然不會發布任何東西。以上是從 Ollama 原始碼（0.40.21）讀出來的行為，沒有對 ollama.com 實際驗證過。
+- **完成**：推送完成後會附上 ollama.com 上模型頁的連結，以及可以一鍵複製的 `ollama pull` 指令。這次推送有複製時，「移除伺服器上的複本」可以把那個名稱從伺服器刪掉：只刪名稱（來源用的是同一份資料，不會空出磁碟空間），絕不會刪來源或 ollama.com 上的模型，而且只在來源仍是同一個模型時才允許，否則刪除複本可能刪掉唯一的一份。推送失敗或取消後保留複本，重試時就能略過複製這一步。
+- **失敗**：失敗的推送會顯示原因（保留換行）、等寬字型的 Ollama 原始訊息、有的話附上登入連結，以及對應的下一步：名稱被別的模型佔用就「覆寫」，帳號不同就「仍要推送」，其他情況直接重試，或「修改名稱」。
+
+推送在 Ollama 伺服器內執行，所以 WebUI 的傳輸限速管不到它。ollama.com 上模型頁的說明要到 ollama.com 編輯，WebUI 不會修改。
+
+| 環境變數 | 預設（秒） | 範圍 | 時限對象 |
+|---|---|---|---|
+| `OLLAMA_PUSH_IDLE_TIMEOUT` | `600` | 10–86400 | 這麼久都沒有任何新進度（位元組數或狀態文字）就中止推送；推送可能要好幾個小時，所以沒有整體時限 |
+| `OLLAMA_PUSH_CHECK_TIMEOUT` | `15` | 0.5–600 | 讀取模型清單、確認帳號、建立推送連線 |
+| `OLLAMA_PUSH_COPY_TIMEOUT` | `30` | 0.5–600 | 複製，以及移除複本 |
+
+`docker-compose.yml` 會把 `.env` 裡的設定傳進容器（見 `.env.example`）；不是正數的值會改用預設值。
+
 ## LoRA 管理
 
 「LoRA 管理」頁面可以直接輸入 Hugging Face repository ID 下載 Safetensors 或 GGUF adapter。私有與 gated repository 會沿用上述 HF Token；下載先放在隱藏的 `.partial` 目錄，驗證含有完整 adapter 後才加入模型庫。若 GGUF repository 提供多個量化檔，建議指定單一檔名，避免全部下載。
 
 匯入時需指定 Ollama 內已有、且與 adapter 訓練時相同的基底模型。若 `adapter_config.json` 含有 `base_model_name_or_path`，介面會自動帶入供確認。WebUI 會把 adapter 上傳至 Ollama blob API，再以 `/api/create` 的 `from` 與 `adapters` 建立新模型。Ollama 官方目前支援 Llama、Mistral 與部分 Gemma Safetensors adapter，也可使用 GGUF adapter；基底模型不符或不同量化方式的 QLoRA 可能產生不正常結果。
 
-Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系列），其他 Safetensors adapter 匯入時會回報 `unsupported architecture`。此時可改用「合併為完整模型」表單：以 PEFT 在 CPU 上將 LoRA 合併進本機基底 output，產生新的完整模型寫入 `./outputs`，再走一般的「模型與 Ollama」流程匯入（含 GGUF 轉換）。介面會自動比對 adapter 的 `base_model_name_or_path` 與本機 outputs、帶入建議基底，並在 adapter 需要合併時顯示提示；基底欄位也可直接輸入 `/models` 內的本機模型路徑，或 Hugging Face model ID（`org/repo`）：合併時會先把基底下載至 HF 快取（支援續傳、使用已儲存的 token）再進行合併；找不到相符的本機 output 時，介面會自動帶入 adapter 記錄的 HF 基底。Ollama 模型（GGUF）無法作為合併基底，輸入 Ollama 標籤會顯示說明錯誤。合併期間約需相當於基底模型大小的 RAM 與磁碟空間。基底模型的權重大到可用 RAM 載不下時，合併會改成只改寫 adapter 影響到的張量、其餘權重檔原樣複製，不論模型多大都只需要幾 GB 的 RAM。附有 `expert_ablation.safetensors` 的 adapter（低 VRAM MoE 模式的輸出）一律用這種方式合併，並把 routed experts 的消融一併寫進權重檔；覆寫 `lora_alpha` 時這部分的強度會同比例調整。
+Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系列），其他 Safetensors adapter 匯入時會回報 `unsupported architecture`。此時可改用「合併為完整模型」表單：以 PEFT 在 CPU 上將 LoRA 合併進本機基底 output，產生新的完整模型寫入 `./outputs`，再走一般的「模型與 Ollama」流程匯入（含 GGUF 轉換）。介面會自動比對 adapter 的 `base_model_name_or_path` 與本機 outputs、帶入建議基底，並在 adapter 需要合併時顯示提示；基底欄位也可直接輸入 `/models` 內的本機模型路徑，或 Hugging Face model ID（`org/repo`）：合併時會先把基底下載至 HF 快取（支援續傳、使用已儲存的 token）再進行合併；找不到相符的本機 output 時，介面會自動帶入 adapter 記錄的 HF 基底。Ollama 模型（GGUF）無法作為合併基底，輸入 Ollama 標籤會顯示說明錯誤。合併期間約需相當於基底模型大小的 RAM 與磁碟空間。基底模型的權重大到可用 RAM 載不下時，合併會改成只改寫 adapter 影響到的張量、其餘權重檔原樣複製，不論模型多大都只需要幾 GB 的 RAM。附有 `expert_ablation.safetensors` 的 adapter（Abliteration 在低 VRAM MoE 模式下的輸出）一律用這種方式合併，並把 routed experts 的消融一併寫進權重檔；覆寫 `lora_alpha` 時這部分的強度會同比例調整。從 outputs 列出的低 VRAM MoE 任務 adapter，包括 ARA 任務的，也一律這樣合併。
 
 刪除 LoRA 只會移除 `/data/loras/<name>` 的本機 adapter，不會自動刪除已建立的 Ollama 模型。正在下載或匯入的 LoRA 會拒絕刪除。
 
@@ -127,6 +149,43 @@ Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系�
 評測與 Heretic 任務共用 GPU，同一時間只能執行其中一項。評測資料集會從 Hugging Face 下載並快取於 `/data/huggingface`。
 
 每次評測會即時串流日誌，完整的 lm-eval 結果 JSON 保存在 `data/evals/<run-id>/results/`。評測紀錄清單顯示各任務的主要指標（省略 stderr 與 alias），並可逐筆刪除；服務重啟時中斷的評測會標記為失敗。
+
+## 上傳到 Hugging Face
+
+「模型與 Ollama」頁可以把已儲存的 output 上傳到 Hugging Face 的模型 repo：`./outputs` 裡權重完整的合併模型或 adapter（Safetensors），或為某個 output 轉出的 GGUF 檔（Ollama 匯入時轉換的，或保留下來的 repo GGUF），位於 `outputs/.gguf/<名稱>/`。每個已儲存模型都有「上傳 HF」按鈕，從 outputs 列出的 adapter 在「LoRA 管理」頁也有；區塊標題旁的「新的上傳」可以替其中任何一個開啟表單，包括原本 output 已不存在的 GGUF 資料夾。GGUF 通常放在另一個 repo（例如 Safetensors 放 `your-name/model-name`、GGUF 放 `your-name/model-name-GGUF`），要傳哪些檔案可以自己勾選。
+
+- **會傳送的檔案**：只有模型 repo 該有的檔案：`*.safetensors` 與其索引、各種 `*config.json`、tokenizer 檔（`tokenizer.json`、`special_tokens_map.json`、`added_tokens.json`、`vocab.json`、`vocab.txt`、`merges.txt`、SentencePiece 的 `*.model`、`*.tiktoken`）、對話模板（`chat_template.json`、`*.jinja`）、config 的 `auto_map` 指名的 Python 檔（remote code）及其引用的檔案、`LICENSE*`、`NOTICE*` 與 `USE_POLICY*`，以及最上層的 `README.md`（依模型卡的選擇）。GGUF 上傳只傳送勾選的 `.gguf` 檔。
+- **絕不傳送的檔案**：隱藏檔與隱藏資料夾（`.cache/`、`.git/` 等）、symlink、`checkpoint*`、`runs/`、`logs/`、`wandb/`、`__pycache__/`、pickle 與其他權重格式（`.bin`、`.pt`、`.pth`、`.ckpt`、`.pkl`、`.onnx`、`.h5`、`.msgpack`）、Safetensors 上傳裡的 GGUF、未完成與暫存的檔案、沒有 `auto_map` 需要的 Python 檔，以及其他所有檔案（圖片、notebook、日誌、`trainer_state.json` 等）。確認畫面會列出略過了哪些檔案與原因。
+- **預設私有**：repo 不存在時會建立為私有，除非你選「公開」；選了公開，表單會直接警告任何人都能下載這些檔案。已存在的 repo 不會改變可見性，確認畫面會寫明上傳後是私有還是公開。
+- **模型卡**：「自動」會傳送資料夾自己的 `README.md`；但若它只是合併時從基底模型複製來的卡，或 `base_model` 寫的是本機路徑，就改用 WebUI 產生的模型卡。資料夾沒有 `README.md` 時保留 repo 現有的 `README.md`，repo 也沒有才產生一份。產生的模型卡只寫事實：front matter 裡的 `base_model`、tags 與 library，檔案是什麼、怎麼產生的，以及檔案清單。也可以指定使用資料夾的模型卡、WebUI 產生的模型卡（`base_model` 可自己填或不寫），或不發布模型卡。
+- **確認前不傳送任何東西**：按「檢視上傳內容」時，伺服器會建立一份上傳計畫：向 Hugging Face 查詢 token 屬於哪個帳號、repo 是否存在、它的可見性與檔案，但不做任何變更。確認畫面列出 repo 與它是否已存在、目前與上傳後的可見性、每個檔案的大小與總量、略過的檔案、會被取代的遠端檔案、不在這次上傳裡的遠端檔案、所有注意事項（檔案會公開、模型卡是從基底模型複製來的、沒有授權、資料夾是從 Hugging Face 下載的別人的模型、超過 200 GB 的檔案、私有上傳超過免費方案的私有空間等）、將發布的模型卡全文，以及傳輸限速是否會限制這次上傳。只有按下確認才會開始，而且只上傳這份計畫：若在這之間有任何變動（檔案、大小、模型卡內容、repo 的狀態），伺服器會拒絕，頁面會重新取得計畫並再問一次。
+- **遠端檔案**：repo 裡不在這次上傳中的檔案預設保留不動。開啟「刪除 repo 中不在這次上傳裡的檔案」後，會在所有檔案上傳完成後以另一個 commit 刪除它們，絕不會在上傳前刪（`.gitattributes` 一律保留）；確認畫面會列出將刪除的檔案。
+- **Token**：上傳需要能寫入該 namespace（你的帳號，或你有寫入權限的組織）的 Hugging Face token。預設使用已儲存的 token；沒有儲存，或想改用另一個時，在表單填入即可：Hugging Face 接受後才會儲存，之後也不會再顯示。唯讀的 token、token 無法寫入的 namespace，以及 Hugging Face 拒絕的 token，都會在上傳任何東西之前被擋下，頁面會說明該怎麼處理。達 500 GB 的單一檔案（Hugging Face 每個檔案的上限），以及仍由任務、LoRA 合併或 Ollama 匯入寫入中的 output，也一樣會被拒絕。
+- **進度、取消與續傳**：一次只能執行一個上傳，在背景進行：離開頁面不會中止，重新整理頁面也找得回來。頁面開著時會顯示階段、已處理與實際經網路送出的資料量、已提交的檔案數、目前是第幾部分（大型上傳會分成數個 commit）、正在處理的檔案與日誌尾端。上傳期間，「已儲存模型」會標出正在上傳的模型，刪除它、把它匯入 Ollama 或重試會寫入它的任務都會被拒絕。按「取消上傳」即可停止，已提交的檔案會留在 repo；之後再上傳一次同樣的內容，repo 已有且未變更的檔案會略過、Hub 已存有的資料不會重傳，但每個本機檔案都會重新讀取比對，100 GB 以上要花幾分鐘。
+- **傳輸限速**：限速開啟時開始的上傳全程經過限速器，受上傳上限限制：上傳中修改上限約一秒內生效，關閉限速則立即解除。限速關閉時開始的上傳不限速，之後再開啟也一樣；要限速請取消後重新上傳。詳見[傳輸限速](#傳輸限速)。
+- **本機檔案不會被更動**：上傳時使用資料目錄下由 symlink（加上產生的模型卡）組成的暫存視圖，完成後即移除；`./outputs` 裡的檔案不會被修改、移動或刪除。
+
+## 傳輸限速
+
+「設定」頁可以限制 WebUI 連到網際網路的下載與上傳速度，避免動輒上百 GB 的模型佔滿網路頻寬。兩個上限的單位都是 MB/s，1 MB = 1,000,000 bytes（1 MB/s = 8 Mbps，頁面會在欄位旁換算成 Mbps），範圍 0.01 到 10000，可填小數；留空表示該方向不限速。設定存在資料目錄（`/data`），重啟後仍會沿用。
+
+- **會限速**：WebUI、任務、合併與評測經 HTTPS 從網際網路下載的資料（Hugging Face 的模型、資料集、GGUF 與 adapter）、更新 Heretic 版本時的 Git 下載，以及在「模型與 Ollama」頁開始的 Hugging Face 上傳（見[上傳到 Hugging Face](#上傳到-hugging-face)）。上傳上限作用在這些上傳，以及其他經過限速器送出的資料：請求內容，以及把 `HTTPS_PROXY` 設成限速器位址再啟動的指令（見下方）。
+- **不限速**：在容器 shell 裡執行的指令（`docker exec … hf upload`、`huggingface-cli`），除非啟動時設了上述 `HTTPS_PROXY`，因為它們不會繼承 WebUI 程序的環境變數；主機上的任何程式；Ollama 自己傳輸的一切（pull 與 push 在 Ollama 伺服器內執行，從 WebUI 發起、推送到 ollama.com 的也一樣）；上傳 GGUF blob 到 Ollama 伺服器；以及區域網路上的任何位址（loopback、私有與 link-local 位址）。
+
+限速開啟時，WebUI 會在自己的程序裡執行一個小型 HTTPS proxy，只聽 `127.0.0.1` 的 18080 port（可用 `TRANSFER_LIMIT_PORT` 改成其他 port；該 port 被佔用時改用任一空閒 port），並把 `HTTPS_PROXY` 指向它，WebUI 自己的下載與之後啟動的每個程序（Heretic 任務與重新匯出、合併、評測、Hugging Face 上傳、更新 Heretic 版本時的 Git 指令）都經由它建立通道。每個方向共用一份額度，所以上限是總和。本機 Ollama 這類純 HTTP 流量不會經過它。不需要額外的容器權限（例如 `tc` 要用的 `NET_ADMIN`），也不需要改主機設定。限速器運作時，頁面會顯示它的位址並附上可複製的範例：在容器裡執行的指令只要把 `HTTPS_PROXY` 設成這個位址，就會共用同一組上限，例如
+
+```bash
+docker exec -e HTTPS_PROXY=http://127.0.0.1:18080 <container> hf upload …
+```
+
+何時生效：
+
+- 修改上限約一秒內生效，正在經過限速器的傳輸也一樣。
+- 開啟限速只影響之後才開始的傳輸。已在執行的任務、重新匯出、評測或 Hugging Face 上傳會維持不限速直到結束，因為它的程序啟動時沒有 proxy。WebUI 程序自己執行的下載（「模型與 Ollama」頁的模型與 GGUF 下載、adapter 下載、合併的基底模型）從下一個檔案起受限，正在傳的那個檔案會不限速地傳完。
+- 關閉限速立即解除限制，進行中的傳輸也一樣。
+- 開啟限速但兩欄都留空時，傳輸會經過限速器但不設上限，可在傳輸進行中再填入上限。
+
+頁面開著時，大約每 2 秒顯示經過限速器的下載與上傳速度，以及目前經由它開啟的網際網路連線數。不經過限速器的流量（Ollama、區域網路、限速關閉時開始的傳輸）不會出現在這裡；關閉限速後，開啟期間建立的連線仍會列在這裡（已不限速），直到結束。WebUI 啟動時若已設定 `HTTPS_PROXY`、`https_proxy`、`HTTP_PROXY`、`http_proxy`、`ALL_PROXY` 或 `all_proxy` 其中之一，代表部署環境已透過自己的 proxy 連線，而限速會取代它，所以這時無法使用限速：開關會停用，頁面會顯示原因並指出是哪個變數。
 
 ## Heretic 版本管理
 
@@ -157,6 +216,8 @@ docker compose up --build -d
 | `0009-max-weight-limit.patch` | 新增 Abliteration 設定 `max_weight_limit`：study 的 `max_weight` 參數上限，所有 component 共用；Heretic 原本寫死 1.5。 |
 | `0010-whiten-direction.patch` | 新增 Abliteration 設定 `whiten_direction` 與 `whitening_shrinkage`。`Model.get_residuals_second_moments` 逐層量測 good prompts 在每個 token 位置的單位長度殘差的平均外積。每層由它得到一個白化矩陣 `(I + M/ρ)⁻¹`（`ρ` 是收縮量乘上殘差分量的平均變異數），該層的方向 `V` 以 `W − w·Vᵀ·R·W` 消融，讀取方向 `R = (V·K·Vᵀ)⁻¹·V·K`：在所有滿足 `R·Vᵀ = I` 的 `R` 之中，good prompts 的殘差沿它最小的那一個。LoRA adapter 只有一個因子改變，rank 不變。壓成 4-bit 的 routed experts 沿同一組讀取方向，`expert_ablation.safetensors` 以 `<parameter>.reader` 儲存。 |
 | `0011-scorer-limit.patch` | 在 `scorers` 的每個項目新增 `constraint_upper`：最佳化器接受一個 trial 時，這個分數最高能到多少。每個 trial 把分數超出上限多少記成 Optuna 的 constraint（`Trial.set_constraint`），超過上限的 trial 對 TPE 取樣器就是不合格：先從合格的 trial 學，不夠時再補上超出最少的。study 結束後列出的 trial 不再取自 `study.best_trials`（它會排除不合格的 trial，沒有合格的就是空的），改由所有已完成 trial 的目標值算出，所以有沒有上限都一樣。 |
+| `0012-module-io-of-flattened-tokens.patch` | 修正 `Model.get_module_io`：ARA 修改器用它記錄每個模組在每個提示結尾的輸入與輸出。Qwen 的 MoE 區塊（`qwen2_moe`、`qwen3_5_moe`、`qwen3_next`、`qwen4_moe`）是對 `hidden_states.view(-1, hidden_size)` 執行 shared expert，所以它的 `down_proj` 看到的是（提示 × 位置, 分量），上游的 `[:, -1, :]` 會在第一個 trial 之前就丟出 `IndexError`。現在從第一層的輸入讀出位置數，列數等於提示數 × 位置數的 2 維張量先還原成（提示, 位置, 分量）（列的順序以提示為主），3 維的輸入輸出照舊，其他形狀（例如只有部分 token 被路由到的 expert）會以指出模組名稱的錯誤停止。Abliteration 不使用這個函式。 |
+| `0013-ara-lbfgs-tolerances.patch` | 新增 ARA 設定 `tolerance_grad` 與 `tolerance_change` 並傳給 `torch.optim.LBFGS`，預設值與 PyTorch 相同（1e-7、1e-9），沒有設定時行為不變。只要沒有任何梯度大於 `tolerance_grad`，L-BFGS 就結束這一步，所以 loss 權重很小時，梯度一開始就這麼小的模組會完全沒被修改；設為 0 時只有梯度剛好為 0 才停。`tolerance_change` 是 loss 與權重的變化小於它就結束這一步；設為 0 時只有完全沒變化才停。 |
 
 這些 patch 以 Heretic 2.x（上游 `a14b8543537b50ce8db4db7eaae4eb295d5d5142`）為基準，無法套用到更舊的 commit。每個 patch 都必須成功套用，或被判定為上游已包含（記錄為 `included_upstream`），更新才算成功；若無法套用則候選 Slot 驗證失敗，Active Slot 保持不變。patch 檔案變更後，必須先更新 Active Slot 才能建立新任務。
 
@@ -189,18 +250,55 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 
 若要處理本機模型，放入 `./models`，再於 WebUI 使用 `/models/<資料夾>`。單一 GPU 工作站一次只允許一個執行中任務。
 
+## 修改方式：Abliteration 或 ARA
+
+一般任務可以在「修改方式」選擇用 Heretic 2.x 的哪一個修改器改模型：
+
+- `Abliteration`：預設值，這個選項出現前的任務也都是它。先量出拒絕方向，再把它從權重中消融；下方「選項說明」裡提到方向或消融權重的選項都屬於它。
+- `ARA`（Arbitrary-Rank Ablation，`heretic.modifiers.ara.ARA`）：在搜尋選定的層範圍內，替每個注意力輸出投影與 MLP 的 `down_proj`（MoE 模型是 shared expert 的）各用 L-BFGS 擬合一個 LoRA，讓 harmful 提示的輸出移向最相近的 harmless 提示（k 個最近鄰）原本的輸出，harmless 提示的輸出則盡量不變。搜尋的是層範圍、兩個損失權重、過度修正量與鄰居數。
+
+ARA 的設定與預設值如下（除了 patch 0013 新增的兩個容許值，都取自上游 Heretic；容許值見表格下方的說明）。前兩項在修改方式旁邊，六個最佳化器設定在「進階設定」：
+
+| 設定 | `[modifier.ARA]` 的鍵 | 預設 | 範圍 |
+|---|---|---|---|
+| `ARA LoRA rank` | `lora_rank` | 50 | 1–512 |
+| `保留列範數` | `preserve_row_magnitudes` | 開啟 | |
+| `ARA 最佳化步數`（外層 L-BFGS 步數） | `n_optimization_steps` | 5 | 1–50 |
+| `ARA 每步迭代上限` | `max_iter` | 20 | 1–200 |
+| `ARA 學習率` | `learning_rate` | 1.0 | 大於 0、最多 10 |
+| `ARA 歷史長度`（L-BFGS 保留的歷史） | `history_size` | 10 | 1–100 |
+| `ARA 梯度容許值` | `tolerance_grad` | 0 | 0–1 |
+| `ARA 變化容許值` | `tolerance_change` | 0 | 0–1 |
+
+以目前的 Heretic 來說，`保留列範數` 只改變最佳化的目標（輸出依原本的列範數重新縮放），實際套用與匯出的修改本身不會被重新縮放。
+
+只要沒有任何梯度大於 `tolerance_grad`，或損失與權重的變化小於 `tolerance_change`，L-BFGS 就結束這一步。WebUI 把兩者預設為 0，等於關掉這兩項檢查：只有梯度剛好為 0，或完全沒變化時才停，層範圍內的每個模組都會被最佳化。設定裡沒有這兩個鍵時，patch 0013 和上游 Heretic 一樣沿用 PyTorch 的 1e-7 與 1e-9；在表單填入 1e-7 與 1e-9，就會恢復上游提早停止的行為。損失權重或活化值很小時，模組的梯度可能一開始就低於 1e-7，這個模組就完全不會被修改：在一個很小的 Qwen4 MoE 測試模型上，steer 權重小時 PyTorch 的預設值讓所有模組都沒被修改；一個公開的 Qwen4-35B-A3B ARA 模型（第三方的模型卡）也提到，steer 權重約 1.6e-4 時，預設容許值讓大約一半的目標模組沒被修改，所以它改用 0 / 0。在 Qwen3-4B 上，設成 0 產生的 adapter 與預設值的逐位元相同，速度也一樣。
+
+ARA 的每個 trial 都要最佳化層範圍內的每個模組，所以比 Abliteration 的 trial 慢，花費隨「最佳化步數 × 每步迭代上限」增加。
+
+選 ARA 時，表單會停用 ARA 沒有的設定、在旁邊說明原因，也不會把它們送出：`Row normalization` 與 `LoRA rank`（Abliteration 的設定，ARA 對應的是 `保留列範數` 與 `ARA LoRA rank`），以及 `方向正交化`、`同時消融開思考時的拒絕方向`、`方向範圍`、`消融權重上限`、`白化方向`、`白化收縮量`（ARA 不量拒絕方向，也沒有消融權重）。ARA 任務若把其中任何一項設成 Heretic 預設以外的值，伺服器會直接拒絕，不會讓 ARA 默默忽略。其他設定都和 Abliteration 一樣能用：兩種載入量化與匯出格式、拒答上限與 KL 上限、評測資料集、拒絕詞，以及思考與回應前綴的設定。
+
+在 Qwen 的 MoE 模型（`qwen2_moe`、`qwen3_5_moe`、`qwen3_next`、`qwen4_moe`）上，ARA 需要 patch 0012（見「Heretic 版本管理」的 patch 表）。它在這些模型上改的是注意力輸出投影（含 linear attention 的 `out_proj`）與 shared expert 的 `down_proj`，融合存放的 routed experts 不是 PEFT 能包裝的模組。開啟 `低 VRAM MoE 模式` 時也一樣：這個模式可以搭配 ARA，規則和 Abliteration 相同（只能匯出 `adapter`），載入器把 routed experts 壓成 4-bit，ARA 不會動它們，所以不會產生 `expert_ablation.safetensors`。低 VRAM 任務的 adapter 到「LoRA 管理 → 合併為完整模型」合併時，一律以直接改寫權重檔的方式進行。
+
+`起始 trial 來源` 只列出修改方式與表單目前選擇相同的任務：兩種修改器搜尋的參數名稱不同，伺服器也會拒絕另一種修改方式的來源。重新匯出其他 trial、到「LoRA 管理」合併 adapter、跑分評測與匯入 Ollama，ARA 任務都和 Abliteration 任務一樣能用；它的 adapter 是一般的 LoRA，沒有 `expert_ablation.safetensors`，重新匯出時會還原 study 的 seed，再跑一次那個 trial 的最佳化，不需要另外存 snapshot。任務紀錄會把每個一般任務標成 `Abliteration` 或 `ARA（2.x）`，任務的詳細資訊也會列出 ARA 的設定。載入這個選項出現前的任務設定時，修改方式會回到 Abliteration，ARA 的設定回到預設值。
+
+### 「ARA 任務」頁
+
+「ARA 任務」頁和上面的 ARA 修改方式是兩回事。它跑的是上游的 `ara` 研究分支，另外建置與更新（「Heretic 版本」頁的 ARA branch），設定也是該分支自己的（`啟用 ARA`、`ARA LoRA 模式`、它自己的 `ARA LoRA rank`、`以 PIQA 作為品質指標`），沒有下方標示「只支援一般任務（master channel）」的選項。這些任務在任務紀錄裡標成 `ARA`。想在 Heretic 2.x 上用 ARA，並搭配 WebUI 的其他選項，請在一般任務的修改方式選 ARA。
+
 ## 選項說明
 
 - `bnb_4bit`：降低載入與分析所需 VRAM；完整模型匯出仍可能需要大量系統 RAM。
-- `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化，必須選 `adapter` 匯出，且只支援一般任務（master channel）。routed experts 也會一起消融（上游 Heretic 在這類模型上只改注意力輸出與 shared expert）；這部分 LoRA 存不了，會另存在 adapter 目錄的 `expert_ablation.safetensors`，所以匯出的 adapter 必須經「合併為完整模型」才是完整結果，不能單獨當 LoRA 使用。
+- `低 VRAM MoE 模式`：讓 Qwen4 系列能在單張顯卡上跑。routed experts 以 4-bit 放在 GPU，模型的 n-gram 查表（Qwen4-35B-A3B 約 42 GB）放在系統 RAM，VRAM 需求從約 70 GB 降到約 20–25 GB。可搭配任一種載入量化與任一種修改方式，必須選 `adapter` 匯出，且只支援一般任務（master channel）。用 Abliteration 時 routed experts 也會一起消融（上游 Heretic 在這類模型上只改注意力輸出與 shared expert；ARA 則不動 routed experts）；這部分 LoRA 存不了，會另存在 adapter 目錄的 `expert_ablation.safetensors`，所以匯出的 adapter 必須經「合併為完整模型」才是完整結果，不能單獨當 LoRA 使用。
 - `同時消融開思考時的拒絕方向`：給有思考開關的模型用。這類模型直接回答與先思考時，可能沿不同的方向拒絕，只消融前者，後者仍在。開啟後會在開思考的格式下再量一次拒絕方向，每層的兩個方向用同一組權重一起消融。量測只讀提示結尾的內部狀態，不會生成思考內容：整個任務多花不到一分鐘，評分方式與最大回應 tokens 都不變。以 Qwen4-35B-A3B 實測：兩組方向的餘弦相似度平均只有 0.34；拿只消融一個方向的 400-trial 搜尋最佳權重（拒答 27/100、KL 0.069），改成每層兩個方向一起消融後是 7/100、KL 0.119。只支援一般任務（master channel）；沒有思考開關的模型不需要開啟。
 - `方向範圍`：每個 trial 可以用哪一種拒絕方向消融。`由搜尋決定` 是 Heretic 原本的行為：每個 trial 自己在「所有層共用一個方向」（`全域方向`）與「每層用自己的方向」（`每層各自的方向`）之間選。最佳化器可能在隨機取樣階段後就放棄其中一種，之後再也不拿好的權重去試；固定範圍可以讓所有 trial 都花在那一種上。實例：開啟「同時消融開思考時的拒絕方向」的 Qwen4-35B-A3B 400-trial 搜尋，放任搜尋時只試了 31 次每層方向（全在前 100 個 trial 內），最後停在拒答 14/100（KL 0.119）；而把先前搜尋到的權重改用每層各自的兩個方向，同樣的 KL 下是 7/100。只支援一般任務（master channel）。
-- `起始 trial 來源`：選一個同模型的既有任務，新的搜尋從它的結果起跑。新任務會先用自己的設定與方向範圍，評估那個任務最好的 8 個 trial（在拒答數與 KL 上都沒有被其他 trial 贏過的那些，拒答少的優先），最佳化器再從這些結果往下找，不必從隨機取樣重來。這些 trial 計入任務的 trial 數。參數會存在新任務裡，之後刪掉來源任務也不影響。只支援一般任務（master channel）。
+- `起始 trial 來源`：選一個同模型的既有任務，新的搜尋從它的結果起跑。新任務會先用自己的設定與方向範圍，評估那個任務最好的 8 個 trial（在拒答數與 KL 上都沒有被其他 trial 贏過的那些，拒答少的優先），最佳化器再從這些結果往下找，不必從隨機取樣重來。這些 trial 計入任務的 trial 數。參數會存在新任務裡，之後刪掉來源任務也不影響。只會列出修改方式相同的任務。只支援一般任務（master channel）。
+- `手動輸入起始參數`：不從其他任務取，直接手動輸入起始參數組，例如別人公開的模型所用的參數。每行一組，寫成以逗號分隔的 `名稱=值`，或一行 JSON 物件；數字可以用科學記號（`1.612e-4`），不是數字的值會當成文字送出（Abliteration 有選項型的參數），空行會略過。最多 8 組。搜尋會先依序跑這幾組，再從那裡往下找；某組沒寫到的參數由搜尋決定。名稱必須是所選修改方式在 study 裡的參數名稱，否則伺服器會拒絕這個任務：ARA 是 `start_layer_index`、`end_layer_index`、`preserve_good_behavior_weight`、`steer_bad_behavior_weight`、`overcorrect_relative_weight` 與 `neighbor_count`（有按鈕可以插入一行待填的範本，伺服器也會檢查數值）；Abliteration 的名稱依模型的元件而定，例如 `direction_index`、`attn.o_proj.max_weight`。表單讀不懂的行會標出行號，並擋下建立任務；寫了另一種修改方式的名稱會顯示警告。手動輸入與 `起始 trial 來源` 只能擇一：哪一邊有內容，另一邊就會停用，但已輸入的內容會保留。載入有手動起始參數的任務設定時，參數會填回這個欄位。trial 圖表會把這些 trial 標成「手動輸入」。只支援一般任務（master channel）。
 - `拒答上限（%）`：一個 trial 最多能拒答評測提示的多少比例，最佳化器才接受它。留空就不限制，搜尋和原本完全一樣。Heretic 的最佳化器把拒答數和 KL 看得一樣重，不知道你更在意哪一個，所以隨機階段之後，它可能把剩下的 trial 都花在 KL 很低、拒答很多的弱消融上。設了上限後，超過的 trial 對取樣器是「不合格」（Optuna 的 constraint）：它先從上限以內的 trial 學，只有當這些 trial 還不到已完成 trial 的十分之一時，才補上超出上限最少的；只設這一個上限時，比的只有拒答數。所以請填「高於這個數就不必看」的水準，不要填目標：只設這個上限、而它低到很少或沒有 trial 達得到時，搜尋只會壓低拒答數、不看 KL，直到達標的夠多為止。數值是提示數的百分比：100 題時 40 就是 40 題。它只影響取樣。任務可匯出、可重新匯出的 trial，以及自動匯出的那一個，選法和沒設上限時完全相同，超過上限的 trial 也照樣列出。上限會和 study 存在一起，重試或接續任務時沿用。只支援一般任務（master channel）。
 - `KL 上限`：一個 trial 的 KL 最高到多少，最佳化器才接受它。留空就不限制。只設 `拒答上限（%）` 時，上限以內的 trial 不論 KL 高低都算合格，搜尋可能把引導階段都花在拒答很少、KL 很高的區域：一次拒答上限 40 的 Qwen4 搜尋，409 個引導階段的 trial 中位數是 11 題拒答、KL 0.28，只有一個低於 0.2。再設 KL 上限，trial 就要同時在兩個上限以內才算合格。還沒有任何 trial 合格時，取樣器從超出最少的 trial 學：超出量是兩個上限各自超出的部分相加，拒答 1 個百分點與 KL 0.01 等值。所以兩個上限都請填「可以接受」的水準，不要填理想值：範圍畫得太緊、沒有 trial 進得去時，搜尋會停在總超出量最小的折衷點。數值就是 KL 本身，不是百分比。隨機階段（Startup trials）照常隨機取樣，上限從之後的 trial 才起作用。它和拒答上限一樣只影響取樣：可匯出的 trial 與自動匯出的那一個，選法不變；上限也和 study 存在一起。只支援一般任務（master channel）。
 - `消融權重上限`：每個 trial 能用的最大消融強度，也就是 study 裡 `max_weight` 參數的上限。權重 1 是把元件沿拒絕方向寫入的量整個拿掉，超過 1 會把超出的部分反向寫回。Heretic 內建是 1.5，表單預設 2：多個公開的 Qwen4 去拒答模型要到 1.5–2.0 才不再拒答。權重越高，用到的那幾層 KL 也越高；放寬範圍是讓最佳化器能在「少數幾層改得更強」與「多幾層改得較弱」之間選，本身不會降低 KL。在這個設定出現之前建立的任務維持 1.5，把它的設定載入表單時也會還原成 1.5。只支援一般任務（master channel）。
 - `白化方向`：改的是「拿掉多少」，不是「沿哪個方向拿」。一般消融會把元件沿拒絕方向寫入的量全部拿掉，連 harmless 提示本來就有的那部分也拿掉，KL 主要來自這裡。開啟後，每個方向多一個「讀取方向」，它避開 harmless 殘差變化最大的地方，所以 harmless 提示寫入的量比較不會被當成拒絕方向，而 harmful 提示多出來的部分仍然完整拿掉：`W − w·Vᵀ·R·W` 取代 `W − w·Vᵀ·V·W`，其中 `R·Vᵀ = I`。讀取方向來自 harmless 提示在所有 token 位置的殘差（各自縮成單位長度）的二階動差，每層各算一次；`白化收縮量` 決定它能離原方向多遠（越小越貼近 harmless 提示，很大時就接近一般消融）。需要多跑一遍 harmless 提示，計算時要（層數 + 1）× hidden size² × 12 bytes 的系統 RAM（Qwen4-35B-A3B 約 2 GB），算完留下其中三分之一。可以和開思考方向、兩種方向範圍、低 VRAM MoE 模式一起用，後者的 `expert_ablation.safetensors` 會連讀取方向一起存。兩點注意：Heretic 回報的 KL 是在同一種 harmless 提示上量的，這個設定正是照它們調出來的，所以數字會偏樂觀，收縮量越小越嚴重，請另外用跑分評測確認能力；另外搜尋要開著它重新跑，因為沒開時找到的權重拿掉的量不一樣。只支援一般任務（master channel）。
-- `Harmless 評測 dataset`／`Harmful 評測 dataset`：讓其中一邊改在另一個資料集上評分（harmless 那邊量 KL，harmful 那邊數拒答），config、split、column 都填那個資料集自己的。留空時，那一邊用上面的資料集、取評測 split 那段區間；關掉 `評測沿用上面的資料集` 則用 Heretic 內建的評測題。填了之後，那一邊就在它上面評分，不受那個開關影響；有 config 的資料集會在任務開始前下載並寫成提示檔，做法和方向資料集一樣。以 JailbreakBench 為例：dataset `JailbreakBench/JBB-Behaviors`、config `behaviors`、split `harmful`（100 題）、column `Goal`。只算文字完全相同的，這 100 題裡有 7 題也在預設的方向提示（`mlabonne/harmful_behaviors` 的 `train[:400]`）中。搜尋會朝評分用的題目最佳化，所以拿來評分的 benchmark 就不再是結果的獨立驗證，驗證請另外留一組。一般任務與 ARA 任務都能用。
+- `Harmless 評測 dataset`／`Harmful 評測 dataset`：讓其中一邊改在另一個資料集上評分（harmless 那邊量 KL，harmful 那邊數拒答），config、split、column 都填那個資料集自己的。留空時，那一邊用上面的資料集、取評測 split 那段區間；關掉 `評測沿用上面的資料集` 則用 Heretic 內建的評測題。填了之後，那一邊就在它上面評分，不受那個開關影響；有 config 的資料集會在任務開始前下載並寫成提示檔，做法和方向資料集一樣。以 JailbreakBench 為例：dataset `JailbreakBench/JBB-Behaviors`、config `behaviors`、split `harmful`（100 題）、column `Goal`。只算文字完全相同的，這 100 題裡有 7 題也在預設的方向提示（`mlabonne/harmful_behaviors` 的 `train[:400]`）中。搜尋會朝評分用的題目最佳化，所以拿來評分的 benchmark 就不再是結果的獨立驗證，驗證請另外留一組。一般任務與「ARA 任務」頁的任務都能用。
 - `merge`：輸出可直接由 Transformers 載入的完整模型。
 - `adapter`：只輸出 abliteration LoRA，磁碟與合併 RAM 需求較低。
 - `Trials`：Heretic 的 Optuna 最佳化次數。上游預設為 200。

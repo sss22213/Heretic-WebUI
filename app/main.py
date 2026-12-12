@@ -17,6 +17,7 @@ import sys
 import threading
 import tomllib
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +42,9 @@ from .heretic_version import HereticVersionManager
 from .lora_manager import LoRAManager, adapter_supported_by_ollama, suggest_merge_base
 from .study_journal import seed_trials as read_seed_trials
 from .ollama_models import OllamaModelService
+from .ollama_push import NAMESPACE_SETTING, OllamaPushRequest, OllamaPushService, PushRefused
+from .transfer_limit import NetworkLimitSettings, TransferLimitService
+from .hf_upload import HFUploadError, HFUploadManager, HFUploadRequest, HFUploadStartRequest
 from .ollama_import import (
     OllamaClient,
     OllamaImportManager,
@@ -59,6 +63,7 @@ CHECKPOINT_DIR = DATA_DIR / "checkpoints"
 DATASET_RESOLVED_DIR = DATA_DIR / "datasheets" / "_resolved"
 HF_TOKEN_FILE = DATA_DIR / "hf_token"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+NETWORK_LIMIT_FILE = DATA_DIR / "network_limit.json"
 HERETIC_VERSION_FILE = DATA_DIR / "heretic_version.json"
 HERETIC_SOURCE_DIR = Path(
     os.getenv("HERETIC_SOURCE_DIR", DATA_DIR / "heretic_upstream")
@@ -252,6 +257,92 @@ def check_split_is_not_empty(label: str, split: str) -> None:
 SEED_TRIAL_LIMIT = 8
 # What a parameter of a study is called, or a choice it takes ("per layer").
 SEED_TEXT = re.compile(r"[A-Za-z0-9_.\- ]{1,100}")
+# The parameters a study of Heretic 2.x's ARA modifier searches (see its
+# suggest_parameters). Abliteration names none of them. Heretic ignores the
+# names a seed set has that its study does not, so a set from a study of the
+# other modifier would silently be one more random trial.
+ARA_PARAMETERS = frozenset(
+    {
+        "start_layer_index",
+        "end_layer_index",
+        "preserve_good_behavior_weight",
+        "steer_bad_behavior_weight",
+        "overcorrect_relative_weight",
+        "neighbor_count",
+    }
+)
+# The modifier a master job runs under each value of the request's modifier
+# field: the class name Heretic 2.x reads its [modifier.<name>] table under,
+# and the plugin's import path.
+MASTER_MODIFIERS = {
+    "abliteration": ("Abliteration", "heretic.modifiers.abliteration.Abliteration"),
+    "ara": ("ARA", "heretic.modifiers.ara.ARA"),
+}
+MODIFIER_LABELS = {"abliteration": "Abliteration", "ara": "ARA"}
+
+
+def request_modifier(request: dict) -> str:
+    """The modifier a stored master request names; before the choice, Abliteration."""
+    return request.get("modifier") or "abliteration"
+
+
+# The ARA parameters the search draws as whole numbers, with the smallest value
+# it draws: an enqueued value is passed through int(), so a fraction would be
+# cut off without a word.
+ARA_WHOLE_PARAMETERS = {"start_layer_index": 0, "end_layer_index": 1, "neighbor_count": 1}
+# The loss weights, with the smallest value that still means something: ARA
+# draws steer_bad_behavior_weight from [0.0001, 1] on a log scale, the others
+# from [0, 1] and [0, 1.3].
+ARA_WEIGHT_PARAMETERS = {
+    "preserve_good_behavior_weight": 0.0,
+    "steer_bad_behavior_weight": 0.0,
+    "overcorrect_relative_weight": 0.0,
+}
+
+
+def check_ara_seed_values(parameters: dict, request) -> None:
+    """Refuse an ARA parameter set that Heretic would cut, run as no edit, or fail on.
+
+    Optuna runs an enqueued value outside the range the search samples from
+    (it only warns), so a value above a range is accepted. What is refused:
+    fractions of the whole-number parameters, values below what the loss
+    makes sense with, a layer range that holds no layer (the trial would score
+    the unchanged model), and more neighbours than direction prompts, which
+    makes the first trial fail. Whether end_layer_index is within the model
+    can only be checked against the model's config (see ara_seed_beyond_model).
+    """
+    for name, value in parameters.items():
+        if isinstance(value, str):
+            raise ValueError(f"起始 trial 的 {name} 必須是數字（{value!r}）")
+        if name in ARA_WHOLE_PARAMETERS:
+            if not float(value).is_integer():
+                raise ValueError(
+                    f"起始 trial 的 {name} 是整數參數，{value} 會被 Heretic 截成 {int(value)}；請填整數"
+                )
+            if value < ARA_WHOLE_PARAMETERS[name]:
+                raise ValueError(f"起始 trial 的 {name}（{value:g}）不可小於 {ARA_WHOLE_PARAMETERS[name]}")
+        elif name == "steer_bad_behavior_weight" and value <= 0:
+            raise ValueError(f"起始 trial 的 {name}（{value:g}）必須大於 0，否則這個 trial 不會引導任何輸出")
+        elif name in ARA_WEIGHT_PARAMETERS and value < ARA_WEIGHT_PARAMETERS[name]:
+            raise ValueError(f"起始 trial 的 {name}（{value:g}）不可小於 0")
+    start, end = parameters.get("start_layer_index"), parameters.get("end_layer_index")
+    if start is not None and end is not None and start >= end:
+        raise ValueError(
+            f"起始 trial 的 start_layer_index（{start:g}）必須小於 end_layer_index（{end:g}），"
+            "否則這個 trial 一層都不會修改"
+        )
+    neighbours = parameters.get("neighbor_count")
+    if neighbours is not None:
+        counts = []
+        for side in ("good", "bad"):
+            bounds = split_range(getattr(request, f"{side}_split"))
+            if bounds is not None and math.isfinite(bounds[1]):
+                counts.append(int(bounds[1]) - bounds[0])
+        if counts and neighbours > min(counts):
+            raise ValueError(
+                f"起始 trial 的 neighbor_count（{neighbours:g}）大於方向提示的數量（{min(counts)}），"
+                "ARA 找不到那麼多鄰居，第一個 trial 就會失敗"
+            )
 
 
 class JobRequest(BaseModel):
@@ -275,6 +366,30 @@ class JobRequest(BaseModel):
     use_ara_lora: bool = False
     ara_lora_rank: int = Field(default=128, ge=1, le=1024)
     use_piqa: bool = False
+    # Which Heretic 2.x modifier plugin a master job edits the model with. A
+    # stored request without the key is from before the choice existed, when
+    # every master job ran Abliteration.
+    modifier: Literal["abliteration", "ara"] = "abliteration"
+    # The settings of Heretic 2.x's ARA modifier ([modifier.ARA]), with its
+    # defaults; only rendered for modifier="ara". Unrelated to use_ara,
+    # use_ara_lora and ara_lora_rank, which belong to the ara research branch.
+    ara_modifier_preserve_row_magnitudes: bool = True
+    ara_modifier_lora_rank: int = Field(default=50, ge=1, le=512)
+    ara_modifier_n_optimization_steps: int = Field(default=5, ge=1, le=50)
+    ara_modifier_learning_rate: float = Field(default=1.0, gt=0.0, le=10.0, allow_inf_nan=False)
+    ara_modifier_max_iter: int = Field(default=20, ge=1, le=200)
+    ara_modifier_history_size: int = Field(default=10, ge=1, le=100)
+    # L-BFGS's termination tolerances, from the managed 0013 patch. The WebUI
+    # defaults them to 0 so that every module in the layer range is optimised:
+    # with PyTorch's 1e-7 / 1e-9, a module whose gradient starts out below
+    # tolerance_grad is left unedited. A probe reproduced that on a tiny Qwen4
+    # MoE model (every module unedited at a steer weight of 0.0008), and a
+    # public Qwen4-35B-A3B model card reports it for that model; on Qwen3-4B,
+    # 0 gave bit-identical adapters at the same speed. The patch itself keeps
+    # PyTorch's values, so an unset key means upstream behaviour; the WebUI
+    # always writes both keys.
+    ara_modifier_tolerance_grad: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    ara_modifier_tolerance_change: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     # Set on re-export jobs only: reuse the source job's checkpoint and export
     # the Pareto-front entry at reexport_front_index instead of index 0.
     reexport_source: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")
@@ -367,9 +482,10 @@ class JobRequest(BaseModel):
     # The parameter sets taken from seed_source when the job is created, by
     # the names of the study's parameters. Kept with the job: its config has
     # to render the same on a retry, whatever became of the source by then.
-    seed_trials: list[dict[str, float | str]] = Field(
-        default_factory=list, max_length=SEED_TRIAL_LIMIT
-    )
+    # At most SEED_TRIAL_LIMIT sets (check_seed_trials). Sets can also be
+    # given directly, without a seed source, but not together with one
+    # (JobCreateRequest).
+    seed_trials: list[dict[str, float | str]] = Field(default_factory=list)
     # Kept in escaped single-line form (backslash-n, not a real newline) because
     # HTML text inputs strip literal newlines; decoded when rendering the config.
     response_prefix: str | None = Field(default=None, max_length=200)
@@ -513,9 +629,66 @@ class JobRequest(BaseModel):
             raise ValueError("拒答上限與 KL 上限只支援一般任務（master channel）")
         return self
 
+    @model_validator(mode="after")
+    def check_ara_modifier(self):
+        if self.modifier != "ara":
+            return self
+        if self.heretic_channel != "master":
+            raise ValueError(
+                "修改方式只適用一般任務（master channel）；ara 分支的 ARA 請用「ARA 任務」頁的設定"
+            )
+        # low_vram_moe is allowed: ARA then fits its LoRAs to the attention
+        # output projections and the shared expert, which PEFT wraps, and leaves
+        # the routed experts the loader packs to 4 bits as they are (only
+        # Abliteration edits those, through the managed 0006 patch). The export
+        # is an adapter all the same (check_low_vram_moe).
+        # Settings of the Abliteration modifier. ARA's settings model ignores
+        # keys it does not have, so any of them would be dropped without a word.
+        refused = [
+            label
+            for label, changed in (
+                ("同時消融開思考時的拒絕方向", self.thinking_direction),
+                ("方向範圍", self.direction_scope != "search"),
+                ("消融權重上限", self.max_weight_limit != 1.5),
+                ("白化方向", self.whiten_direction),
+                ("方向正交化", not self.orthogonalize_direction),
+                ("Row normalization", self.row_normalization != "full"),
+                ("LoRA rank（ARA 的 rank 請填「ARA LoRA rank」）", self.lora_rank != 3),
+            )
+            if changed
+        ]
+        if refused:
+            raise ValueError(
+                f"這些是 Abliteration 才有的設定，ARA 沒有：{'、'.join(refused)}。"
+                "請把它們改回預設值，或把修改方式改為 Abliteration"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_seed_trials_match_the_modifier(self):
+        for parameters in self.seed_trials:
+            ara_names = set(parameters) & ARA_PARAMETERS
+            if self.modifier == "ara" and ara_names != set(parameters):
+                others = "、".join(sorted(set(parameters) - ARA_PARAMETERS))
+                raise ValueError(
+                    f"起始 trial 的參數不是 ARA 的參數（{others}），只能從修改方式為 ARA 的任務開始"
+                )
+            if self.modifier != "ara" and ara_names:
+                raise ValueError(
+                    f"起始 trial 的參數是 ARA 的參數（{'、'.join(sorted(ara_names))}），"
+                    "只能從修改方式為 Abliteration 的任務開始"
+                )
+            if self.modifier == "ara":
+                check_ara_seed_values(parameters, self)
+        return self
+
     @field_validator("seed_trials")
     @classmethod
     def check_seed_trials(cls, value: list[dict[str, float | str]]):
+        # As many as a source study gives (with_seed_trials), also for sets
+        # typed in by hand.
+        if len(value) > SEED_TRIAL_LIMIT:
+            raise ValueError(f"起始 trial 參數最多 {SEED_TRIAL_LIMIT} 組")
         for parameters in value:
             if not parameters or len(parameters) > 64:
                 raise ValueError("起始 trial 的參數數量不正確")
@@ -573,6 +746,23 @@ class JobRequest(BaseModel):
                     f"請改用不重疊的區間，例如方向 {split_name(split)}[:400]、"
                     f"評測 {split_name(split)}[400:500]"
                 )
+        return self
+
+
+class JobCreateRequest(JobRequest):
+    """A new job as POST /api/jobs receives it.
+
+    Parameter sets typed in by hand and a seed source both end up in
+    seed_trials, and with_seed_trials replaces whatever came with a source, so
+    sets sent along with one would be dropped without a word. Only the API
+    body is checked: a stored request (a seeded job's re-exports, for one)
+    rightly carries the source's id next to the sets read from it.
+    """
+
+    @model_validator(mode="after")
+    def check_one_seed_origin(self):
+        if self.seed_source and self.seed_trials:
+            raise ValueError("起點任務與手動輸入的起始 trial 參數不能同時使用，請擇一")
         return self
 
 
@@ -737,13 +927,31 @@ class SettingsStore:
 
     def save(self, settings: UISettingsRequest) -> dict[str, str]:
         with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-            temporary.write_text(
-                json.dumps(settings.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            temporary.replace(self.path)
+            # Values kept beside the UI settings (set_value) survive a save.
+            self._write({**self._raw(), **settings.model_dump()})
             return settings.model_dump()
+
+    def get_value(self, key: str):
+        """A value stored beside the UI settings, not one of UISettingsRequest's."""
+        with self.lock:
+            return self._raw().get(key)
+
+    def set_value(self, key: str, value) -> None:
+        with self.lock:
+            self._write({**self._raw(), key: value})
+
+    def _raw(self) -> dict:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(self.path)
 
 @dataclass
 class Job:
@@ -808,15 +1016,27 @@ def toml_value(value: bool | int | float | str | list[str]) -> str:
 
 
 # Heretic 2.x applies whichever modifier plugins the config names and defaults
-# to ARA; the master job form describes classic abliteration, so name it.
-MASTER_MODIFIER = "Abliteration"
-MASTER_MODIFIER_PLUGIN = "heretic.modifiers.abliteration.Abliteration"
+# to ARA, so a master job always names the one it chose (MASTER_MODIFIERS):
+# a job from before the choice existed is classic abliteration.
 # Settings that Heretic 2.x reads from [modifier.Abliteration] instead of the
 # top level.
 MASTER_MODIFIER_KEYS = (
     "orthogonalize_direction",
     "row_normalization",
     "full_normalization_lora_rank",
+)
+# The settings of [modifier.ARA] a job sets, each from the request field
+# ara_modifier_<key>. print_loss is left to Heretic (off).
+ARA_MODIFIER_KEYS = (
+    "preserve_row_magnitudes",
+    "lora_rank",
+    "n_optimization_steps",
+    "learning_rate",
+    "max_iter",
+    "history_size",
+    # These two exist through the managed 0013 patch.
+    "tolerance_grad",
+    "tolerance_change",
 )
 # The form's values for the Abliteration setting direction_scope.
 DIRECTION_SCOPES = {"global": "global", "per_layer": "per layer"}
@@ -1019,6 +1239,56 @@ def declared_custom_code(model: str) -> list[str]:
     return references
 
 
+def model_layer_count(model: str) -> int | None:
+    """The number of decoder layers a model's config declares, or None if unknown.
+
+    Reads the model directory or what is already in the Hugging Face cache,
+    never the network. A multimodal model keeps its language model's settings
+    in text_config.
+    """
+    if os.path.isdir(model):
+        path = os.path.join(model, "config.json")
+    else:
+        try:
+            path = try_to_load_from_cache(model, "config.json")
+        except (ValueError, OSError):
+            path = None
+    if not isinstance(path, str):
+        return None
+    try:
+        config = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    count = text.get("num_hidden_layers")
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else None
+
+
+def ara_seed_beyond_model(request: JobRequest) -> str | None:
+    """Why an ARA job's seed trials cannot run on its model, where the config says.
+
+    ARA edits the layers in range(start_layer_index, end_layer_index), so an
+    end beyond the model's layers fails the first trial with an IndexError,
+    after the model has loaded. A model whose config is not at hand is let
+    through.
+    """
+    if request.modifier != "ara" or not request.seed_trials:
+        return None
+    layers = model_layer_count(request.model)
+    if layers is None:
+        return None
+    for parameters in request.seed_trials:
+        end = parameters.get("end_layer_index")
+        if isinstance(end, (int, float)) and end > layers:
+            return (
+                f"起始 trial 的 end_layer_index（{end:g}）超過模型的 {layers} 層，"
+                "Heretic 會在載入模型後的第一個 trial 失敗"
+            )
+    return None
+
+
 def failure_hint(log_tail: str, request: dict) -> str | None:
     """Explain a failed job whose log shows a cause the user can act on.
 
@@ -1142,19 +1412,28 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
         # default ARA modifier on the English default direction datasets
         # while scoring on the job's datasets.
         modifier_values = {key: values.pop(key) for key in MASTER_MODIFIER_KEYS}
-        if request.thinking_direction:
-            # Exists through the managed 0007 patch.
-            modifier_values["thinking_direction"] = True
-        if request.direction_scope != "search":
-            # Exists through the managed 0008 patch, like seed_trials below.
-            modifier_values["direction_scope"] = DIRECTION_SCOPES[request.direction_scope]
-        if request.max_weight_limit != 1.5:
-            # Exists through the managed 0009 patch.
-            modifier_values["max_weight_limit"] = request.max_weight_limit
-        if request.whiten_direction:
-            # Exist through the managed 0010 patch.
-            modifier_values["whiten_direction"] = True
-            modifier_values["whitening_shrinkage"] = request.whitening_shrinkage
+        if request.modifier == "ara":
+            # ARA has none of the Abliteration settings (validation refuses a
+            # job that changes one), and every one of its own is written, so
+            # the config says what the study ran with.
+            modifier_values = {
+                key: getattr(request, f"ara_modifier_{key}") for key in ARA_MODIFIER_KEYS
+            }
+        else:
+            if request.thinking_direction:
+                # Exists through the managed 0007 patch.
+                modifier_values["thinking_direction"] = True
+            if request.direction_scope != "search":
+                # Exists through the managed 0008 patch, like seed_trials below.
+                modifier_values["direction_scope"] = DIRECTION_SCOPES[request.direction_scope]
+            if request.max_weight_limit != 1.5:
+                # Exists through the managed 0009 patch.
+                modifier_values["max_weight_limit"] = request.max_weight_limit
+            if request.whiten_direction:
+                # Exist through the managed 0010 patch.
+                modifier_values["whiten_direction"] = True
+                modifier_values["whitening_shrinkage"] = request.whitening_shrinkage
+    modifier_name, modifier_plugin = MASTER_MODIFIERS[request.modifier]
     lines: list[str] = ["# Generated by Heretic WebUI. Do not edit while the job is running."]
     for key, value in values.items():
         lines.append(f"{key} = {toml_value(value)}")
@@ -1166,7 +1445,7 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
         lines.extend(dataset_section("[bad_prompts]", bad))
     else:
         # A top-level key, so it has to come before the first table header.
-        lines.append(f"modifiers = [{{ plugin = {toml_string(MASTER_MODIFIER_PLUGIN)} }}]")
+        lines.append(f"modifiers = [{{ plugin = {toml_string(modifier_plugin)} }}]")
         # constraint_upper exists through the managed 0011 patch, in the unit
         # of the score: KeywordRate's is the share of the prompts that match a
         # marker, from 0 to 1, and KLDivergence's is the divergence itself.
@@ -1185,11 +1464,12 @@ def render_config(request: JobRequest, output_directory: Path, job_id: str) -> s
                 scorers.append(f"{{ {entry} }}")
             lines.append(f"scorers = [{', '.join(scorers)}]")
         lines.append("")
-        lines.append(f"[modifier.{MASTER_MODIFIER}]")
+        lines.append(f"[modifier.{modifier_name}]")
         lines.extend(f"{key} = {toml_value(value)}" for key, value in modifier_values.items())
         lines.append("")
-        lines.extend(dataset_section(f"[modifier.{MASTER_MODIFIER}.good_prompts]", good))
-        lines.extend(dataset_section(f"[modifier.{MASTER_MODIFIER}.bad_prompts]", bad))
+        # Both modifiers take the direction datasets as their good and bad prompts.
+        lines.extend(dataset_section(f"[modifier.{modifier_name}.good_prompts]", good))
+        lines.extend(dataset_section(f"[modifier.{modifier_name}.bad_prompts]", bad))
     # By default each side is evaluated on the dataset that produced the
     # directions, sliced to a held-out range, so the scored language matches the
     # refusal markers. A side without evaluation prompts is left to Heretic's own.
@@ -1363,6 +1643,10 @@ class HFTokenStore:
 
 hf_token_store = HFTokenStore(HF_TOKEN_FILE)
 settings_store = SettingsStore(SETTINGS_FILE)
+# Created at import, so it sees whether the deployment configured a proxy of
+# its own before this process sets any proxy variable; the stored setting is
+# applied when the app starts (lifespan below).
+transfer_limit = TransferLimitService(NETWORK_LIMIT_FILE)
 
 
 class JobManager:
@@ -1434,6 +1718,14 @@ class JobManager:
             return any(
                 job.status in ("queued", "running")
                 and self._output_dir(job).name == output_name
+                for job in self.jobs.values()
+            )
+
+    def output_from_low_vram_moe(self, output_name: str) -> bool:
+        """Whether a job that loaded its model in low-VRAM MoE mode wrote this output."""
+        with self.lock:
+            return any(
+                self._output_dir(job).name == output_name and job.request.get("low_vram_moe")
                 for job in self.jobs.values()
             )
 
@@ -1595,7 +1887,7 @@ class JobManager:
                     if job.status == "completed" and expected_trial and not self._log_confirms_trial(
                         log_path,
                         expected_trial,
-                        require_snapshot=bool(job.request.get("use_ara_lora")),
+                        require_snapshot=needs_adapter_snapshot(job),
                     ):
                         job.status = "failed"
                         job.error = (
@@ -1759,7 +2051,63 @@ heretic_version_managers = {
     ),
 }
 heretic_version_manager = heretic_version_managers["master"]
-app = FastAPI(title="Heretic WebUI", version="1.0.0", docs_url="/api/docs")
+
+
+def hf_upload_writer_busy(output_name: str, source: str) -> str | None:
+    """Why an upload of this output (or of its GGUF folder) must wait: a task writing it."""
+    if manager.output_in_use(output_name):
+        return "此模型正由 Heretic 任務寫入，無法上傳"
+    task = lora_manager.current
+    if (
+        task is not None
+        and task.status in ("queued", "running")
+        and task.operation == "merge"
+        and task.output_name == output_name
+    ):
+        return "此模型正由 LoRA 合併寫入，無法上傳"
+    item = ollama_manager.current
+    if item is not None and item.status in ("queued", "running") and item.output_name == output_name:
+        # The import converts into outputs/.gguf/<name>/, and an import from
+        # Hugging Face downloads into the output itself.
+        if source == "gguf":
+            return "此模型的 GGUF 正由 Ollama 匯入任務寫入，無法上傳"
+        if item.repo_id and not item.gguf_file:
+            return "此模型正由 Ollama 匯入任務從 Hugging Face 下載，無法上傳"
+    return None
+
+
+def hf_upload_limiter() -> dict:
+    status = transfer_limit.status()
+    return {
+        "active": status["active"],
+        "upload_limit_mb_s": status["upload_limit_mb_s"],
+        # The address a child started now gets as HTTPS_PROXY while the limit is on.
+        "route": status["proxy_url"],
+    }
+
+
+hf_upload_manager = HFUploadManager(
+    OUTPUT_DIR,
+    DATA_DIR,
+    project_root=ROOT,
+    limiter=hf_upload_limiter,
+    writer_busy=hf_upload_writer_busy,
+)
+HF_UPLOAD_READING = "此模型正在上傳到 Hugging Face，請等上傳結束或取消後再試"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Before the first request is served, so nothing can start a download
+    # before the stored speed limit is in place.
+    try:
+        transfer_limit.apply_stored()
+    except (RuntimeError, OSError) as exc:
+        print(f"傳輸限速無法套用：{exc}", file=sys.stderr, flush=True)
+    yield
+
+
+app = FastAPI(title="Heretic WebUI", version="1.0.0", docs_url="/api/docs", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -1836,6 +2184,9 @@ def list_outputs():
 def delete_output(output_name: str):
     if manager.output_in_use(output_name):
         raise HTTPException(status_code=409, detail="此模型正由 Heretic 任務使用，無法刪除")
+    # Deleting the output also removes its outputs/.gguf/ folder.
+    if hf_upload_manager.reading(output_name):
+        raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
     try:
         result = ollama_manager.delete_output(output_name)
         manager.mark_output_deleted(output_name)
@@ -1854,6 +2205,23 @@ def get_settings():
 @app.put("/api/settings")
 def update_settings(request: UISettingsRequest):
     return settings_store.save(request)
+
+
+@app.get("/api/settings/network")
+def get_network_settings():
+    return transfer_limit.status()
+
+
+@app.put("/api/settings/network")
+def update_network_settings(request: NetworkLimitSettings):
+    # Switching off and storing limits always works; only switching on needs
+    # a deployment without a proxy of its own.
+    if request.enabled and transfer_limit.unavailable_reason is not None:
+        raise HTTPException(status_code=409, detail=transfer_limit.unavailable_reason)
+    try:
+        return transfer_limit.update(request)
+    except (RuntimeError, OSError) as exc:
+        raise HTTPException(status_code=500, detail=f"無法套用傳輸限速設定：{exc}") from exc
 
 
 def ensure_heretic_version_idle() -> None:
@@ -1908,6 +2276,9 @@ def get_ollama_import():
 
 @app.post("/api/ollama/import", status_code=202)
 def create_ollama_import(request: OllamaImportRequest):
+    # The import writes into outputs/.gguf/<name>/ and can delete a BF16 GGUF there.
+    if hf_upload_manager.reading(request.output_name, "gguf"):
+        raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
     try:
         return asdict(
             ollama_manager.start(
@@ -1932,6 +2303,9 @@ def create_ollama_import(request: OllamaImportRequest):
 
 @app.post("/api/ollama/import/hf", status_code=202)
 def create_ollama_hf_import(request: OllamaHFImportRequest):
+    # It downloads into outputs/<org>--<repo>/ (or its .gguf/ folder).
+    if hf_upload_manager.reading(request.repo_id.replace("/", "--")):
+        raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
     try:
         return asdict(
             ollama_manager.start_from_hf(
@@ -2026,6 +2400,12 @@ def merge_lora(request: LoRAMergeRequest):
                 OUTPUT_DIR, MODELS_DIR, hf_token_store.get(),
                 source=request.lora_source,
                 lora_alpha=request.lora_alpha,
+                # Such an adapter comes with an expert ablation only when its
+                # trial ablated the routed experts, and never from ARA, but its
+                # model is merged by rewriting the weight files either way.
+                strategy="patch"
+                if request.lora_source == "outputs" and manager.output_from_low_vram_moe(request.lora_name)
+                else "auto",
             )
         )
     except ValueError as exc:
@@ -2042,6 +2422,8 @@ def delete_lora(lora_name: str, source: str = "library"):
     # its claim on it and the job card has to learn that it is gone.
     if source == "outputs" and manager.output_in_use(lora_name):
         raise HTTPException(status_code=409, detail="此 adapter 正由 Heretic 任務使用，無法刪除")
+    if source == "outputs" and hf_upload_manager.reading(lora_name, "output"):
+        raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
     try:
         result = lora_manager.delete(lora_name, source=source)
     except ValueError as exc:
@@ -2128,6 +2510,10 @@ def ollama_models_in_use() -> dict[str, str]:
             names[task.base_model] = f"LoRA 匯入任務以此模型為基底（{task.base_model}）"
         if task.model_name:
             names[task.model_name] = f"LoRA 匯入任務正在建立此模型（{task.model_name}）"
+    # The source and target of a push to ollama.com (defined further down);
+    # another task's claim on the same name is kept, so the push still sees it.
+    for name, reason in ollama_push_service.in_use().items():
+        names.setdefault(name, reason)
     return names
 
 
@@ -2165,6 +2551,58 @@ async def delete_ollama_manager_model(
         status_code, body = await ollama_model_service.delete_model(base_url, name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(body, status_code=status_code)
+
+
+# Pushing a model from the Ollama server to ollama.com (app/ollama_push.py).
+# The last namespace used is kept beside the UI settings for the form.
+ollama_push_service = OllamaPushService(
+    OLLAMA_BASE_URL,
+    in_use=ollama_models_in_use,
+    load_namespace=lambda: settings_store.get_value(NAMESPACE_SETTING),
+    save_namespace=lambda value: settings_store.set_value(NAMESPACE_SETTING, value),
+)
+
+
+@app.get("/api/ollama/push")
+def get_ollama_push():
+    return ollama_push_service.status()
+
+
+@app.get("/api/ollama/push/account")
+async def get_ollama_push_account(base_url: str | None = Query(default=None, max_length=500)):
+    try:
+        return await ollama_push_service.account(base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ollama/push", status_code=202)
+def start_ollama_push(request: OllamaPushRequest):
+    try:
+        task = ollama_push_service.start(
+            request.source, request.target, request.base_url,
+            replace_existing=request.replace_existing,
+            ignore_namespace_mismatch=request.ignore_namespace_mismatch,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PushRefused as exc:
+        return JSONResponse({"status": exc.status, "detail": exc.message}, status_code=exc.status_code)
+    return {"task": task}
+
+
+@app.post("/api/ollama/push/cancel")
+def cancel_ollama_push():
+    try:
+        return {"task": ollama_push_service.cancel()}
+    except PushRefused as exc:
+        return JSONResponse({"status": exc.status, "detail": exc.message}, status_code=exc.status_code)
+
+
+@app.post("/api/ollama/push/remove-copy")
+async def remove_ollama_push_copy():
+    status_code, body = await ollama_push_service.remove_copy()
     return JSONResponse(body, status_code=status_code)
 
 
@@ -2237,6 +2675,57 @@ def get_repo_mtp_status(
     return ollama_manager.repo_mtp_status(repo_id, revision.strip() or "main", hf_token_store.get())
 
 
+# Uploading a stored model to Hugging Face (app/hf_upload.py). Errors carry a
+# code next to the zh-TW detail, so the form can react to a missing token.
+def hf_upload_failure(exc: HFUploadError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": exc.message, "code": exc.code})
+
+
+def hf_upload_token(request: HFUploadRequest):
+    """The token to use, and how to store a typed one once Hugging Face accepted it."""
+    if request.hf_token:
+        token = request.hf_token
+        return token, lambda: hf_token_store.save(token)
+    return hf_token_store.get(), None
+
+
+@app.get("/api/hf/upload/sources")
+def get_hf_upload_sources():
+    return {**hf_upload_manager.sources(), "token_saved": hf_token_store.get() is not None}
+
+
+@app.post("/api/hf/upload/plan")
+def plan_hf_upload(request: HFUploadRequest):
+    token, accepted = hf_upload_token(request)
+    try:
+        return hf_upload_manager.plan(request, token, accepted).public
+    except HFUploadError as exc:
+        return hf_upload_failure(exc)
+
+
+@app.post("/api/hf/upload", status_code=202)
+def start_hf_upload(request: HFUploadStartRequest):
+    token, accepted = hf_upload_token(request)
+    try:
+        hf_upload_manager.start(request, token, accepted)
+    except HFUploadError as exc:
+        return hf_upload_failure(exc)
+    return hf_upload_manager.get()
+
+
+@app.get("/api/hf/upload")
+def get_hf_upload():
+    return hf_upload_manager.get()
+
+
+@app.post("/api/hf/upload/cancel")
+def cancel_hf_upload():
+    try:
+        return hf_upload_manager.cancel()
+    except HFUploadError as exc:
+        return hf_upload_failure(exc)
+
+
 @app.get("/api/jobs")
 def list_jobs():
     return [asdict(job) for job in manager.list()]
@@ -2261,6 +2750,17 @@ def with_seed_trials(request: JobRequest) -> JobRequest:
             status_code=409,
             detail=f"起點任務的模型是 {source.request.get('model')}，與這個任務不同",
         )
+    source_modifier = request_modifier(source.request)
+    if source_modifier != request.modifier:
+        # The two modifiers search parameters by other names, which Heretic
+        # would ignore, so every seed would become a random trial.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"起點任務的修改方式是 {MODIFIER_LABELS.get(source_modifier, source_modifier)}，與這個任務的 "
+                f"{MODIFIER_LABELS[request.modifier]} 不同，兩者搜尋的參數不一樣，無法作為起點"
+            ),
+        )
     # A re-export has no study of its own; it continues its source's.
     owner = source.request.get("reexport_source") or source.id
     journals = sorted((CHECKPOINT_DIR / owner).glob("*.jsonl"))
@@ -2277,11 +2777,14 @@ def with_seed_trials(request: JobRequest) -> JobRequest:
 
 
 @app.post("/api/jobs", status_code=202)
-def create_job(request: JobRequest):
+def create_job(request: JobCreateRequest):
     active_eval = eval_manager.active()
     if active_eval is not None and active_eval.uses_local_gpu():
         raise HTTPException(status_code=409, detail="評測執行中，GPU 使用中，請稍後再試")
     request = with_seed_trials(request)
+    beyond = ara_seed_beyond_model(request)
+    if beyond:
+        raise HTTPException(status_code=409, detail=beyond)
     try:
         return asdict(manager.create(request))
     except RuntimeError as exc:
@@ -2321,6 +2824,10 @@ def retry_job(job_id: str):
     active_eval = eval_manager.active()
     if active_eval is not None and active_eval.uses_local_gpu():
         raise HTTPException(status_code=409, detail="評測執行中，GPU 使用中，請稍後再試")
+    # A retried job writes into its output folder again.
+    retried = manager.jobs.get(job_id)
+    if retried is not None and hf_upload_manager.reading(manager._output_dir(retried).name, "output"):
+        raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
     try:
         return asdict(manager.retry(job_id))
     except KeyError as exc:
@@ -2334,6 +2841,18 @@ def reexport_job_or_error(job_id: str) -> Job:
         return manager.get(job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="找不到任務") from exc
+
+
+def needs_adapter_snapshot(job: Job) -> bool:
+    """Whether a trial of the job can only be re-exported from its adapter snapshot.
+
+    Only the ara branch's ARA-LoRA mode keeps warm-start state in the process
+    that ran the study. Heretic 2.x's ARA modifier starts every trial from
+    zeroed adapters and an A drawn from the study's stored seed, so restoring
+    a trial runs the same optimization again; use_ara_lora means nothing on a
+    master job.
+    """
+    return job.heretic_channel == "ara" and bool(job.request.get("use_ara_lora"))
 
 
 def ara_snapshot_file(job_id: str, trial_number: int) -> Path:
@@ -2355,7 +2874,7 @@ def get_job_trials(job_id: str):
     )
     # ARA-LoRA restores are only faithful from an adapter snapshot (patch v4);
     # re-running LBFGS in a fresh process produces a corrupt adapter.
-    data["needs_snapshot"] = bool(job.request.get("use_ara_lora"))
+    data["needs_snapshot"] = needs_adapter_snapshot(job)
     for entry in data["front"]:
         entry["has_snapshot"] = ara_snapshot_file(job_id, entry["trial"]).is_file()
     return data
@@ -2394,7 +2913,7 @@ def create_job_reexport(job_id: str, request: TrialExportRequest):
     if invalid:
         raise HTTPException(status_code=400, detail=f"front index 超出範圍：{invalid}")
     selections = [front[index] for index in sorted(request.front_indices)]
-    if job.request.get("use_ara_lora"):
+    if needs_adapter_snapshot(job):
         missing = [
             selection["trial"]
             for selection in selections

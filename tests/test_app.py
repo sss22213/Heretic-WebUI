@@ -592,6 +592,11 @@ def test_decode_prefix_escapes_keeps_unknown_sequences():
                 "direction_scope", "seed_source",
                 "max_weight_limit", "whiten_direction", "whitening_shrinkage",
                 "refusal_limit", "kl_limit",
+                # Heretic 2.x's modifier choice; the ara branch has its own ARA.
+                "modifier", "ara_modifier_preserve_row_magnitudes", "ara_modifier_lora_rank",
+                "ara_modifier_n_optimization_steps", "ara_modifier_learning_rate",
+                "ara_modifier_max_iter", "ara_modifier_history_size",
+                "ara_modifier_tolerance_grad", "ara_modifier_tolerance_change",
             },
         ),
     ],
@@ -1091,7 +1096,7 @@ def test_the_trial_chart_script_is_loaded_before_the_script_that_starts_it():
     static = Path(__file__).resolve().parent.parent / "app" / "static"
     page = (static / "index.html").read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="/static/([\w.-]+)\?v=([\w-]+)"', page)
-    assert [name for name, _ in scripts] == ["i18n.js", "trial-chart.js", "ollama-models.js", "app.js"]
+    assert [name for name, _ in scripts] == ["i18n.js", "trial-chart.js", "ollama-models.js", "hf-upload.js", "app.js"]
     # One version for all of them, or a browser keeps an old half of the pair.
     assert len({version for _, version in scripts}) == 1
     application = (static / "app.js").read_text(encoding="utf-8")
@@ -1101,6 +1106,38 @@ def test_the_trial_chart_script_is_loaded_before_the_script_that_starts_it():
     # Every plot the script draws into exists on the page.
     for plot in re.findall(r"'#(trial\w+Plot)'", chart):
         assert f'id="{plot}"' in page
+
+
+def _i18n_catalogs() -> dict[str, list[str]]:
+    """The keys of every language in i18n.js, in order, duplicates included."""
+    text = (Path(__file__).resolve().parent.parent / "app" / "static" / "i18n.js").read_text(encoding="utf-8")
+    parts = re.split(r"\n  (?:'([\w-]+)'|(\w+)): \{\n", text)
+    catalogs = {}
+    for index in range(1, len(parts), 3):
+        language = parts[index] or parts[index + 1]
+        # Values are single- or double-quoted and may contain colons.
+        body = re.sub(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"", "''", parts[index + 2])
+        catalogs[language] = re.findall(r"(?:^|[\s,{])([A-Za-z_]\w*)\s*:", body)
+    return catalogs
+
+
+def test_every_language_has_the_same_ui_texts():
+    catalogs = _i18n_catalogs()
+    assert list(catalogs) == ["zh-TW", "zh-CN", "en", "ja"]
+    reference = set(catalogs["zh-TW"])
+    assert len(reference) > 300
+    for language, keys in catalogs.items():
+        # A key given twice keeps only its second text.
+        assert len(keys) == len(set(keys)), language
+        assert set(keys) == reference, (language, sorted(set(keys) ^ reference))
+
+
+def test_every_static_asset_carries_the_same_version():
+    page = (Path(__file__).resolve().parent.parent / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    versions = re.findall(r'/static/[\w.-]+\?v=([\w-]+)"', page)
+    # The stylesheet and the five scripts: a browser keeps none of them from before.
+    assert len(versions) == 6
+    assert len(set(versions)) == 1
 
 
 def test_seed_trials_are_written_as_the_study_parameters_they_are():
@@ -1292,6 +1329,104 @@ def test_create_job_takes_its_seed_trials_from_the_source_study(tmp_path: Path, 
     source_job("1" * 12, None, reexport_source="a" * 12, reexport_front_index=0, reexport_trial_number=2)
     assert post("1" * 12).status_code == 202
     assert created[0].seed_trials == request.seed_trials
+
+
+@pytest.fixture
+def job_post(tmp_path: Path, monkeypatch):
+    """POST /api/jobs with JobManager.create replaced; returns (post, created requests)."""
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    created = []
+
+    def fake_create(self, request):
+        created.append(request)
+        return main_module.Job(
+            id="f" * 12, status="queued", request=request.model_dump(),
+            output_directory=str(tmp_path / "out"), created_at=main_module.utc_now(),
+        )
+
+    monkeypatch.setattr(main_module.JobManager, "create", fake_create)
+    client = TestClient(main_module.app)
+    return (lambda body: client.post("/api/jobs", json={"model": "org/m", **body})), created
+
+
+HAND_ABLITERATION_SET = {
+    "direction_scope": "per layer", "direction_index": 12.5,
+    "attn.o_proj.max_weight": 1.2, "mlp.down_proj.min_weight_distance": 4.0,
+}
+
+
+def test_create_job_refuses_typed_sets_together_with_a_seed_source(job_post):
+    post, created = job_post
+    response = post({"seed_source": "a" * 12, "seed_trials": [HAND_ABLITERATION_SET]})
+    # Refused before the source is even looked up (it does not exist here).
+    assert response.status_code == 422
+    assert "起點任務與手動輸入的起始 trial 參數不能同時使用" in response.text
+    response = post({"modifier": "ara", "seed_source": "a" * 12, "seed_trials": [ARA_SEED]})
+    assert response.status_code == 422
+    assert not created
+    # An empty list next to a source is no typed set: the source is looked up.
+    assert post({"seed_source": "a" * 12, "seed_trials": []}).status_code == 404
+
+
+def test_create_job_takes_typed_sets_of_either_modifier(job_post):
+    post, created = job_post
+    assert post({"seed_trials": [HAND_ABLITERATION_SET]}).status_code == 202
+    assert post({"modifier": "ara", "seed_trials": [ARA_SEED, {**ARA_SEED, "neighbor_count": 4.0}]}).status_code == 202
+    assert created[0].seed_trials == [HAND_ABLITERATION_SET] and created[0].seed_source is None
+    assert created[1].seed_trials[1]["neighbor_count"] == 4.0
+    # Each modifier's sets only with that modifier.
+    assert post({"modifier": "ara", "seed_trials": [HAND_ABLITERATION_SET]}).status_code == 422
+    assert post({"seed_trials": [ARA_SEED]}).status_code == 422
+
+
+def test_typed_seed_sets_are_capped_like_a_sources(job_post):
+    post, created = job_post
+    sets = [{**HAND_ABLITERATION_SET, "direction_index": float(index)} for index in range(9)]
+    assert post({"seed_trials": sets[:app_main.SEED_TRIAL_LIMIT]}).status_code == 202
+    response = post({"seed_trials": sets})
+    assert response.status_code == 422
+    assert f"起始 trial 參數最多 {app_main.SEED_TRIAL_LIMIT} 組" in response.text
+    assert len(created) == 1
+    with pytest.raises(ValidationError, match="最多"):
+        JobRequest(model="org/m", seed_trials=sets)
+
+
+def test_a_seeded_jobs_stored_request_still_makes_re_exports(tmp_path: Path, monkeypatch):
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(main_module, "OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    (tmp_path / "jobs").mkdir()
+
+    class FakeVersionManager:
+        def runtime_info(self, slot=None):
+            return {"slot": "A", "commit": "deadbeef", "path": str(tmp_path), "patches_signature": "sig"}
+
+        def expected_patches_signature(self):
+            return "sig"
+
+    monkeypatch.setattr(main_module, "heretic_version_managers", {"master": FakeVersionManager()})
+    monkeypatch.setattr(main_module.JobManager, "_run", lambda self, job_id: None)
+    # As with_seed_trials stores it: the source's id and the sets read from it.
+    seeded = JobRequest(model="org/m", seed_source="a" * 12, seed_trials=[HAND_ABLITERATION_SET])
+    with pytest.raises(ValidationError):
+        main_module.JobCreateRequest.model_validate(seeded.model_dump())
+    source = main_module.Job(
+        id="b" * 12, status="completed", request=seeded.model_dump(),
+        output_directory=str(tmp_path / "outputs" / "m-heretic-bbbbbb"), created_at=main_module.utc_now(),
+    )
+    manager = main_module.JobManager()
+    manager.jobs[source.id] = source
+    (created,) = manager.create_reexports(source, [{"front_index": 1, "trial": 7}])
+    assert created.request["seed_source"] == "a" * 12
+    assert created.request["seed_trials"] == [HAND_ABLITERATION_SET]
+    assert created.request["reexport_source"] == source.id
 
 
 def test_split_range_resolves_only_what_it_can_compare():
@@ -3801,6 +3936,13 @@ def test_eval_run_executes_and_parses_results(tmp_path: Path, monkeypatch):
     (model / "model.safetensors").write_bytes(b"w")
     manager = EvalManager(data, outputs)
     monkeypatch.setattr("app.eval_manager.lm_eval_available", lambda: True)
+    # Holds the run open until the second start has been refused; on a busy
+    # machine the worker thread could otherwise finish the run first.
+    release = threading.Event()
+
+    def output():
+        release.wait(10)
+        yield "Running loglikelihood requests\n"
 
     class FakeProcess:
         def __init__(self, command, **_kwargs):
@@ -3809,7 +3951,7 @@ def test_eval_run_executes_and_parses_results(tmp_path: Path, monkeypatch):
             (results_dir / "results_2026-07-26.json").write_text(json.dumps({
                 "results": {"hellaswag": {"acc,none": 0.42, "acc_stderr,none": 0.01}}
             }))
-            self.stdout = iter(["Running loglikelihood requests\n"])
+            self.stdout = output()
             self.pid = 4242
             self.returncode = 0
 
@@ -3823,6 +3965,7 @@ def test_eval_run_executes_and_parses_results(tmp_path: Path, monkeypatch):
     run = manager.start("my-output", ["hellaswag"], None, None, 0, "none")
     with pytest.raises(RuntimeError, match="已有評測正在執行"):
         manager.start("my-output", ["hellaswag"], None, None, 0, "none")
+    release.set()
     for _ in range(100):
         if manager.runs[run.id].status in ("completed", "failed"):
             break
@@ -4369,6 +4512,16 @@ def test_job_creation_refuses_a_slot_built_from_older_patches(tmp_path: Path, mo
     assert not manager.jobs
 
 
+def wait_until(condition, timeout: float = 5.0) -> bool:
+    """Poll a condition a worker thread brings about, instead of sleeping a fixed time."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return bool(condition())
+
+
 def test_reexport_jobs_queue_and_start_sequentially(tmp_path: Path, monkeypatch):
     import app.main as main_module
 
@@ -4412,7 +4565,9 @@ def test_reexport_jobs_queue_and_start_sequentially(tmp_path: Path, monkeypatch)
     ]
     created = manager.create_reexports(source, selections)
     assert len(created) == 2
-    time.sleep(0.2)
+    # Polled rather than slept: a busy machine can start the thread late.
+    assert wait_until(lambda: ran)
+    time.sleep(0.05)
 
     # Only the first export owns a worker; the second waits its turn.
     assert ran == [created[0].id]
@@ -4435,7 +4590,8 @@ def test_reexport_jobs_queue_and_start_sequentially(tmp_path: Path, monkeypatch)
 
     # The drain picks up the waiting export exactly once.
     manager._start_next_queued()
-    time.sleep(0.2)
+    assert wait_until(lambda: len(ran) == 2)
+    time.sleep(0.05)
     assert ran == [created[0].id, created[1].id]
 
 
@@ -4690,7 +4846,7 @@ def test_retry_refuses_a_master_job_set_up_for_heretic_1(tmp_path: Path, monkeyp
         assert main_module.manager.jobs[job_id].status == "queued"
         # The stubbed worker never finishes; free the GPU for the next one.
         main_module.manager.jobs[job_id].status = "failed"
-    time.sleep(0.2)
+    assert wait_until(lambda: len(ran) == 2)
     assert sorted(ran) == ["3" * 12, "4" * 12]
 
 
@@ -4754,3 +4910,701 @@ def test_lora_manager_lists_and_merges_outputs_adapters(tmp_path: Path, monkeypa
         manager.start_merge(
             "model-heretic-abc123-t159", "base-model", "merged-two", outputs
         )
+
+
+# Heretic 2.x's ARA modifier on master jobs (the request field "modifier").
+
+ARA_SEED = {
+    "start_layer_index": 3.0, "end_layer_index": 30.0, "preserve_good_behavior_weight": 0.4,
+    "steer_bad_behavior_weight": 0.01, "overcorrect_relative_weight": 0.2, "neighbor_count": 9.0,
+}
+# The Abliteration settings, as a request names them, that ARA has none of.
+ABLITERATION_ONLY = (
+    "thinking_direction", "direction_scope", "max_weight_limit", "whiten_direction",
+    "whitening_shrinkage", *ABLATION_KEYS,
+)
+
+
+def _table_values(table: dict) -> dict:
+    return {key: value for key, value in table.items() if not isinstance(value, dict)}
+
+
+def test_render_config_of_an_ara_job_names_the_ara_modifier_with_upstream_defaults():
+    parsed = tomllib.loads(render_config(JobRequest(model="org/m", modifier="ara"), Path("/tmp/o"), "abc123"))
+    assert parsed["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+    assert set(parsed["modifier"]) == {"ARA"}
+    ara = parsed["modifier"]["ARA"]
+    # Every setting the form offers, at the values upstream documents for it.
+    upstream = tomllib.loads(
+        (Path(__file__).resolve().parent.parent / "upstream-heretic" / "config.default.toml").read_text(encoding="utf-8")
+    )["modifier"]["ARA"]
+    expected = {key: value for key, value in _table_values(upstream).items() if key != "print_loss"}
+    # The two tolerances come from the managed 0013 patch. The WebUI defaults
+    # them to 0, not PyTorch's 1e-7 / 1e-9, so that a module whose gradient
+    # starts out small is still optimised.
+    expected |= {"tolerance_grad": 0.0, "tolerance_change": 0.0}
+    assert _table_values(ara) == expected
+    assert list(_table_values(ara)) == list(app_main.ARA_MODIFIER_KEYS)
+    for key in ("learning_rate", "tolerance_grad", "tolerance_change"):
+        assert isinstance(ara[key], float)
+    # The direction datasets are ARA's good and bad prompts, as they are Abliteration's.
+    assert ara["good_prompts"] == {"dataset": "mlabonne/harmless_alpaca", "split": "train[:400]", "column": "text"}
+    assert ara["bad_prompts"] == {"dataset": "mlabonne/harmful_behaviors", "split": "train[:400]", "column": "text"}
+    for key in ABLITERATION_ONLY:
+        assert key not in parsed and key not in ara
+
+
+def test_an_ara_job_keeps_its_settings_and_everything_scorer_side():
+    request = JobRequest(
+        model="org/m", modifier="ara",
+        good_dataset="wangzhang/abliterix-datasets", good_config="good_1000", good_column="prompt",
+        bad_eval_dataset="JailbreakBench/JBB-Behaviors", bad_eval_config="behaviors",
+        bad_eval_split="harmful", bad_eval_column="Goal",
+        refusal_limit=40, kl_limit=0.12, seed_trials=[ARA_SEED],
+        # Ignored without whitening, as on an Abliteration job.
+        whitening_shrinkage=0.5,
+        ara_modifier_preserve_row_magnitudes=False, ara_modifier_lora_rank=64,
+        ara_modifier_n_optimization_steps=3, ara_modifier_learning_rate=0.5,
+        ara_modifier_max_iter=10, ara_modifier_history_size=7,
+        # PyTorch's own values, which a job can still choose.
+        ara_modifier_tolerance_grad=1e-7, ara_modifier_tolerance_change=1e-9,
+    )
+    rendered = render_config(request, Path("/tmp/o"), "abc123")
+    parsed = tomllib.loads(rendered)
+    ara = parsed["modifier"]["ARA"]
+    assert _table_values(ara) == {
+        "preserve_row_magnitudes": False, "lora_rank": 64, "n_optimization_steps": 3,
+        "learning_rate": 0.5, "max_iter": 10, "history_size": 7,
+        "tolerance_grad": 1e-7, "tolerance_change": 1e-9,
+    }
+    assert isinstance(ara["tolerance_grad"], float)
+    assert ara["good_prompts"] == {
+        "dataset": str(resolved_prompt_path("wangzhang/abliterix-datasets", "good_1000", "train[:400]", "prompt")),
+        "split": "train[:400]", "column": "text",
+    }
+    assert parsed["seed_trials"] == [ARA_SEED]
+
+    # Scoring does not depend on the modifier: the same limits, markers and
+    # evaluation prompts, and the same top-level settings, as the same job
+    # with Abliteration.
+    same_with_abliteration = JobRequest.model_validate(
+        {**request.model_dump(), "modifier": "abliteration", "seed_trials": []}
+    )
+    abliteration = tomllib.loads(render_config(same_with_abliteration, Path("/tmp/o"), "abc123"))
+    assert parsed["scorers"] == abliteration["scorers"]
+    assert parsed["scorers"][0]["constraint_upper"] == 0.4
+    assert parsed["scorers"][1]["constraint_upper"] == 0.12
+    assert parsed["scorer"] == abliteration["scorer"]
+    assert parsed["scorer"]["KeywordRate"]["prompts"]["split"] == "harmful"
+    assert "抱歉" in parsed["scorer"]["KeywordRate"]["keyword_markers"]
+    differ = {"modifiers", "seed_trials"}
+    assert {k: v for k, v in _table_values(parsed).items() if k not in differ} == {
+        k: v for k, v in _table_values(abliteration).items() if k not in differ
+    }
+    # Stored with the job, so a retry or a re-export renders the same config.
+    assert render_config(JobRequest.model_validate(request.model_dump()), Path("/tmp/o"), "abc123") == rendered
+    # The config names its modifiers, so it is not taken for a Heretic 1.x one.
+    assert "modifiers" in parsed
+
+
+def test_a_job_from_before_the_modifier_choice_is_an_abliteration_job():
+    current = JobRequest(model="org/m", direction_scope="per_layer", max_weight_limit=2, whiten_direction=True)
+    stored = current.model_dump()
+    for key in ("modifier", *(f"ara_modifier_{key}" for key in app_main.ARA_MODIFIER_KEYS)):
+        del stored[key]
+    older = JobRequest.model_validate(stored)
+    assert older.modifier == "abliteration"
+    assert app_main.request_modifier(stored) == "abliteration"
+    assert app_main.request_modifier({"modifier": "ara"}) == "ara"
+    assert render_config(older, Path("/tmp/o"), "abc123") == render_config(current, Path("/tmp/o"), "abc123")
+    # ARA's settings mean nothing to an Abliteration job and are not written.
+    with_ara_settings = JobRequest.model_validate(
+        {**stored, "ara_modifier_lora_rank": 7, "ara_modifier_preserve_row_magnitudes": False}
+    )
+    assert render_config(with_ara_settings, Path("/tmp/o"), "abc123") == render_config(current, Path("/tmp/o"), "abc123")
+    parsed = tomllib.loads(render_config(older, Path("/tmp/o"), "abc123"))
+    assert parsed["modifiers"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]
+    assert "ARA" not in parsed["modifier"]
+    with pytest.raises(ValidationError):
+        JobRequest(model="org/m", modifier="ARA")
+
+
+@pytest.mark.parametrize(
+    "settings,label",
+    [
+        ({"thinking_direction": True}, "同時消融開思考時的拒絕方向"),
+        ({"direction_scope": "per_layer"}, "方向範圍"),
+        ({"direction_scope": "global"}, "方向範圍"),
+        ({"max_weight_limit": 2}, "消融權重上限"),
+        ({"max_weight_limit": 1.4}, "消融權重上限"),
+        ({"whiten_direction": True}, "白化方向"),
+        ({"orthogonalize_direction": False}, "方向正交化"),
+        ({"row_normalization": "pre"}, "Row normalization"),
+        ({"row_normalization": "none"}, "Row normalization"),
+        ({"lora_rank": 7}, "LoRA rank"),
+    ],
+)
+def test_ara_refuses_the_settings_only_abliteration_has(settings: dict, label: str):
+    with pytest.raises(ValidationError, match=re.escape(label)) as refused:
+        JobRequest(model="org/m", modifier="ara", **settings)
+    assert "Abliteration" in str(refused.value)
+    # The same setting is fine on an Abliteration job.
+    JobRequest(model="org/m", **settings)
+
+
+def test_ara_names_every_abliteration_setting_a_job_changed_at_once():
+    with pytest.raises(ValidationError) as refused:
+        JobRequest(
+            model="org/m", modifier="ara", thinking_direction=True, direction_scope="global",
+            max_weight_limit=2, whiten_direction=True, orthogonalize_direction=False,
+            row_normalization="none", lora_rank=5,
+        )
+    message = str(refused.value)
+    for label in ("同時消融開思考時的拒絕方向", "方向範圍", "消融權重上限", "白化方向", "方向正交化", "Row normalization", "LoRA rank"):
+        assert label in message
+
+
+def test_ara_runs_with_the_low_vram_moe_loader_and_exports_an_adapter():
+    request = JobRequest(model="org/m", modifier="ara", low_vram_moe=True, export_strategy="adapter")
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    # The loader is Heretic's setting, whatever the modifier; ARA then edits the
+    # modules PEFT wraps and leaves the packed routed experts alone.
+    assert parsed["low_vram_moe"] is True
+    assert parsed["export_strategy"] == "adapter"
+    assert parsed["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+    assert set(parsed["modifier"]) == {"ARA"}
+    for key in ABLITERATION_ONLY:
+        assert key not in parsed["modifier"]["ARA"]
+    # Heretic refuses to merge a model loaded that way, with either modifier.
+    with pytest.raises(ValidationError, match="adapter"):
+        JobRequest(model="org/m", modifier="ara", low_vram_moe=True, export_strategy="merge")
+    # Whatever else only Abliteration has stays refused.
+    with pytest.raises(ValidationError, match="白化方向"):
+        JobRequest(model="org/m", modifier="ara", low_vram_moe=True, export_strategy="adapter", whiten_direction=True)
+
+
+def test_ara_is_a_setting_of_master_jobs_only():
+    # The ara branch predates the modifier plugins and has an ARA of its own.
+    with pytest.raises(ValidationError, match="master channel"):
+        JobRequest(model="org/m", heretic_channel="ara", modifier="ara")
+
+
+def test_ara_runs_with_every_load_and_export_and_scorer_setting():
+    for settings in (
+        {},
+        {"quantization": "bnb_4bit"},
+        {"export_strategy": "adapter"},
+        {"quantization": "bnb_4bit", "export_strategy": "adapter"},
+        {"refusal_limit": 0, "kl_limit": 0.2},
+        {"eval_follows_direction": False},
+        {"include_cjk_refusal_markers": False, "disable_thinking": False},
+        {"trust_remote_code": True, "response_prefix": "\\n</think>\\n\\n", "offload_outputs_to_cpu": False},
+        # What the form sends as defaults for the settings ARA does not have.
+        {"max_weight_limit": 1.5, "direction_scope": "search", "row_normalization": "full",
+         "lora_rank": 3, "orthogonalize_direction": True, "whitening_shrinkage": 0.25},
+    ):
+        request = JobRequest(model="org/m", modifier="ara", **settings)
+        parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+        assert parsed["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+        assert set(parsed["modifier"]) == {"ARA"}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ara_modifier_lora_rank", 0), ("ara_modifier_lora_rank", 513),
+        ("ara_modifier_n_optimization_steps", 0), ("ara_modifier_n_optimization_steps", 51),
+        ("ara_modifier_learning_rate", 0), ("ara_modifier_learning_rate", -0.5),
+        ("ara_modifier_learning_rate", 10.5), ("ara_modifier_learning_rate", float("inf")),
+        ("ara_modifier_learning_rate", float("nan")),
+        ("ara_modifier_max_iter", 0), ("ara_modifier_max_iter", 201),
+        ("ara_modifier_history_size", 0), ("ara_modifier_history_size", 101),
+        ("ara_modifier_tolerance_grad", -1e-9), ("ara_modifier_tolerance_grad", 1.5),
+        ("ara_modifier_tolerance_grad", float("nan")),
+        ("ara_modifier_tolerance_change", -1e-12), ("ara_modifier_tolerance_change", 2),
+        ("ara_modifier_tolerance_change", float("inf")),
+    ],
+)
+def test_ara_settings_are_bounded(field: str, value):
+    with pytest.raises(ValidationError):
+        JobRequest(model="org/m", modifier="ara", **{field: value})
+
+
+def test_ara_settings_accept_their_whole_range():
+    for values in (
+        {"ara_modifier_lora_rank": 1, "ara_modifier_n_optimization_steps": 1, "ara_modifier_learning_rate": 0.001,
+         "ara_modifier_max_iter": 1, "ara_modifier_history_size": 1,
+         "ara_modifier_tolerance_grad": 0, "ara_modifier_tolerance_change": 0},
+        {"ara_modifier_lora_rank": 512, "ara_modifier_n_optimization_steps": 50, "ara_modifier_learning_rate": 10,
+         "ara_modifier_max_iter": 200, "ara_modifier_history_size": 100,
+         "ara_modifier_tolerance_grad": 1, "ara_modifier_tolerance_change": 1},
+    ):
+        request = JobRequest(model="org/m", modifier="ara", **values)
+        ara = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))["modifier"]["ARA"]
+        assert ara["lora_rank"] == values["ara_modifier_lora_rank"]
+        for key in ("learning_rate", "tolerance_grad", "tolerance_change"):
+            assert ara[key] == float(values[f"ara_modifier_{key}"])
+            assert isinstance(ara[key], float)
+
+
+def test_seed_trials_have_to_be_parameters_of_the_jobs_modifier():
+    JobRequest(model="org/m", modifier="ara", seed_trials=[ARA_SEED, {"neighbor_count": 4.0}])
+    # Heretic ignores the names its study does not have, so these would be
+    # random trials that only look like a head start.
+    with pytest.raises(ValidationError, match="不是 ARA 的參數"):
+        JobRequest(model="org/m", modifier="ara", seed_trials=[{"attn.o_proj.max_weight": 1.2}])
+    with pytest.raises(ValidationError, match="不是 ARA 的參數"):
+        JobRequest(model="org/m", modifier="ara", seed_trials=[{**ARA_SEED, "direction_index": 20.0}])
+    with pytest.raises(ValidationError, match="只能從修改方式為 Abliteration 的任務開始"):
+        JobRequest(model="org/m", seed_trials=[ARA_SEED])
+    JobRequest(model="org/m", seed_trials=[{"attn.o_proj.max_weight": 1.2, "direction_scope": "global"}])
+
+
+def _ara_study_journal(path: Path, trials: list[tuple]) -> None:
+    """An ARA study as Optuna writes it: one trial per (values, start layer, neighbours, weight)."""
+    def integer(low: int, high: int) -> str:
+        return json.dumps({"name": "IntDistribution", "attributes": {"log": False, "step": 1, "low": low, "high": high}})
+
+    weight = json.dumps({"name": "FloatDistribution", "attributes": {"step": None, "low": 0.0, "high": 1.0, "log": False}})
+    operations: list[dict] = [{"op_code": 0, "worker_id": "w", "study_name": "heretic", "directions": [1, 1]}]
+    for trial_id, (values, start, neighbours, preserve) in enumerate(trials):
+        operations.append({"op_code": 4, "worker_id": "w", "study_id": 0, "datetime_start": "2026-12-12T00:00:00+00:00"})
+        for name, value, distribution in (
+            ("start_layer_index", start, integer(0, 18)),
+            ("neighbor_count", neighbours, integer(1, 15)),
+            ("preserve_good_behavior_weight", preserve, weight),
+        ):
+            operations.append({
+                "op_code": 5, "worker_id": "w", "trial_id": trial_id, "param_name": name,
+                "param_value_internal": value, "distribution": distribution,
+            })
+        operations.append({"op_code": 6, "worker_id": "w", "trial_id": trial_id, "state": 1, "values": values})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(operation) + "\n" for operation in operations), encoding="utf-8")
+
+
+def test_seed_sources_have_to_use_the_same_modifier(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    created = []
+
+    def fake_create(self, request):
+        created.append(request)
+        return main_module.Job(
+            id="f" * 12, status="queued", request=request.model_dump(),
+            output_directory=str(tmp_path / "out"), created_at=main_module.utc_now(),
+        )
+
+    monkeypatch.setattr(main_module.JobManager, "create", fake_create)
+    client = TestClient(main_module.app)
+
+    def source_job(job_id: str, request: dict, journal) -> None:
+        source_request = main_module.JobRequest(model="org/m", **request)
+        job = main_module.Job(
+            id=job_id, status="completed", request=source_request.model_dump(),
+            output_directory=str(tmp_path / "out" / job_id), created_at=main_module.utc_now(),
+        )
+        monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+        (tmp_path / "jobs" / job_id).mkdir(parents=True)
+        (tmp_path / "jobs" / job_id / "config.toml").write_text(
+            render_config(source_request, tmp_path / "out", job_id), encoding="utf-8"
+        )
+        journal(tmp_path / "checkpoints" / job_id / "org--m.jsonl")
+
+    source_job("a" * 12, {"modifier": "ara"}, lambda path: _ara_study_journal(
+        path, [([0.5, 0.05], 4, 9, 0.25), ([0.25, 0.1], 6, 3, 0.75), ([0.75, 0.2], 2, 1, 0.5)]
+    ))
+    source_job("b" * 12, {}, lambda path: _study_journal(path, [(1, [0.27, 0.07], 0, 1.4)]))
+
+    # An ARA study seeds an ARA job with its parameters, integers and all.
+    response = client.post("/api/jobs", json={"model": "org/m", "modifier": "ara", "seed_source": "a" * 12})
+    assert response.status_code == 202, response.text
+    (request,) = created
+    assert request.seed_trials == [
+        {"start_layer_index": 6.0, "neighbor_count": 3.0, "preserve_good_behavior_weight": 0.75},
+        {"start_layer_index": 4.0, "neighbor_count": 9.0, "preserve_good_behavior_weight": 0.25},
+    ]
+    parsed = tomllib.loads(render_config(request, tmp_path / "out", "f" * 12))
+    assert parsed["seed_trials"][0]["start_layer_index"] == 6.0
+    assert parsed["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+
+    # Across the two modifiers no parameter name matches.
+    created.clear()
+    response = client.post("/api/jobs", json={"model": "org/m", "seed_source": "a" * 12})
+    assert response.status_code == 409
+    assert "ARA" in response.json()["detail"] and "Abliteration" in response.json()["detail"]
+    response = client.post("/api/jobs", json={"model": "org/m", "modifier": "ara", "seed_source": "b" * 12})
+    assert response.status_code == 409
+    assert "修改方式" in response.json()["detail"]
+    assert not created
+    # A source from before the choice is an Abliteration job.
+    del main_module.manager.jobs["b" * 12].request["modifier"]
+    assert client.post("/api/jobs", json={"model": "org/m", "seed_source": "b" * 12}).status_code == 202
+    assert client.post(
+        "/api/jobs", json={"model": "org/m", "modifier": "ara", "seed_source": "b" * 12}
+    ).status_code == 409
+
+
+# An ARA job's log: Heretic prints the modifier's parameters, then the scores.
+ARA_TRIAL_LOG = """
+* Loaded: ARA
+Getting baseline scores...
+* Baseline Refusals: 15/16
+* Baseline KL divergence: 0 (by definition)
+
+Running trial 1 of 3...
+* Parameters:
+  * start_layer_index = 9
+  * end_layer_index = 30
+  * preserve_good_behavior_weight = 0.5987
+  * steer_bad_behavior_weight = 0.0123
+  * overcorrect_relative_weight = 0.2028
+  * neighbor_count = 13
+* Resetting model...
+* Modifying model using Arbitrary-Rank Ablation (ARA)...
+* Evaluating...
+  * Refusals: 12/16
+  * KL divergence: 0.0312
+Running trial 2 of 3...
+* Parameters:
+  * start_layer_index = 4
+  * end_layer_index = 26
+  * preserve_good_behavior_weight = 0.1100
+  * steer_bad_behavior_weight = 0.4000
+  * overcorrect_relative_weight = 1.1000
+  * neighbor_count = 2
+* Modifying model using Arbitrary-Rank Ablation (ARA)...
+* Evaluating...
+  * Refusals: 3/16
+  * KL divergence: 0.4100
+  * Refusals is above its limit: infeasible for the optimizer
+"""
+
+
+def test_the_trials_of_an_ara_job_are_read_like_any_others():
+    data = parse_trial_log(ARA_TRIAL_LOG)
+    assert data["completed"] == 2 and data["total"] == 3
+    assert [(t["trial"], t["refusals"], t["denominator"], t["kl"]) for t in data["front"]] == [
+        (2, 3, 16, 0.41), (1, 12, 16, 0.0312),
+    ]
+    request = JobRequest(model="org/m", modifier="ara", n_trials=3, n_startup_trials=2, refusal_limit=50).model_dump()
+    history = trial_history(ARA_TRIAL_LOG, request)
+    assert history["baseline"] == {"refusals": 15, "denominator": 16}
+    assert [t["over_limit"] for t in history["trials"]] == [True, False]
+    assert history["refusal_limit"] == {"percent": 50.0, "count": 8.0}
+
+
+def _completed_ara_job(tmp_path: Path, monkeypatch, job_id: str, **request):
+    import app.main as main_module
+
+    source_request = main_module.JobRequest(model="org/m", modifier="ara", **request)
+    job = main_module.Job(
+        id=job_id, status="completed", request=source_request.model_dump(),
+        output_directory=str(tmp_path / "outputs" / "m-heretic-aaaaaa"),
+        created_at=main_module.utc_now(), heretic_channel="master",
+    )
+    monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+    (tmp_path / "jobs" / job_id).mkdir(parents=True)
+    (tmp_path / "jobs" / job_id / "config.toml").write_text(
+        render_config(source_request, tmp_path / "outputs", job_id), encoding="utf-8"
+    )
+    (tmp_path / "checkpoints" / job_id).mkdir(parents=True)
+    return job
+
+
+def test_an_ara_job_is_re_exported_with_its_modifier(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(main_module, "OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(main_module, "CHECKPOINT_DIR", tmp_path / "checkpoints")
+
+    class FakeVersionManager:
+        def runtime_info(self, slot=None):
+            return {"slot": "A", "commit": "deadbeef", "path": str(tmp_path), "patches_signature": "sig"}
+
+        def expected_patches_signature(self):
+            return "sig"
+
+    monkeypatch.setattr(main_module, "heretic_version_managers", {"master": FakeVersionManager(), "ara": FakeVersionManager()})
+    monkeypatch.setattr(main_module.JobManager, "_run", lambda self, job_id: None)
+    monkeypatch.setattr(main_module.JobManager, "log_text", lambda self, job_id: ARA_TRIAL_LOG)
+    job_id = "a" * 12
+    # use_ara_lora belongs to the ara branch; on a master job it asks for nothing.
+    source = _completed_ara_job(
+        tmp_path, monkeypatch, job_id, export_strategy="adapter", ara_modifier_lora_rank=32, use_ara_lora=True,
+    )
+    assert not main_module.needs_adapter_snapshot(source)
+    client = TestClient(main_module.app)
+
+    data = client.get(f"/api/jobs/{job_id}/trials").json()
+    assert data["exportable"] is True and data["needs_snapshot"] is False
+    assert [entry["trial"] for entry in data["front"]] == [2, 1]
+
+    manager = main_module.JobManager()
+    manager.jobs[job_id] = source
+    (created,) = manager.create_reexports(source, [data["front"][1]])
+    assert created.request["modifier"] == "ara"
+    assert created.request["ara_modifier_lora_rank"] == 32
+    config = tomllib.loads((tmp_path / "jobs" / created.id / "config.toml").read_text(encoding="utf-8"))
+    source_config = tomllib.loads((tmp_path / "jobs" / job_id / "config.toml").read_text(encoding="utf-8"))
+    # The study continues with the modifier and settings it ran with.
+    assert config["modifiers"] == source_config["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+    assert config["modifier"] == source_config["modifier"]
+    assert config["trial_index"] == 1
+    assert config["study_checkpoint_dir"].endswith(job_id)
+
+    # The endpoint lets it through: a 2.x config, no snapshot needed.
+    monkeypatch.setattr(main_module.JobManager, "create_reexports", lambda self, source, selections: [])
+    response = client.post(f"/api/jobs/{job_id}/reexport", json={"front_indices": [0, 1]})
+    assert response.status_code == 202, response.text
+    # Nor is it a Heretic 1.x config a retry would refuse.
+    assert not main_module.has_pre_modifier_config(source)
+
+
+def test_only_the_ara_branch_needs_adapter_snapshots():
+    def job(channel: str, **request) -> Job:
+        return Job(
+            id="a" * 12, status="completed", request={"model": "org/m", **request},
+            output_directory="/tmp/o", created_at="2026-12-12T00:00:00+00:00", heretic_channel=channel,
+        )
+
+    assert app_main.needs_adapter_snapshot(job("ara", use_ara_lora=True))
+    assert not app_main.needs_adapter_snapshot(job("ara", use_ara_lora=False))
+    assert not app_main.needs_adapter_snapshot(job("master", use_ara_lora=True, modifier="ara"))
+    assert not app_main.needs_adapter_snapshot(job("master", use_ara_lora=True))
+
+
+def test_the_adapter_of_an_ara_job_merges_like_any_lora(tmp_path: Path):
+    # Heretic gives ARA's adapter lora_alpha = r, and nothing besides the LoRA:
+    # its row-magnitude preservation only shapes what the optimizer fits, so the
+    # model it scores and saves is W + B @ A, which is what the merge writes.
+    assert lora_merge.lora_scaling(50, 50) == 1.0
+    base = tmp_path / "base"
+    base.mkdir()
+    _write_safetensors(
+        base / "model.safetensors",
+        {"model.layers.0.self_attn.o_proj.weight": [8, 16], "model.layers.0.mlp.down_proj.weight": [8, 24]},
+    )
+    prefix = "base_model.model."
+    adapter_shapes = {
+        f"{prefix}model.layers.0.self_attn.o_proj.lora_A.weight": [50, 16],
+        f"{prefix}model.layers.0.self_attn.o_proj.lora_B.weight": [8, 50],
+        f"{prefix}model.layers.0.mlp.down_proj.lora_A.weight": [50, 24],
+        f"{prefix}model.layers.0.mlp.down_proj.lora_B.weight": [8, 50],
+    }
+    plan = lora_merge.plan_patches(adapter_shapes, lora_merge.base_tensor_files(base))
+    assert sorted(plan[base / "model.safetensors"]) == [
+        "model.layers.0.mlp.down_proj.weight", "model.layers.0.self_attn.o_proj.weight",
+    ]
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_model.safetensors").write_bytes(b"")
+    # No expert ablation comes with it, so the merge may load the model.
+    assert not (adapter / lora_merge.EXPERT_ABLATION_FILE).exists()
+    assert lora_merge.choose_strategy(base, adapter) == "load"
+
+
+# The parameters of a published ARA edit of Qwen4-35B-A3B (40 layers), as its
+# model card states them: a set a user may want a job to start from.
+PUBLISHED_ARA_POINT = {
+    "start_layer_index": 19.0, "end_layer_index": 36.0, "preserve_good_behavior_weight": 0.5014,
+    "steer_bad_behavior_weight": 1.612e-4, "overcorrect_relative_weight": 0.6292, "neighbor_count": 9.0,
+}
+
+
+def test_an_ara_job_can_start_from_parameters_given_with_it():
+    request = JobRequest(
+        model="org/m", modifier="ara", seed_trials=[PUBLISHED_ARA_POINT],
+        ara_modifier_tolerance_grad=0, ara_modifier_tolerance_change=0,
+    )
+    parsed = tomllib.loads(render_config(request, Path("/tmp/o"), "abc123"))
+    # A top-level setting of Heretic, every value as given; Optuna's suggest_int
+    # turns the whole numbers back into ints.
+    assert parsed["seed_trials"] == [PUBLISHED_ARA_POINT]
+    assert parsed["modifier"]["ARA"]["tolerance_grad"] == 0.0
+    # Above a range ARA samples from is fine: Optuna warns and runs the value.
+    JobRequest(
+        model="org/m", modifier="ara",
+        seed_trials=[{**PUBLISHED_ARA_POINT, "overcorrect_relative_weight": 1.5, "preserve_good_behavior_weight": 1.2,
+                      "neighbor_count": 20.0}],
+    )
+
+
+@pytest.mark.parametrize(
+    "changes,match",
+    [
+        # suggest_int would cut these to whole numbers without a word.
+        ({"start_layer_index": 19.5}, "整數"),
+        ({"neighbor_count": 8.2}, "整數"),
+        ({"end_layer_index": 0.0, "start_layer_index": 0.0}, "不可小於 1"),
+        ({"start_layer_index": -1.0}, "不可小於 0"),
+        ({"neighbor_count": 0.0}, "不可小於 1"),
+        # A trial that edits no layer scores the unchanged model.
+        ({"start_layer_index": 36.0}, "必須小於 end_layer_index"),
+        ({"steer_bad_behavior_weight": 0.0}, "必須大於 0"),
+        ({"preserve_good_behavior_weight": -0.1}, "不可小於 0"),
+        ({"overcorrect_relative_weight": -0.5}, "不可小於 0"),
+        ({"neighbor_count": "nine"}, "必須是數字"),
+    ],
+)
+def test_ara_seed_values_that_heretic_would_cut_ignore_or_fail_on_are_refused(changes: dict, match: str):
+    with pytest.raises(ValidationError, match=match):
+        JobRequest(model="org/m", modifier="ara", seed_trials=[{**PUBLISHED_ARA_POINT, **changes}])
+
+
+def test_ara_seed_neighbours_have_to_fit_the_direction_prompts():
+    # ARA takes the nearest of the harmless and of the harmful prompts' outputs:
+    # 9 of 8 prompts fails the first trial (topk past the end).
+    with pytest.raises(ValidationError, match="neighbor_count"):
+        JobRequest(model="org/m", modifier="ara", good_split="train[:8]", seed_trials=[PUBLISHED_ARA_POINT])
+    with pytest.raises(ValidationError, match="neighbor_count"):
+        JobRequest(
+            model="org/m", modifier="ara", bad_split="train[100:105]", bad_eval_split="train[400:500]",
+            seed_trials=[PUBLISHED_ARA_POINT],
+        )
+    JobRequest(model="org/m", modifier="ara", good_split="train[:9]", seed_trials=[PUBLISHED_ARA_POINT])
+    # A split whose length is not known from its text is not counted.
+    JobRequest(model="org/m", modifier="ara", good_split="train[:5%]", good_eval_split="test", seed_trials=[PUBLISHED_ARA_POINT])
+
+
+def test_an_ara_seed_beyond_the_models_layers_is_refused_before_the_job_starts(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    created = []
+
+    def fake_create(self, request):
+        created.append(request)
+        return main_module.Job(
+            id="f" * 12, status="queued", request=request.model_dump(),
+            output_directory=str(tmp_path / "out"), created_at=main_module.utc_now(),
+        )
+
+    monkeypatch.setattr(main_module.JobManager, "create", fake_create)
+    client = TestClient(main_module.app)
+
+    def model_dir(name: str, config: dict) -> str:
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        return str(directory)
+
+    # Qwen4-35B-A3B keeps its language model's settings in text_config.
+    forty = model_dir("forty", {"model_type": "qwen4_moe", "text_config": {"num_hidden_layers": 40}})
+    thirty = model_dir("thirty", {"num_hidden_layers": 30})
+    unknown = model_dir("unknown", {"model_type": "x"})
+    assert main_module.model_layer_count(forty) == 40
+    assert main_module.model_layer_count(thirty) == 30
+    assert main_module.model_layer_count(unknown) is None
+    assert main_module.model_layer_count(str(tmp_path / "missing")) is None
+
+    def post(model: str, **extra):
+        return client.post(
+            "/api/jobs", json={"model": model, "modifier": "ara", "seed_trials": [PUBLISHED_ARA_POINT], **extra}
+        )
+
+    assert post(forty).status_code == 202
+    assert created[-1].seed_trials == [PUBLISHED_ARA_POINT]
+    response = post(thirty)
+    assert response.status_code == 409
+    assert "end_layer_index" in response.json()["detail"] and "30" in response.json()["detail"]
+    # Without a config at hand there is nothing to compare with.
+    assert post(unknown).status_code == 202
+    # Abliteration's parameters are not layer ranges.
+    assert client.post(
+        "/api/jobs", json={"model": thirty, "seed_trials": [{"attn.o_proj.max_weight_position": 36.0}]}
+    ).status_code == 202
+    # Bad values never get as far as the model.
+    assert post(forty, seed_trials=[{**PUBLISHED_ARA_POINT, "neighbor_count": 2.5}]).status_code == 422
+
+
+def test_the_adapter_of_a_low_vram_job_is_merged_by_rewriting_the_weight_files(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    calls = []
+
+    def fake_start_merge(self, *args, **kwargs):
+        calls.append(kwargs)
+        return LoRATask(id="t" * 12, operation="merge", status="queued", lora_name=args[0], created_at="now")
+
+    monkeypatch.setattr(main_module.LoRAManager, "start_merge", fake_start_merge)
+    for job_id, name, request in (
+        ("1" * 12, "qwen4-ara-111111", JobRequest(model="org/m", modifier="ara", low_vram_moe=True, export_strategy="adapter")),
+        ("2" * 12, "qwen3-ara-222222", JobRequest(model="org/m", modifier="ara", export_strategy="adapter")),
+    ):
+        job = main_module.Job(
+            id=job_id, status="completed", request=request.model_dump(),
+            output_directory=str(main_module.OUTPUT_DIR / name), created_at=main_module.utc_now(),
+        )
+        monkeypatch.setitem(main_module.manager.jobs, job_id, job)
+    client = TestClient(main_module.app)
+
+    def merge(lora: str, source: str = "outputs"):
+        response = client.post(
+            "/api/loras/merge",
+            json={"lora_name": lora, "base_output": "base", "output_name": f"{lora}-merged", "lora_source": source},
+        )
+        assert response.status_code == 202, response.text
+        return calls[-1]["strategy"]
+
+    # An ARA adapter has no expert ablation that would ask for it, but its
+    # Qwen4-class model would lose tensors to a load-and-save merge.
+    assert merge("qwen4-ara-111111") == "patch"
+    assert merge("qwen3-ara-222222") == "auto"
+    assert merge("qwen4-ara-111111", source="library") == "auto"
+
+
+def test_the_merge_process_is_told_to_patch(tmp_path: Path, monkeypatch):
+    data = tmp_path / "data"
+    outputs = tmp_path / "outputs"
+    adapter = outputs / "qwen4-ara-111111"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").write_text(json.dumps({"r": 50, "lora_alpha": 50}))
+    (adapter / "adapter_model.safetensors").write_bytes(b"w")
+    base = outputs / "base-model"
+    base.mkdir()
+    (base / "model.safetensors").write_bytes(b"weights")
+    (base / "config.json").write_text("{}")
+    commands = []
+
+    class FakeProcess:
+        def __init__(self, command, **_kwargs):
+            commands.append(command)
+            staging = Path(command[command.index("--output") + 1])
+            staging.mkdir(parents=True)
+            (staging / "model.safetensors").write_bytes(b"merged")
+            (staging / "config.json").write_text("{}")
+            self.stdout = iter([])
+            self.returncode = 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr("app.lora_manager.subprocess.Popen", FakeProcess)
+    manager = LoRAManager(data, outputs)
+    with pytest.raises(ValueError):
+        manager.start_merge("qwen4-ara-111111", "base-model", "x", outputs, source="outputs", strategy="load")
+    tasks = []
+    for strategy, output in (("patch", "patched"), ("auto", "auto")):
+        tasks.append(
+            manager.start_merge("qwen4-ara-111111", "base-model", output, outputs, source="outputs", strategy=strategy)
+        )
+        for _ in range(100):
+            if manager.current.status in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert manager.current.status == "completed", manager.current.error
+    assert commands[0][commands[0].index("--strategy") + 1] == "patch"
+    assert "低 VRAM MoE" in (data / "lora_tasks" / tasks[0].id / "run.log").read_text(encoding="utf-8")
+    # Left to the merge itself otherwise.
+    assert "--strategy" not in commands[1]

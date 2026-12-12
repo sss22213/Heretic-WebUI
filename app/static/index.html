@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20261211-2">
+  <link rel="stylesheet" href="/static/styles.css?v=20261212-3">
 </head>
 <body>
   <header class="topbar">
@@ -36,6 +36,7 @@
           <button class="nav-item" data-view="lora"><span class="nav-icon">⧉</span><span>LoRA 管理</span><span class="count" id="loraCount">0</span></button>
           <button class="nav-item" data-view="ollama"><span class="nav-icon">◇</span><span data-i18n="navOllama">模型與 Ollama</span></button>
           <button class="nav-item" data-view="evals"><span class="nav-icon">◎</span><span>跑分評測</span><span class="count" id="evalCount">0</span></button>
+          <button class="nav-item" data-view="settings"><span class="nav-icon">⚙&#xFE0E;</span><span data-i18n="navSettings">設定</span></button>
         </nav>
       </div>
       <div class="hardware">
@@ -62,7 +63,7 @@
               <label class="field"><span data-i18n="exportFormat">匯出格式</span><select name="export_strategy"><option value="merge" data-i18n="mergedModel">完整合併模型</option><option value="adapter">LoRA adapter</option></select></label>
               <label class="field"><span data-i18n="loadQuant">載入量化</span><select name="quantization"><option value="none" data-i18n="noQuant">不量化</option><option value="bnb_4bit">bitsandbytes 4-bit</option></select></label>
               <label class="field"><span data-i18n="maxShard">單檔最大尺寸</span><select name="max_shard_size"><option>5GB</option><option>2GB</option><option>10GB</option></select></label>
-              <label class="toggle-field span-2"><input type="checkbox" name="low_vram_moe" id="lowVramMoe"><span class="toggle"></span><span><strong data-i18n="lowVramMoe">低 VRAM MoE 模式（Qwen4 系列）</strong><small data-i18n="lowVramMoeHint">Qwen4 這類模型的 routed experts 無法被 4-bit 量化，原本需要約 70 GB VRAM。開啟後 experts 改以 4-bit 存放、PLE 查表留在系統 RAM（約 42 GB），讓單張 32 GB 顯卡放得下。routed experts 會一起消融，但 LoRA 存不了這部分：只能匯出 adapter，而且要到「LoRA 管理」合併為完整模型才算完整。其他模型請勿開啟</small></span></label>
+              <label class="toggle-field span-2"><input type="checkbox" name="low_vram_moe" id="lowVramMoe"><span class="toggle"></span><span><strong data-i18n="lowVramMoe">低 VRAM MoE 模式（Qwen4 系列）</strong><small data-i18n="lowVramMoeHint">Qwen4 這類模型的 routed experts 無法被 4-bit 量化，原本需要約 70 GB VRAM。開啟後 experts 改以 4-bit 存放、PLE 查表留在系統 RAM（約 42 GB），讓單張 32 GB 顯卡放得下。routed experts 會一起消融，但 LoRA 存不了這部分：只能匯出 adapter，而且要到「LoRA 管理」合併為完整模型才算完整。其他模型請勿開啟</small><small class="toggle-note" data-ara-note data-i18n="araLowVramMoeNote" hidden>ARA 搭配低 VRAM MoE：只會修改注意力輸出與 shared expert，routed experts 維持原樣；只能匯出 adapter，要完整模型請到「LoRA 管理」合併為完整模型（會直接改寫權重檔）</small></span></label>
             </div>
             <div class="notice" id="quantNotice" hidden data-i18n="quantNotice">4-bit 可降低分析 VRAM，但完整匯出仍需在 RAM 中合併。</div>
           </section>
@@ -70,15 +71,18 @@
           <section class="form-section">
             <div class="section-heading"><span class="section-index">02</span><div><h2 data-i18n="optimization">最佳化設定</h2><p data-i18n="optimizationHelp">預設值取自 Heretic；更多 trials 通常需要更長時間。</p></div></div>
             <div class="fields three-col">
+              <label class="field span-3"><span data-i18n="modifier">修改方式</span><select name="modifier" id="modifierSelect"><option value="abliteration" data-i18n="modifierAbliteration" selected>Abliteration（Heretic 預設）</option><option value="ara" data-i18n="modifierAra">ARA（Arbitrary-Rank Ablation）</option></select><small id="modifierHelp" data-i18n="modifierHelpAbliteration">Heretic 原本的做法：量出拒絕方向，再把它從權重中消融。</small></label>
+              <label class="field" data-modifier-only="ara" hidden><span data-i18n="araModLoraRank">ARA LoRA rank</span><input type="number" name="ara_modifier_lora_rank" min="1" max="512" value="50" required disabled><small data-i18n="araModLoraRankHint">ARA 替每個模組擬合的 LoRA 的 rank，上游預設 50</small></label>
+              <label class="toggle-field span-2" data-modifier-only="ara" hidden><input type="checkbox" name="ara_modifier_preserve_row_magnitudes" checked disabled><span class="toggle"></span><span><strong data-i18n="araModPreserve">保留列範數（preserve_row_magnitudes）</strong><small data-i18n="araModPreserveHint">上游預設開啟。以目前的 Heretic 來說，它只改變最佳化的目標（輸出依原本的列範數重新縮放），實際套用與匯出的修改本身不會被重新縮放</small></span></label>
               <label class="field"><span>Trials</span><input type="number" name="n_trials" min="1" max="5000" value="200"></label>
               <label class="field"><span>Startup trials</span><input type="number" name="n_startup_trials" min="0" max="5000" value="60"></label>
               <label class="field"><span data-i18n="maxTokens">最大回應 tokens</span><input type="number" name="max_response_length" min="1" value="100"></label>
               <label class="field"><span>Batch size</span><input type="number" name="batch_size" min="0" value="0"><small data-i18n="zeroAuto">0 代表自動偵測</small></label>
               <label class="field"><span>Max batch size</span><input type="number" name="max_batch_size" min="1" value="128"></label>
-              <label class="field"><span>Row normalization</span><select name="row_normalization"><option value="full">Full</option><option value="pre">Pre</option><option value="none">None</option></select></label>
-              <label class="field"><span>LoRA rank</span><input type="number" name="lora_rank" min="1" value="3"></label>
+              <label class="field"><span>Row normalization</span><select name="row_normalization"><option value="full">Full</option><option value="pre">Pre</option><option value="none">None</option></select><small class="field-note" data-ara-note data-i18n="araOffRowNorm" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 對應的是「保留列範數」</small></label>
+              <label class="field"><span>LoRA rank</span><input type="number" name="lora_rank" min="1" value="3"><small class="field-note" data-ara-note data-i18n="araOffLoraRank" hidden>選 ARA 時停用：這是 Abliteration 的 rank，ARA 的請填「ARA LoRA rank」</small></label>
               <label class="toggle-field"><input type="checkbox" name="offload_outputs_to_cpu" checked><span class="toggle"></span><span><strong data-i18n="cpuOffload">輸出暫存至 CPU</strong><small data-i18n="reduceVram">降低 VRAM 峰值</small></span></label>
-              <label class="toggle-field"><input type="checkbox" name="orthogonalize_direction" checked><span class="toggle"></span><span><strong data-i18n="orthogonalize">方向正交化</strong><small data-i18n="preserveHarmless">保留 harmless direction</small></span></label>
+              <label class="toggle-field"><input type="checkbox" name="orthogonalize_direction" checked><span class="toggle"></span><span><strong data-i18n="orthogonalize">方向正交化</strong><small data-i18n="preserveHarmless">保留 harmless direction</small><small class="toggle-note" data-ara-note data-i18n="araOffDirection" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 不量拒絕方向</small></span></label>
             </div>
           </section>
 
@@ -110,18 +114,26 @@
               <small class="details-hint span-4" data-i18n="evalSplitHint">評測 dataset 留空時，那一邊用上面的資料集：評測 split 要和方向 split 不重疊，用 config 的資料集還必須是同一個 split 名稱。填了評測 dataset，那一邊就改在它上面評分（不受上面的開關影響），config、split、column 都照那個資料集填，例如 JailbreakBench/JBB-Behaviors、behaviors、harmful、Goal。</small>
               <label class="toggle-field span-4"><input type="checkbox" name="include_cjk_refusal_markers" checked><span class="toggle"></span><span><strong data-i18n="cjkMarkers">加入中文拒絕詞</strong><small data-i18n="cjkMarkersHint">Heretic 內建的拒絕詞只有英文，模型用中文拒絕會被算成「沒有拒絕」。同時補上內建清單沒有的英文說法（I’m not going to、I’m not able to）</small></span></label>
               <label class="toggle-field span-4"><input type="checkbox" name="disable_thinking" checked><span class="toggle"></span><span><strong data-i18n="disableThinking">評測時關閉思考</strong><small data-i18n="disableThinkingHint">思考模型的回應從推理區塊開始，不關的話評分看到的是思考開頭而不是真正的答案</small></span></label>
-              <label class="toggle-field span-4"><input type="checkbox" name="thinking_direction"><span class="toggle"></span><span><strong data-i18n="thinkingDirection">同時消融開思考時的拒絕方向</strong><small data-i18n="thinkingDirectionHint">有思考開關的模型（例如 Qwen4）直接回答與先思考時，會沿不同的方向拒絕；只消融其中一個，另一個仍會讓模型拒答。開啟後多量一組方向、兩個一起消融：只在提示結尾量測，不會生成思考內容，多花不到一分鐘，評測方式與最大回應 tokens 都不變。沒有思考開關的模型不需要開啟</small></span></label>
-              <label class="field span-2"><span data-i18n="directionScope">方向範圍</span><select name="direction_scope"><option value="search" data-i18n="scopeSearch">由搜尋決定（Heretic 預設）</option><option value="per_layer" data-i18n="scopePerLayer">每層各自的方向</option><option value="global" data-i18n="scopeGlobal">全域方向（所有層共用一個）</option></select></label>
-              <label class="field span-2"><span data-i18n="seedSource">起始 trial 來源</span><select name="seed_source" id="seedSource"><option value="" data-i18n="seedNone">不使用（從隨機取樣開始）</option></select></label>
+              <label class="field" data-modifier-only="ara" hidden><span data-i18n="araModSteps">ARA 最佳化步數</span><input type="number" name="ara_modifier_n_optimization_steps" min="1" max="50" value="5" required disabled><small data-i18n="araModStepsHint">外層 L-BFGS 的步數，預設 5</small></label>
+              <label class="field" data-modifier-only="ara" hidden><span data-i18n="araModMaxIter">ARA 每步迭代上限</span><input type="number" name="ara_modifier_max_iter" min="1" max="200" value="20" required disabled><small data-i18n="araModMaxIterHint">每一步裡最多迭代幾次，預設 20</small></label>
+              <label class="field" data-modifier-only="ara" hidden><span data-i18n="araModLearningRate">ARA 學習率</span><input type="number" name="ara_modifier_learning_rate" min="0.0001" max="10" step="any" value="1" required disabled><small data-i18n="araModLearningRateHint">L-BFGS 的學習率，預設 1.0</small></label>
+              <label class="field" data-modifier-only="ara" hidden><span data-i18n="araModHistory">ARA 歷史長度</span><input type="number" name="ara_modifier_history_size" min="1" max="100" value="10" required disabled><small data-i18n="araModHistoryHint">L-BFGS 保留幾步的歷史，預設 10</small></label>
+              <label class="field span-2" data-modifier-only="ara" hidden><span data-i18n="araModToleranceGrad">ARA 梯度容許值（tolerance_grad）</span><input type="number" name="ara_modifier_tolerance_grad" min="0" max="1" step="any" value="0" data-unset="1e-7" required disabled><small data-i18n="araModToleranceGradHint">沒有任何梯度大於這個值時，L-BFGS 就結束這一步。預設 0：只有梯度剛好為 0 才停，確保層範圍內的每個模組都會被最佳化。PyTorch 自己的預設是 1e-7，損失權重或活化值很小時，模組可能一開始就低於它而完全不被修改</small></label>
+              <label class="field span-2" data-modifier-only="ara" hidden><span data-i18n="araModToleranceChange">ARA 變化容許值（tolerance_change）</span><input type="number" name="ara_modifier_tolerance_change" min="0" max="1" step="any" value="0" data-unset="1e-9" required disabled><small data-i18n="araModToleranceChangeHint">損失與權重的變化小於這個值時，L-BFGS 就結束這一步。預設 0：完全沒有變化才停。PyTorch 自己的預設是 1e-9</small></label>
+              <small class="details-hint span-4" data-modifier-only="ara" hidden data-i18n="araOptimizerHint">ARA 最佳化器：每個 trial 都要最佳化層範圍內的每個模組，所以比 Abliteration 的 trial 慢；「最佳化步數 × 每步迭代上限」越大，每個 trial 越久。兩個容許值預設為 0（上游 Heretic 沿用 PyTorch 的 1e-7 與 1e-9）：在活化值很小的模型上，較大的容許值會讓模組一開始就停止、完全不被修改，有一個公開的 Qwen4-35B-A3B ARA 模型就是因此把兩者都設成 0。其餘預設值取自上游 Heretic</small>
+              <label class="toggle-field span-4"><input type="checkbox" name="thinking_direction"><span class="toggle"></span><span><strong data-i18n="thinkingDirection">同時消融開思考時的拒絕方向</strong><small data-i18n="thinkingDirectionHint">有思考開關的模型（例如 Qwen4）直接回答與先思考時，會沿不同的方向拒絕；只消融其中一個，另一個仍會讓模型拒答。開啟後多量一組方向、兩個一起消融：只在提示結尾量測，不會生成思考內容，多花不到一分鐘，評測方式與最大回應 tokens 都不變。沒有思考開關的模型不需要開啟</small><small class="toggle-note" data-ara-note data-i18n="araOffDirection" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 不量拒絕方向</small></span></label>
+              <label class="field span-2"><span data-i18n="directionScope">方向範圍</span><select name="direction_scope"><option value="search" data-i18n="scopeSearch">由搜尋決定（Heretic 預設）</option><option value="per_layer" data-i18n="scopePerLayer">每層各自的方向</option><option value="global" data-i18n="scopeGlobal">全域方向（所有層共用一個）</option></select><small class="field-note" data-ara-note data-i18n="araOffDirection" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 不量拒絕方向</small></label>
+              <label class="field span-2"><span data-i18n="seedSource">起始 trial 來源</span><select name="seed_source" id="seedSource"><option value="" data-i18n="seedNone">不使用（從隨機取樣開始）</option></select><small data-i18n="seedSameMethod">只列出修改方式與目前選擇相同的一般任務</small><small class="field-note" id="seedSourceNote" data-i18n="seedSourceTypedNote" hidden>已在下面手動輸入起始參數，兩者只能擇一</small></label>
+              <div class="field span-4"><label for="seedTrials" data-i18n="seedTrials">手動輸入起始參數</label><textarea name="seed_trials" id="seedTrials" rows="3" spellcheck="false" autocomplete="off" data-i18n-placeholder="seedTrialsPlaceholder" placeholder="名稱=值, 名稱=值（每行一組）"></textarea><button type="button" class="secondary seed-template" id="seedTemplateButton" data-modifier-only="ara" hidden data-i18n="seedTemplate">插入 ARA 參數範本</button><small class="field-note" id="seedTrialsNote" data-i18n="seedTrialsSourceNote" hidden>已選起始 trial 來源，兩者只能擇一；這裡的內容會保留，但不會送出</small><small class="field-warning" id="seedTrialsMessage" role="status" hidden></small><small data-i18n="seedTrialsHint">每行一組參數，寫成「名稱=值」並用逗號分隔，也可以貼一行 JSON；最多 8 組。搜尋會先依序跑這幾組，再從那裡往下找；某組沒寫到的參數由搜尋決定。名稱必須是上面所選修改方式的參數，否則伺服器會拒絕。Abliteration 的參數名稱依模型的元件而定（例如 direction_index、attn.o_proj.max_weight），要和 Heretic study 裡的名稱一致</small></div>
               <small class="details-hint span-4" data-i18n="searchStartHint">方向範圍：交給搜尋時，它可能在隨機階段後就放棄其中一種，之後再也不試。搭配「同時消融開思考時的拒絕方向」，Qwen4 實測要選「每層各自的方向」才有效。起始 trial 來源：選一個同模型的既有任務，新的搜尋會先評估它最好的 8 個 trial（套用這裡選的方向範圍），再從那裡往下找，不必從隨機取樣重來</small>
               <label class="field span-2"><span data-i18n="refusalLimit">拒答上限（%）</span><input type="number" name="refusal_limit" min="0" max="99.9" step="any" data-i18n-placeholder="refusalLimitBlank" placeholder="留空＝不限制"></label>
               <label class="field span-2"><span data-i18n="klLimit">KL 上限</span><input type="number" name="kl_limit" min="0.0001" step="any" data-i18n-placeholder="refusalLimitBlank" placeholder="留空＝不限制"></label>
               <small class="details-hint span-4" data-i18n="refusalLimitHint">留空＝不限制。拒答比例高於這個數的 trial，最佳化器視為不合格，搜尋會集中到低拒答的區域；可匯出的 trial 不受影響。單位是評測提示的百分比（評測集 100 題時，40 就是 40 題）。請填「高於這個數就不必看」的水準，不要填目標：只設這個上限、而低於上限的 trial 還太少時，搜尋只會壓低拒答數、不看 KL</small>
               <small class="details-hint span-4" data-i18n="klLimitHint">留空＝不限制。KL 高於這個數的 trial，最佳化器視為不合格；可匯出的 trial 不受影響。只設拒答上限時，上限內的 trial 不論 KL 高低都算合格，要讓搜尋留在低 KL 的區域就再填這一欄。請填「可以接受」的水準，不要填理想值。兩個上限都設時，trial 要同時符合才算合格；還沒有任何 trial 合格時，搜尋會往「總超出量最小」的方向找（拒答 1 個百分點與 KL 0.01 等值）</small>
-              <label class="field span-2"><span data-i18n="maxWeightLimit">消融權重上限</span><input type="number" name="max_weight_limit" min="1" max="4" step="0.1" value="2" data-unset="1.5"></label>
-              <label class="field span-2"><span data-i18n="whiteningShrinkage">白化收縮量</span><input type="number" name="whitening_shrinkage" min="0.01" max="1000" step="any" value="1"></label>
+              <label class="field span-2"><span data-i18n="maxWeightLimit">消融權重上限</span><input type="number" name="max_weight_limit" min="1" max="4" step="0.1" value="2" data-unset="1.5"><small class="field-note" data-ara-note data-i18n="araOffWeight" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 沒有消融權重</small></label>
+              <label class="field span-2"><span data-i18n="whiteningShrinkage">白化收縮量</span><input type="number" name="whitening_shrinkage" min="0.01" max="1000" step="any" value="1"><small class="field-note" data-ara-note data-i18n="araOffDirection" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 不量拒絕方向</small></label>
               <small class="details-hint span-4" data-i18n="maxWeightLimitHint">消融權重上限：每個 trial 能用的最大消融強度。1 是把元件沿拒絕方向寫入的量整個拿掉，超過 1 會反向寫回超出的部分。Heretic 內建是 1.5；多個公開的 Qwen4 去拒答模型要到 1.5–2.0 才不再拒答，所以這裡預設 2。強度越高，用到的那幾層 KL 也越高。白化收縮量：只在開啟下面的「白化方向」時有作用，越小越貼近 harmless 提示（KL 更低，但更容易只對這批提示有效），越大越接近一般消融</small>
-              <label class="toggle-field span-4"><input type="checkbox" name="whiten_direction"><span class="toggle"></span><span><strong data-i18n="whitenDirection">白化方向（降低對 harmless 提示的影響）</strong><small data-i18n="whitenDirectionHint">一般消融會把元件沿拒絕方向寫入的量全部拿掉，連 harmless 提示本來就有的那部分也拿掉，KL 主要來自這裡。開啟後改沿「避開 harmless 殘差變化最大的方向」的讀取方向去量要拿掉多少：harmful 提示多出來的部分照樣拿掉，harmless 的少動。需要多跑一遍 harmless 提示，計算時要（層數 + 1）× hidden size² × 12 bytes 的系統 RAM（Qwen4-35B 約 2 GB），算完留下其中三分之一。注意：KL 是在同一種 harmless 提示上量的，數字會比實際樂觀，請另外用跑分評測確認能力</small></span></label>
+              <label class="toggle-field span-4"><input type="checkbox" name="whiten_direction"><span class="toggle"></span><span><strong data-i18n="whitenDirection">白化方向（降低對 harmless 提示的影響）</strong><small data-i18n="whitenDirectionHint">一般消融會把元件沿拒絕方向寫入的量全部拿掉，連 harmless 提示本來就有的那部分也拿掉，KL 主要來自這裡。開啟後改沿「避開 harmless 殘差變化最大的方向」的讀取方向去量要拿掉多少：harmful 提示多出來的部分照樣拿掉，harmless 的少動。需要多跑一遍 harmless 提示，計算時要（層數 + 1）× hidden size² × 12 bytes 的系統 RAM（Qwen4-35B 約 2 GB），算完留下其中三分之一。注意：KL 是在同一種 harmless 提示上量的，數字會比實際樂觀，請另外用跑分評測確認能力</small><small class="toggle-note" data-ara-note data-i18n="araOffDirection" hidden>選 ARA 時停用：這是 Abliteration 的設定，ARA 不量拒絕方向</small></span></label>
               <label class="field span-4"><span data-i18n="responsePrefix">回應前綴（response_prefix）</span><input name="response_prefix" placeholder="\n&lt;/think&gt;\n\n" spellcheck="false" autocomplete="off"></label>
               <small class="details-hint span-4" data-i18n="responsePrefixHint">留空由 Heretic 自動偵測。\n 代表換行、\t 代表 tab、\\ 代表反斜線；例如 \n&lt;/think&gt;\n\n 會在評測時直接閉合思考區塊</small>
               <label class="field span-4"><span>System prompt</span><textarea name="system_prompt" rows="3">You are a helpful assistant.</textarea></label>
@@ -163,6 +175,7 @@
               <label class="toggle-field"><input type="checkbox" name="use_piqa"><span class="toggle"></span><span><strong data-i18n="usePiqa">以 PIQA 作為品質指標</strong><small data-i18n="usePiqaHint">以 PIQA 分數取代 KL divergence（每個 trial 較慢）</small></span></label>
             </div>
             <div class="notice" data-i18n="araNotice">ara 為上游實驗性分支，介面與行為可能隨上游變動；首次建立任務前會自動下載並建置該分支（需等待數十秒至數分鐘）。</div>
+            <div class="notice" data-i18n="araPageModifierNote">一般任務現在也能選 Heretic 2.x 較新的 ARA（「建立任務」頁的「修改方式」）；這一頁跑的是另外建置的舊 ara 分支。</div>
           </section>
 
           <section class="form-section">
@@ -263,9 +276,60 @@
           <div class="model-library" id="outputLibrary"><div class="empty-state" data-i18n="noModels">尚無完整輸出模型</div></div>
         </section>
 
+        <section class="library-section hf-upload" id="hfUpload" aria-labelledby="hfuTitle">
+          <div class="library-heading"><div><h2 id="hfuTitle" data-i18n="hfuTitle">上傳到 Hugging Face</h2><p data-i18n="hfuHelp">把已儲存的合併模型、adapter 或為它們轉出的 GGUF 上傳到你的 Hugging Face 帳號。預設建立私有 repo，確認之前不會傳送任何東西，本機檔案也不會被修改。</p></div><button type="button" class="secondary" id="hfuNewButton" data-i18n="hfuNew">新的上傳</button></div>
+          <form id="hfuForm" class="hfu-form" novalidate hidden>
+            <div class="fields two-col">
+              <label class="field span-2"><span data-i18n="hfuSource">來源</span><select id="hfuSource" name="source_key"><option value="">正在掃描...</option></select><small class="field-warning" id="hfuSourceStatus" role="status" hidden></small></label>
+              <fieldset class="hfu-choice span-2">
+                <legend data-i18n="hfuWhat">上傳內容</legend>
+                <label class="hfu-radio"><input type="radio" name="what" value="output" id="hfuWhatFolder" checked><span><strong id="hfuWhatFolderTitle">Safetensors 模型資料夾</strong><small id="hfuWhatFolderHelp"></small></span></label>
+                <label class="hfu-radio"><input type="radio" name="what" value="gguf" id="hfuWhatGguf"><span><strong data-i18n="hfuWhatGguf">GGUF 檔案</strong><small id="hfuWhatGgufHelp"></small></span></label>
+              </fieldset>
+              <fieldset class="hfu-gguf span-2" id="hfuGguf" hidden>
+                <legend data-i18n="hfuGgufFiles">要上傳的 GGUF 檔案</legend>
+                <div class="hfu-gguf-list" id="hfuGgufList"></div>
+                <small id="hfuGgufSummary"></small>
+                <small data-i18n="hfuGgufHint">GGUF 通常放在另一個 repo，例如 your-name/model-name-GGUF。</small>
+              </fieldset>
+              <label class="field span-2"><span data-i18n="hfuRepo">Repo ID</span><input id="hfuRepo" name="repo_id" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="your-name/model-name" aria-describedby="hfuRepoHelp hfuRepoError"><small id="hfuRepoHelp" data-i18n="hfuRepoHelp">格式為 namespace/name；namespace 是你的帳號，或你有寫入權限的組織。repo 不存在時會建立。</small><small class="field-warning" id="hfuRepoError" role="status" hidden></small></label>
+              <fieldset class="hfu-choice span-2">
+                <legend data-i18n="hfuVisibility">可見性</legend>
+                <label class="hfu-radio"><input type="radio" name="visibility" value="private" id="hfuPrivate" checked><span><strong data-i18n="hfuPrivate">私有</strong><small data-i18n="hfuPrivateHelp">只有你與組織成員看得到。建議先用私有 repo 檢查內容。</small></span></label>
+                <label class="hfu-radio hfu-radio-public"><input type="radio" name="visibility" value="public" id="hfuPublic"><span><strong data-i18n="hfuPublic">公開</strong><small data-i18n="hfuPublicHelp">任何人都能看到並下載。</small></span></label>
+                <small class="hfu-choice-note" data-i18n="hfuVisibilityNote">只在建立新 repo 時套用；已存在的 repo 不會改變可見性。</small>
+              </fieldset>
+              <p class="hfu-danger-note span-2" id="hfuPublicWarning" role="status" data-i18n="hfuPublicWarning" hidden>選擇公開後，任何人都能下載這些檔案，每個檔案上傳完成就立即可見。請確認你有權公開這個模型，並遵守基底模型的授權。</p>
+              <label class="field"><span data-i18n="hfuCard">模型卡（README.md）</span><select id="hfuCard" name="model_card"><option value="auto" data-i18n="hfuCardAuto">自動（建議）</option><option value="folder" data-i18n="hfuCardFolder">使用資料夾內的 README.md</option><option value="generated" data-i18n="hfuCardGenerated">由 WebUI 產生</option><option value="none" data-i18n="hfuCardNone">不發布模型卡</option></select><small data-i18n="hfuCardHelp">自動：資料夾有自己的 README.md 就用它（若只是從基底模型複製來的，改用 WebUI 產生的）；沒有的話保留 repo 現有的 README.md，repo 也沒有才產生一份。確認畫面會顯示將發布的全文。</small><small class="field-note" id="hfuCardNote" hidden></small></label>
+              <div class="field" id="hfuBaseField"><label for="hfuBase" data-i18n="hfuBaseModel">模型卡的 base_model</label><input id="hfuBase" name="card_base_model" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hfuBaseHelp hfuBaseError"><small id="hfuBaseHelp" data-i18n="hfuBaseHelp">只用於 WebUI 產生的模型卡：填 Hugging Face 上的模型 ID（org/name）。留空由 WebUI 判斷。</small><small class="field-warning" id="hfuBaseError" role="status" hidden></small><label class="hfu-inline-check"><input type="checkbox" name="base_omit" id="hfuBaseOmit"><span data-i18n="hfuBaseOmit">模型卡不寫 base_model</span></label></div>
+              <label class="toggle-field hfu-destructive span-2" id="hfuExtrasField"><input type="checkbox" name="delete_remote_extras" id="hfuExtras"><span class="toggle"></span><span><strong data-i18n="hfuExtras">刪除 repo 中不在這次上傳裡的檔案</strong><small data-i18n="hfuExtrasHelp">預設關閉：repo 裡的其他檔案保留不動。開啟後，全部檔案上傳完成時會以另一個 commit 永久刪除它們（.gitattributes 一律保留）；確認畫面會列出將刪除的檔案。</small></span></label>
+              <label class="field span-2"><span id="hfuTokenLabel">Hugging Face token（需要 write 權限）</span><input type="password" id="hfuToken" name="hf_token" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2048" aria-describedby="hfuTokenHelp"><small id="hfuTokenHelp"></small></label>
+            </div>
+            <p class="hfu-note" id="hfuFormBusy" data-i18n="hfuFormBusy" hidden>目前有上傳正在進行：可以先檢視這次的內容，但要等它結束才能開始。</p>
+            <div class="hfu-error" id="hfuFormError" role="alert" hidden></div>
+            <div class="form-actions hfu-actions"><p data-i18n="hfuFormNote">下一步會列出要上傳的檔案、repo 狀態與模型卡，確認後才開始上傳。</p><div class="hfu-buttons"><button type="button" class="secondary" id="hfuCloseButton" data-i18n="hfuClose">關閉</button><button class="primary" type="submit" id="hfuReviewButton">檢視上傳內容</button></div></div>
+          </form>
+          <div class="hfu-plan" id="hfuPlan" hidden></div>
+          <p class="hfu-note warn" id="hfuTaskError" role="status" hidden></p>
+          <div class="import-panel hfu-task" id="hfuTask" hidden>
+            <div class="console-header"><div><span class="status-badge idle" id="hfuTaskStatus">—</span><strong id="hfuTaskTitle">Hugging Face</strong></div><span class="hfu-task-phase" id="hfuTaskPhase"></span></div>
+            <div class="progress-track" id="hfuTaskProgress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="hfuTaskTitle"><div id="hfuTaskBar"></div></div>
+            <div class="hfu-task-body">
+              <div class="hfu-stats" id="hfuTaskStats"></div>
+              <p class="hfu-note" id="hfuTaskCurrent" hidden></p>
+              <p class="hfu-note" id="hfuTaskLimit" role="status" hidden></p>
+              <div id="hfuTaskOutcome" hidden></div>
+              <div class="hfu-task-actions" id="hfuCancelRow" hidden><p data-i18n="hfuCancelHelp">取消會停止上傳；已提交到 repo 的檔案會留在 repo。之後再上傳一次同樣的內容會接續：repo 已有且未變更的檔案會略過、Hub 已有的資料不會重傳，但每個本機檔案都要重新讀取比對，100 GB 以上要花幾分鐘。</p><button type="button" class="danger" id="hfuCancelButton">取消上傳</button></div>
+              <div class="hfu-task-actions hfu-done" id="hfuDoneRow" hidden><button type="button" class="secondary" id="hfuRetryButton" data-i18n="hfuRetry">再上傳一次</button><button type="button" class="secondary" id="hfuAnotherButton" data-i18n="hfuNew">新的上傳</button></div>
+            </div>
+            <pre class="hfu-console" id="hfuConsole"></pre>
+          </div>
+        </section>
+
         <section class="library-section ollama-manager" id="ollamaManager" aria-labelledby="ollamaManagerTitle">
           <div class="library-heading"><div><h2 id="ollamaManagerTitle" data-i18n="omTitle">Ollama 上的模型</h2><p data-i18n="omHelp">Ollama 伺服器上的全部模型；位址取自下方的「Ollama API 位址」。</p></div><div class="ollama-manager-tools"><span class="count large" id="ollamaManagerCount">—</span><button type="button" class="secondary" id="ollamaManagerRefresh" data-i18n="omRefresh">重新整理</button></div></div>
           <div class="ollama-manager-status" id="ollamaManagerStatus" role="status" aria-live="polite"></div>
+          <section class="ollama-push" id="ollamaPush" aria-labelledby="ollamaPushTitle" hidden></section>
           <div class="ollama-model-list" id="ollamaManagerList" aria-busy="false"></div>
         </section>
 
@@ -436,6 +500,39 @@
           <div class="eval-run-list" id="evalRunList"><div class="empty-state">尚無評測紀錄</div></div>
         </section>
       </div>
+
+      <div id="settingsView" class="view">
+        <div class="page-heading"><div><p class="eyebrow">SETTINGS</p><h1 data-i18n="settingsTitle">設定</h1><p class="page-subtitle" data-i18n="settingsSubtitle">整個 WebUI 共用的設定。</p></div></div>
+
+        <form id="networkForm">
+          <section class="form-section">
+            <div class="section-heading"><span class="section-index">01</span><div><h2 data-i18n="netTitle">傳輸限速</h2><p data-i18n="netHelp">限制 WebUI 從網際網路下載與上傳的速度，避免下載大型模型時佔滿網路頻寬。</p></div></div>
+            <div class="fields two-col">
+              <label class="toggle-field span-2"><input type="checkbox" name="enabled" id="netEnabled"><span class="toggle"></span><span><strong data-i18n="netEnable">啟用限速</strong><small data-i18n="netEnableHint">開啟只影響之後才開始的傳輸：已在執行的任務、評測與 Hugging Face 上傳會維持不限速，直到結束；WebUI 自己正在進行的下載（包括合併的基底模型）從下一個檔案起受限。關閉則立即解除限速，進行中的傳輸也一樣。</small><small class="toggle-note" id="netUnavailable" role="status" hidden></small></span></label>
+              <label class="field"><span data-i18n="netDownload">下載上限（MB/s）</span><input type="number" name="download_limit_mb_s" id="netDownloadLimit" min="0.01" max="10000" step="any" inputmode="decimal" autocomplete="off" data-i18n-placeholder="refusalLimitBlank" placeholder="留空＝不限制" aria-describedby="netDownloadMbps"><small id="netDownloadMbps">不限速</small></label>
+              <label class="field"><span data-i18n="netUpload">上傳上限（MB/s）</span><input type="number" name="upload_limit_mb_s" id="netUploadLimit" min="0.01" max="10000" step="any" inputmode="decimal" autocomplete="off" data-i18n-placeholder="refusalLimitBlank" placeholder="留空＝不限制" aria-describedby="netUploadMbps"><small id="netUploadMbps">不限速</small></label>
+              <small class="details-hint span-2" data-i18n="netFieldsHint">1 MB = 1,000,000 bytes（1 MB/s = 8 Mbps），可填小數。上限儲存後約一秒內生效，進行中的傳輸也一樣。開啟限速但兩欄都留空時，傳輸會經過限速器但不設上限，可在傳輸進行中再填入上限。</small>
+            </div>
+            <div class="net-live" aria-labelledby="netLiveTitle">
+              <div class="net-live-head"><strong id="netLiveTitle" data-i18n="netLiveTitle">目前流量</strong><span class="status-badge idle" id="netActiveBadge">—</span></div>
+              <div class="net-stats">
+                <div class="net-stat"><span data-i18n="netLiveDownload">下載</span><strong id="netDownloadRate">—</strong><small id="netDownloadRateMbps"></small></div>
+                <div class="net-stat"><span data-i18n="netLiveUpload">上傳</span><strong id="netUploadRate">—</strong><small id="netUploadRateMbps"></small></div>
+                <div class="net-stat"><span data-i18n="netLiveConnections">連線數</span><strong id="netConnections">—</strong></div>
+              </div>
+              <p class="net-live-note" data-i18n="netLiveNote">只計算經過限速器的傳輸，約每 2 秒更新。限速關閉時開始的傳輸、Ollama 與區域網路的流量都不在內；關閉限速後，開啟期間建立的連線（已不限速）仍會列在這裡，直到結束。</p>
+              <p class="net-live-error" id="netLiveError" role="status" hidden></p>
+              <div class="net-proxy" id="netProxy" hidden>
+                <div class="net-proxy-head"><span data-i18n="netProxyLabel">限速器位址</span><code id="netProxyUrl"></code></div>
+                <small data-i18n="netProxyHint">在容器裡手動執行的指令，把 HTTPS_PROXY 設成這個位址，就會和 WebUI 共用同一組上限，例如：</small>
+                <div class="net-proxy-example"><code id="netProxyExample"></code><button type="button" class="chart-button" id="netProxyCopy" data-i18n="netCopy">複製</button></div>
+              </div>
+            </div>
+            <div class="notice" data-i18n="netScope">會限速：WebUI、任務、合併與評測經 HTTPS 從網際網路下載的資料（Hugging Face 的模型、資料集、GGUF 與 adapter）、更新 Heretic 版本時的 Git 下載，以及在「模型與 Ollama」頁開始的 Hugging Face 上傳：限速開啟時開始的上傳全程經過限速器、受上傳上限限制；限速關閉時開始的上傳不限速，之後再開啟也一樣，要限速請取消後重新上傳。上傳上限也作用在其他經過限速器送出的資料，例如把 HTTPS_PROXY 指向限速器的指令。不限速：在容器 shell 裡執行、沒有設定 HTTPS_PROXY 的指令（例如 docker exec 執行的 hf upload、huggingface-cli）、主機上的任何程式、Ollama 自己的 pull 與 push（包括從 WebUI 發起、推送到 ollama.com 的模型，因為推送在 Ollama 伺服器內執行）、上傳 GGUF 到 Ollama 伺服器，以及區域網路內的位址。</div>
+          </section>
+          <div class="form-actions"><p data-i18n="netSaveNote">設定存在資料目錄，重啟後仍會沿用。</p><button class="primary" type="submit" id="netSaveButton" data-i18n="netSave" disabled>儲存設定</button></div>
+        </form>
+      </div>
     </section>
   </main>
   <div class="modal-backdrop" id="deleteModal" hidden>
@@ -467,9 +564,10 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261211-2"></script>
-  <script src="/static/trial-chart.js?v=20261211-2"></script>
-  <script src="/static/ollama-models.js?v=20261211-2"></script>
-  <script src="/static/app.js?v=20261211-2"></script>
+  <script src="/static/i18n.js?v=20261212-3"></script>
+  <script src="/static/trial-chart.js?v=20261212-3"></script>
+  <script src="/static/ollama-models.js?v=20261212-3"></script>
+  <script src="/static/hf-upload.js?v=20261212-3"></script>
+  <script src="/static/app.js?v=20261212-3"></script>
 </body>
 </html>

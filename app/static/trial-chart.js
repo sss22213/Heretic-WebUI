@@ -77,10 +77,13 @@ function chartMedian(values) {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
-// Where a trial is in the search: handed over from another job, sampled at
-// random, or proposed by the sampler from the trials before it.
+// Where a trial is in the search: handed over from another job or typed into
+// the form, sampled at random, or proposed by the sampler from the trials before it.
 function trialPhase(trial, data) {
-  if (trial.trial <= data.seed_trials) return 'chartPhaseSeed';
+  if (trial.trial <= data.seed_trials) {
+    const job = state.jobs.find((entry) => entry.id === trialChart.jobId);
+    return job && !job.request.seed_source ? 'chartPhaseSeedTyped' : 'chartPhaseSeed';
+  }
   if (data.startup_trials !== null && trial.trial <= data.startup_trials) return 'chartPhaseStartup';
   return 'chartPhaseGuided';
 }

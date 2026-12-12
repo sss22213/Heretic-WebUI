@@ -83,6 +83,7 @@ def patched(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
         abliteration=ast.parse(
             (source / "modifiers" / "abliteration.py").read_text(encoding="utf-8")
         ),
+        ara=ast.parse((source / "modifiers" / "ara.py").read_text(encoding="utf-8")),
     )
 
 
@@ -1987,3 +1988,272 @@ def test_a_limit_takes_no_trial_off_the_list_a_job_exports_from(patched):
     ]
     assert [entry["number"] + 1 for entry in pareto_front([1, 1], journal)] == listed
 
+
+
+# 0012: the module I/O ARA fits its adapters to, for modules that see the tokens
+# of all prompts flattened into one dimension.
+
+
+class _NumpyTensor:
+    """A torch tensor stand-in on numpy for the methods get_module_io uses."""
+
+    def __init__(self, values):
+        self.values = values
+
+    @property
+    def shape(self):
+        return self.values.shape
+
+    def dim(self):
+        return self.values.ndim
+
+    def __getitem__(self, index):
+        return _NumpyTensor(self.values[index])
+
+    def reshape(self, *shape):
+        return _NumpyTensor(self.values.reshape(*shape))
+
+    def detach(self):
+        return self
+
+    def clone(self):
+        return _NumpyTensor(self.values.copy())
+
+    def cpu(self):
+        return self
+
+
+class _Handle:
+    def __init__(self, hooks: list, hook):
+        self.hooks, self.hook = hooks, hook
+
+    def remove(self):
+        self.hooks.remove(self.hook)
+
+
+class _Layerish:
+    """An nn.Module stand-in: forward hooks, pre-hooks with kwargs, and __call__."""
+
+    def __init__(self, forward):
+        self.forward = forward
+        self.pre_hooks: list = []
+        self.hooks: list = []
+
+    def register_forward_pre_hook(self, hook, with_kwargs=False):
+        assert with_kwargs
+        self.pre_hooks.append(hook)
+        return _Handle(self.pre_hooks, hook)
+
+    def register_forward_hook(self, hook):
+        self.hooks.append(hook)
+        return _Handle(self.hooks, hook)
+
+    def __call__(self, *args, **kwargs):
+        for hook in list(self.pre_hooks):
+            hook(self, args, kwargs)
+        output = self.forward(*args, **kwargs)
+        for hook in list(self.hooks):
+            hook(self, args, output)
+        return output
+
+
+class _ToyModel:
+    """
+    Layers like a Qwen MoE decoder layer: the attention output projection sees
+    (prompt, position, component), and the shared expert's down projection the
+    tokens of all prompts flattened the way Qwen's sparse MoE block flattens
+    them, hidden_states.view(-1, hidden_size).
+    """
+
+    def __init__(self, np, layer_count=2, hidden=4, intermediate=3, flatten=True, routed_rows=None):
+        rng = np.random.default_rng(0)
+        self.np = np
+        self.flatten = flatten
+        self.routed_rows = routed_rows
+        self.layers = []
+        self.modules = []
+        for _ in range(layer_count):
+            o_proj = _Layerish(lambda x, w=rng.normal(size=(hidden, hidden)): _NumpyTensor(x.values @ w))
+            up = rng.normal(size=(hidden, intermediate))
+            down_proj = _Layerish(lambda x, w=rng.normal(size=(intermediate, hidden)): _NumpyTensor(x.values @ w))
+            self.modules.append({"attn.o_proj": [o_proj], "mlp.down_proj": [down_proj]})
+            self.layers.append(_Layerish(functools.partial(self._layer, o_proj, up, down_proj)))
+
+    def _layer(self, o_proj, up, down_proj, hidden_states, **kwargs):
+        x = hidden_states.values
+        batch, positions, width = x.shape
+        attention = o_proj(_NumpyTensor(x)).values
+        if self.flatten:
+            tokens = x.reshape(-1, width)
+            if self.routed_rows is not None:
+                # Only the tokens a router sent to this expert.
+                tokens = tokens[: self.routed_rows]
+            shared = down_proj(_NumpyTensor(tokens @ up)).values
+            if self.routed_rows is not None:
+                shared = self.np.zeros((batch * positions, width))
+            shared = shared.reshape(batch, positions, width)
+        else:
+            shared = down_proj(_NumpyTensor(x @ up)).values
+        return _NumpyTensor(x + attention + shared)
+
+    # What get_module_io calls on the model.
+    def get_layers(self):
+        return self.layers
+
+    def get_layer_modules(self, layer_index):
+        return self.modules[layer_index]
+
+    def generate(self, prompts, **kwargs):
+        positions = 5
+        hidden_states = _NumpyTensor(
+            self.np.arange(len(prompts) * positions * 4, dtype=float).reshape(len(prompts), positions, 4) / 7
+        )
+        self.inputs = []
+        for layer in self.layers:
+            self.inputs.append(hidden_states.values)
+            hidden_states = layer(hidden_states)
+        return None, hidden_states
+
+
+def _module_io_method(tree: ast.Module):
+    namespace = {
+        "Any": Any, "Callable": collections.abc.Callable, "Module": object, "Tensor": _NumpyTensor,
+        "ModuleIO": list, "RemovableHandle": object, "Prompt": object,
+    }
+    return _run([_method(_class(tree, "Model"), "get_module_io")], namespace)["get_module_io"]
+
+
+def _unpatched_model() -> ast.Module:
+    return ast.parse((VENDORED / "src" / "heretic" / "model.py").read_text(encoding="utf-8"))
+
+
+def test_module_io_of_a_module_that_sees_flattened_tokens_is_taken_at_the_end_of_each_prompt(patched):
+    np = pytest.importorskip("numpy")
+    get_module_io = _module_io_method(patched.model)
+    model = _ToyModel(np)
+    prompts = ["first", "second", "third"]
+    module_io = get_module_io(model, prompts)
+
+    assert len(module_io) == 2
+    for layer_index, layer in enumerate(model.layers):
+        x = model.inputs[layer_index]
+        attention_input, attention_output = module_io[layer_index]["attn.o_proj"][0]
+        np.testing.assert_allclose(attention_input.values, x[:, -1, :])
+        # Each prompt's own last token: the flattened rows are prompt-major.
+        shared_input, shared_output = module_io[layer_index]["mlp.down_proj"][0]
+        assert shared_input.shape == (3, 3) and shared_output.shape == (3, 4)
+        up = layer.forward.args[1]
+        expected_input = x[:, -1, :] @ up
+        np.testing.assert_allclose(shared_input.values, expected_input)
+        down = model.modules[layer_index]["mlp.down_proj"][0]
+        np.testing.assert_allclose(shared_output.values, down.forward(_NumpyTensor(expected_input)).values)
+        # The rows of different prompts differ, so a position-major reading would show.
+        assert not np.allclose(shared_input.values[0], shared_input.values[1])
+        # Nothing is left hooked onto the model.
+        assert not layer.pre_hooks and not layer.hooks
+        for modules in model.modules[layer_index].values():
+            assert not modules[0].hooks
+
+    # Upstream indexes the flattened tokens like (prompt, position, component).
+    with pytest.raises(IndexError):
+        _module_io_method(_unpatched_model())(_ToyModel(np), prompts)
+
+
+def test_module_io_of_modules_that_see_prompts_and_positions_is_what_it_was(patched):
+    # Only ARA records module I/O: Abliteration works from residuals.
+    assert "get_module_io" not in ast.dump(patched.abliteration)
+    np = pytest.importorskip("numpy")
+    prompts = ["first", "second"]
+    patched_io = _module_io_method(patched.model)(_ToyModel(np, flatten=False), prompts)
+    upstream_io = _module_io_method(_unpatched_model())(_ToyModel(np, flatten=False), prompts)
+    assert len(patched_io) == len(upstream_io) == 2
+    for patched_layer, upstream_layer in zip(patched_io, upstream_io):
+        assert patched_layer.keys() == upstream_layer.keys()
+        for component in patched_layer:
+            for (patched_in, patched_out), (upstream_in, upstream_out) in zip(
+                patched_layer[component].values(), upstream_layer[component].values()
+            ):
+                np.testing.assert_array_equal(patched_in.values, upstream_in.values)
+                np.testing.assert_array_equal(patched_out.values, upstream_out.values)
+
+
+def test_module_io_refuses_tensors_without_an_end_of_prompt(patched):
+    np = pytest.importorskip("numpy")
+    get_module_io = _module_io_method(patched.model)
+    prompts = ["first", "second", "third"]
+
+    # An expert that only some tokens were routed to: 3 prompts * 5 positions
+    # would be 15 rows, and 6 of them are no prompt's last token.
+    model = _ToyModel(np, routed_rows=6)
+    with pytest.raises(Exception, match="Cannot find the end of each prompt in the mlp.down_proj I/O of shape"):
+        get_module_io(model, prompts)
+    # The hooks are taken off again, also after the failure.
+    assert all(not layer.pre_hooks and not layer.hooks for layer in model.layers)
+    assert all(not modules[0].hooks for layers in model.modules for modules in layers.values())
+
+    # Without knowing the positions, flattened tokens cannot be split up either.
+    class _UnnamedHiddenStates(_Layerish):
+        def __call__(self, hidden_states, **kwargs):
+            # The hidden states under a name the hook does not know.
+            for hook in list(self.pre_hooks):
+                hook(self, (), {"states": hidden_states})
+            output = self.forward(hidden_states)
+            for hook in list(self.hooks):
+                hook(self, (hidden_states,), output)
+            return output
+
+    model = _ToyModel(np)
+    model.layers[0].__class__ = _UnnamedHiddenStates
+    with pytest.raises(Exception, match="unknown positions"):
+        get_module_io(model, prompts)
+
+
+# 0013: L-BFGS's termination tolerances as settings of the ARA modifier.
+
+
+def test_ara_tolerances_are_settings_at_pytorchs_defaults(patched):
+    settings = _class(patched.ara, "Settings")
+    fields = {
+        node.target.id: node for node in settings.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    # torch.optim.LBFGS's own defaults, so a config without them runs as before.
+    for name, default in (("tolerance_grad", 1e-7), ("tolerance_change", 1e-9)):
+        field = fields[name]
+        assert ast.unparse(field.annotation) == "NonNegativeFloat"
+        assert ast.literal_eval(_keyword(field.value, "default")) == default
+    # Upstream's settings stay as they were, in their order.
+    names = list(fields)
+    assert names[names.index("history_size") + 1 : names.index("print_loss")] == ["tolerance_grad", "tolerance_change"]
+    imports = [node for node in patched.ara.body if isinstance(node, ast.ImportFrom) and node.module == "pydantic"]
+    assert "NonNegativeFloat" in {alias.name for node in imports for alias in node.names}
+
+
+def test_ara_passes_its_tolerances_to_lbfgs(patched):
+    modify = _method(_class(patched.ara, "ARA"), "modify_model")
+    (call,) = [
+        node for node in ast.walk(modify)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "LBFGS"
+    ]
+    passed = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
+    assert passed["tolerance_grad"] == "self.settings.tolerance_grad"
+    assert passed["tolerance_change"] == "self.settings.tolerance_change"
+    # What upstream passes is passed as before.
+    assert passed["lr"] == "self.settings.learning_rate"
+    assert passed["max_iter"] == "self.settings.max_iter"
+    assert passed["history_size"] == "self.settings.history_size"
+    assert passed["line_search_fn"] == "'strong_wolfe'"
+
+
+def test_the_webui_writes_exactly_the_settings_the_ara_modifier_has(patched):
+    from app.main import ARA_MODIFIER_KEYS
+
+    settings = _class(patched.ara, "Settings")
+    fields = [
+        node.target.id for node in settings.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    ]
+    # Every key the WebUI renders into [modifier.ARA] is one the modifier reads
+    # (its settings model would drop any other without a word); the prompts are
+    # tables of their own and print_loss is left to Heretic.
+    assert set(ARA_MODIFIER_KEYS) == set(fields) - {"good_prompts", "bad_prompts", "print_loss"}

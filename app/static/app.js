@@ -37,7 +37,11 @@ async function setLanguage(locale, persist = true) {
   renderRepoGgufOptions();
   if (state.selectedId) updateSelected();
   renderTrialChart();
+  syncSeedTrials();
   ollamaModels.render();
+  hfUpload.render();
+  renderNetworkMbps();
+  renderNetworkLive();
   if (persist) {
     try {
       await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: locale }) });
@@ -94,6 +98,40 @@ function showView(name) {
   if (name === 'versions') { refreshHereticVersion(false, 'master'); refreshHereticVersion(false, 'ara'); }
   // Opening the ARA page pre-builds the ara slot so the first job doesn't wait.
   if (name === 'ara') refreshHereticVersion(false, 'ara');
+  // A push to ollama.com is followed only while its page is open.
+  if (name === 'ollama') ollamaModels.openPage();
+  else ollamaModels.leavePage();
+  // The live read-out of the transfer limit polls only while its page is open.
+  if (name === 'settings') openNetworkSettings();
+  else stopNetworkPolling();
+  // So is an upload to Hugging Face.
+  hfUpload.viewChanged(name);
+}
+
+// Which Heretic 2.x modifier an ordinary job edits the model with. Jobs from
+// before the choice all ran Abliteration; on the ara channel the field means nothing.
+function jobModifier(job) {
+  return job.heretic_channel === 'ara' ? null : (job.request.modifier || 'abliteration');
+}
+
+function methodLabel(job) {
+  return t(jobModifier(job) === 'ara' ? 'methodAra' : 'methodAbliteration');
+}
+
+// An ordinary job's method and, for ARA, the settings it ran with.
+function methodSummary(job) {
+  const request = job.request;
+  if (jobModifier(job) !== 'ara') return methodLabel(job);
+  const settings = t('araSettingsSummary', {
+    rank: request.ara_modifier_lora_rank, steps: request.ara_modifier_n_optimization_steps, iter: request.ara_modifier_max_iter,
+    lr: request.ara_modifier_learning_rate, history: request.ara_modifier_history_size,
+  });
+  // The L-BFGS tolerances unless they are the form's default of 0. A job from
+  // before patch 0013 has none and ran with PyTorch's 1e-7 / 1e-9.
+  const grad = request.ara_modifier_tolerance_grad ?? 1e-7;
+  const change = request.ara_modifier_tolerance_change ?? 1e-9;
+  const tolerances = grad !== 0 || change !== 0 ? ` · tolerance ${grad} / ${change}` : '';
+  return `${methodLabel(job)} · ${settings}${request.ara_modifier_preserve_row_magnitudes === false ? ` · ${t('araNoPreserve')}` : ''}${tolerances}`;
 }
 
 function renderJobs() {
@@ -103,28 +141,130 @@ function renderJobs() {
   list.innerHTML = state.jobs.map((job) => `
     <button class="job-item ${job.id === state.selectedId ? 'active' : ''}" data-id="${escapeHtml(job.id)}">
       <div class="job-item-top"><strong>${escapeHtml(job.request.model)}</strong><span class="status-badge ${job.status}">${escapeHtml(statusLabel(job.status))}</span></div>
-      <small>${formatTime(job.created_at)} · ${job.request.n_trials} trials${job.heretic_channel === 'ara' ? ' · ARA' : ''}${job.request.reexport_trial_number ? ` · 匯出 t${job.request.reexport_trial_number}` : ''}</small>
+      <small>${formatTime(job.created_at)} · ${job.request.n_trials} trials · ${job.heretic_channel === 'ara' ? 'ARA' : escapeHtml(methodLabel(job))}${job.request.reexport_trial_number ? ` · 匯出 t${job.request.reexport_trial_number}` : ''}</small>
     </button>`).join('');
   list.querySelectorAll('.job-item').forEach((item) => item.addEventListener('click', () => selectJob(item.dataset.id)));
 }
 
 // Jobs whose study a new master job can start from: they have a study of
-// their own (a re-export continues its source's) with master's parameters.
+// their own (a re-export continues its source's) with master's parameters,
+// searched by the method the form has chosen (each searches its own parameters).
 function renderSeedSources() {
   const select = $('#seedSource');
-  const sources = state.jobs.filter((job) => job.heretic_channel !== 'ara' && !job.request.reexport_source && job.status !== 'queued');
+  const modifier = $('#jobForm').elements.modifier.value;
+  const sources = state.jobs.filter((job) => jobModifier(job) === modifier && !job.request.reexport_source && job.status !== 'queued');
   // The job list is polled; rebuilding an open dropdown would close it.
-  const signature = sources.map((job) => job.id).join(',');
+  const signature = `${modifier}:${sources.map((job) => job.id).join(',')}`;
   if (select.dataset.sources === signature) return;
   const chosen = select.value;
   select.innerHTML = `<option value="" data-i18n="seedNone">${escapeHtml(t('seedNone'))}</option>` + sources.map((job) => {
     const name = job.output_directory.split('/').pop();
+    const request = job.request;
     // Jobs of one model differ in little but when they ran and how they searched.
-    const searched = (job.request.thinking_direction ? ' · thinking direction' : '') + (job.request.whiten_direction ? ' · whitened' : '');
-    return `<option value="${escapeHtml(job.id)}">${escapeHtml(`${name} · ${formatTime(job.created_at)} · ${job.request.n_trials} trials${searched}`)}</option>`;
+    const searched = modifier === 'ara'
+      ? ` · rank ${request.ara_modifier_lora_rank} · ${request.ara_modifier_n_optimization_steps} steps × ${request.ara_modifier_max_iter} iter`
+      : (request.thinking_direction ? ' · thinking direction' : '') + (request.whiten_direction ? ' · whitened' : '');
+    return `<option value="${escapeHtml(job.id)}">${escapeHtml(`${name} · ${formatTime(job.created_at)} · ${request.n_trials} trials${searched}`)}</option>`;
   }).join('');
   select.dataset.sources = signature;
   select.value = sources.some((job) => job.id === chosen) ? chosen : '';
+  // A source that went away frees the typed sets again.
+  syncSeedTrials();
+}
+
+// ARA's study parameters, the only names an ARA job's seed sets may use.
+const ARA_SEED_NAMES = [
+  'start_layer_index', 'end_layer_index', 'preserve_good_behavior_weight',
+  'steer_bad_behavior_weight', 'overcorrect_relative_weight', 'neighbor_count',
+];
+const ARA_SEED_EXAMPLE = 'start_layer_index=19, end_layer_index=36, preserve_good_behavior_weight=0.5014, steer_bad_behavior_weight=1.612e-4, overcorrect_relative_weight=0.6292, neighbor_count=9';
+const SEED_TRIAL_LIMIT = 8;
+
+// A typed value: a number where it reads as one (1.612e-4 included), else the
+// text (Abliteration has choice parameters), without quotes around it.
+function seedValue(text) {
+  const quoted = text.match(/^"(.*)"$|^'(.*)'$/);
+  if (quoted) return quoted[1] ?? quoted[2];
+  const number = Number(text);
+  return Number.isFinite(number) ? number : text;
+}
+
+// The seed sets typed into the form: one per line, as name=value pairs
+// separated by commas or as a JSON object. Returns { sets } or { error }.
+function parseSeedTrials(text) {
+  const sets = [];
+  for (const [index, raw] of text.split('\n').entries()) {
+    const line = raw.trim();
+    const number = index + 1;
+    if (!line) continue;
+    const parameters = {};
+    if (line.startsWith('{')) {
+      let parsed;
+      try { parsed = JSON.parse(line); } catch (_) { parsed = null; }
+      const entries = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.entries(parsed) : [];
+      if (!entries.length || entries.some(([, value]) => typeof value !== 'number' && typeof value !== 'string')) {
+        return { error: t('seedTrialsBadJson', { line: number }) };
+      }
+      entries.forEach(([name, value]) => { parameters[name] = value; });
+    } else {
+      for (const pair of line.split(',')) {
+        const item = pair.trim();
+        if (!item) continue;
+        const at = item.indexOf('=');
+        const name = at < 0 ? '' : item.slice(0, at).trim();
+        const value = at < 0 ? '' : item.slice(at + 1).trim();
+        if (!name) return { error: t('seedTrialsBadPair', { line: number, item }) };
+        if (!value) return { error: t('seedTrialsNoValue', { line: number, name }) };
+        if (name in parameters) return { error: t('seedTrialsDuplicate', { line: number, name }) };
+        parameters[name] = seedValue(value);
+      }
+      if (!Object.keys(parameters).length) return { error: t('seedTrialsBadPair', { line: number, item: line }) };
+    }
+    sets.push(parameters);
+  }
+  if (sets.length > SEED_TRIAL_LIMIT) return { error: t('seedTrialsTooMany', { count: sets.length, limit: SEED_TRIAL_LIMIT }) };
+  return { sets };
+}
+
+// One set as a line of the field; JSON where a text would not survive the pairs.
+function formatSeedSet(parameters) {
+  const entries = Object.entries(parameters);
+  const plain = entries.every(([name, value]) => typeof value === 'number' || (!/[,="']/.test(value) && value.trim() === value && !Number.isFinite(Number(value))));
+  return plain && entries.every(([name]) => !/[,=]/.test(name)) ? entries.map(([name, value]) => `${name}=${value}`).join(', ') : JSON.stringify(parameters);
+}
+
+// Typed seed sets and a seed source are one or the other (the server refuses
+// both). The one that holds something disables the other, which keeps what it
+// holds; the typed text is checked as it is typed and stops a submit when wrong.
+function syncSeedTrials() {
+  const form = $('#jobForm');
+  const select = form.elements.seed_source;
+  const typed = form.elements.seed_trials;
+  const ara = form.elements.modifier.value === 'ara';
+  const chosen = Boolean(select.value);
+  const hasText = typed.value.trim() !== '';
+  typed.disabled = chosen;
+  select.disabled = !chosen && hasText;
+  $('#seedTemplateButton').disabled = chosen;
+  $('#seedTrialsNote').hidden = !chosen;
+  $('#seedSourceNote').hidden = !select.disabled;
+  let problem = '';
+  let warning = '';
+  if (!chosen && hasText) {
+    const parsed = parseSeedTrials(typed.value);
+    problem = parsed.error || '';
+    // Names of the other method: the server refuses them, so say so now.
+    const names = [...new Set((parsed.sets || []).flatMap((parameters) => Object.keys(parameters)))];
+    const foreign = names.filter((name) => ARA_SEED_NAMES.includes(name) !== ara);
+    if (foreign.length) warning = t(ara ? 'seedTrialsNotAra' : 'seedTrialsAraNames', { names: foreign.join(', ') });
+  }
+  typed.setCustomValidity(problem);
+  const message = $('#seedTrialsMessage');
+  message.textContent = problem || warning;
+  message.hidden = !message.textContent;
+  // ARA's names are known, so its placeholder is a whole example line.
+  if (ara) { delete typed.dataset.i18nPlaceholder; typed.placeholder = ARA_SEED_EXAMPLE; }
+  else { typed.dataset.i18nPlaceholder = 'seedTrialsPlaceholder'; typed.placeholder = t('seedTrialsPlaceholder'); }
 }
 
 async function refreshJobs() {
@@ -153,9 +293,11 @@ function renderOutputs() {
     <article class="model-card">
       <div class="model-icon">◇</div>
       <div class="model-copy"><strong title="${escapeHtml(output.name)}">${escapeHtml(output.name)}</strong><small>${formatBytes(output.size)} · ${output.file_count} ${escapeHtml(t('files'))} · ${escapeHtml(output.architectures?.[0] || 'Unknown')}</small></div>
-      <button class="model-delete" data-delete-output="${escapeHtml(output.name)}" title="${escapeHtml(t('deleteModel'))}" aria-label="${escapeHtml(t('deleteModel'))}">×</button>
+      <div class="model-actions"><button type="button" class="model-upload" data-hfu-output="${escapeHtml(output.name)}">${escapeHtml(t('hfuCardButton'))}</button><button class="model-delete" data-delete-output="${escapeHtml(output.name)}" title="${escapeHtml(t('deleteModel'))}" aria-label="${escapeHtml(t('deleteModel'))}">×</button></div>
     </article>`).join('');
   document.querySelectorAll('[data-delete-output]').forEach((button) => button.addEventListener('click', () => openDeleteModal(button.dataset.deleteOutput)));
+  // The upload buttons (handled by hf-upload.js) and an output being uploaded.
+  hfUpload.decorateLibrary();
 }
 
 async function refreshOutputs() {
@@ -184,10 +326,11 @@ function renderLoras() {
       <article class="model-card">
         <div class="model-icon">⧉</div>
         <div class="model-copy"><strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong><small>${formatBytes(item.size)} · ${escapeHtml(item.format)} · ${escapeHtml(item.base_model || item.repo_id || 'base model 未知')}</small>${item.source === 'outputs' ? `<small class="merge-hint">${escapeHtml(t('loraFromOutputs'))}</small>` : ''}${item.ollama_adapter_supported === false ? '<small class="merge-hint">此架構需先合併</small>' : ''}</div>
-        <button class="model-delete" data-delete-lora="${escapeHtml(item.name)}" data-lora-source="${escapeHtml(item.source || 'library')}" title="刪除 LoRA" aria-label="刪除 LoRA">×</button>
+        <div class="model-actions">${item.source === 'outputs' ? `<button type="button" class="model-upload" data-hfu-output="${escapeHtml(item.name)}">${escapeHtml(t('hfuCardButton'))}</button>` : ''}<button class="model-delete" data-delete-lora="${escapeHtml(item.name)}" data-lora-source="${escapeHtml(item.source || 'library')}" title="刪除 LoRA" aria-label="刪除 LoRA">×</button></div>
       </article>`).join('');
     document.querySelectorAll('[data-delete-lora]').forEach((button) =>
       button.addEventListener('click', () => deleteLora(button.dataset.deleteLora, button.dataset.loraSource)));
+    hfUpload.decorateLibrary();
   }
   renderMergeForm();
   updateLoraImportHint();
@@ -588,7 +731,8 @@ async function refreshOllamaImport() {
     const running = ['queued', 'running'].includes(item.status);
     $('#ollamaSubmitButton').disabled = running;
     $('#ollamaSubmitButton').textContent = running ? t('importRunning') : t('startImport');
-    document.querySelectorAll('[data-delete-output]').forEach((button) => { button.disabled = running && button.dataset.deleteOutput === item.output_name; });
+    // An output being uploaded to Hugging Face cannot be deleted either.
+    document.querySelectorAll('[data-delete-output]').forEach((button) => { button.disabled = (running && button.dataset.deleteOutput === item.output_name) || hfUpload.outputBusy(button.dataset.deleteOutput); });
   } catch (error) { toast(`Ollama 狀態更新失敗：${error?.message || error}`); }
 }
 
@@ -604,7 +748,8 @@ function updateSelected() {
   $('#selectedStatus').textContent = statusLabel(job.status);
   $('#selectedTitle').textContent = job.request.model;
   const hereticVersion = job.heretic_slot ? `Heretic${job.heretic_channel === 'ara' ? ' ara' : ''} ${job.heretic_slot}@${(job.heretic_commit || '').slice(0, 7)}` : 'Heretic legacy';
-  $('#jobMeta').textContent = `${job.id} · ${hereticVersion} · ${job.output_directory}`;
+  const method = jobModifier(job) ? ` · ${methodSummary(job)}` : '';
+  $('#jobMeta').textContent = `${job.id} · ${hereticVersion}${method} · ${job.output_directory}`;
   $('#cancelButton').hidden = !['queued', 'running'].includes(job.status);
   $('#retryButton').hidden = job.status !== 'failed';
   $('#exportTrialsButton').hidden = !(
@@ -634,6 +779,20 @@ const JOB_FORMS = {
   master: { view: 'create', form: '#jobForm', sides: ['good', 'bad', 'goodEval', 'badEval'] },
   ara: { view: 'ara', form: '#araJobForm', sides: ['araGood', 'araBad', 'araGoodEval', 'araBadEval'] },
 };
+// The settings only one modification method has, by method. The server refuses
+// the Abliteration ones on an ARA job, and ARA's mean nothing to Abliteration.
+// (Low-VRAM MoE loading works with both; with ARA its note says what that means.)
+const MODIFIER_FIELDS = {
+  abliteration: [
+    'thinking_direction', 'direction_scope', 'max_weight_limit', 'whiten_direction',
+    'whitening_shrinkage', 'orthogonalize_direction', 'row_normalization', 'lora_rank',
+  ],
+  ara: [
+    'ara_modifier_preserve_row_magnitudes', 'ara_modifier_lora_rank', 'ara_modifier_n_optimization_steps',
+    'ara_modifier_learning_rate', 'ara_modifier_max_iter', 'ara_modifier_history_size',
+    'ara_modifier_tolerance_grad', 'ara_modifier_tolerance_change',
+  ],
+};
 // hf_token never leaves the server, and the output name has to stay unique.
 const UNLOADABLE_FIELDS = new Set([
   'hf_token', 'heretic_channel', 'output_name',
@@ -643,26 +802,45 @@ const UNLOADABLE_FIELDS = new Set([
 function loadJobSettings(job) {
   const target = JOB_FORMS[job.heretic_channel === 'ara' ? 'ara' : 'master'];
   const form = $(target.form);
+  const modifier = jobModifier(job);
+  // An ARA job ran with none of Abliteration's settings and an Abliteration job
+  // with none of ARA's, whatever defaults its record holds for them.
+  const unused = new Set(modifier ? MODIFIER_FIELDS[modifier === 'ara' ? 'abliteration' : 'ara'] : []);
+  if (modifier) {
+    // The seed-source list offers the jobs of the chosen method, so the method
+    // goes first, or the job's seed source would not be in the list yet.
+    form.elements.modifier.value = modifier;
+    renderSeedSources();
+  }
   // A job older than a setting has no value for it, and what the form holds now
   // is not that job's: put back what the form starts with, or what the job ran
-  // with (data-unset) where the form starts with something else.
+  // with (data-unset) where the form starts with something else. A setting of
+  // the method the job did not use gets what the form starts with.
   [...form.elements].forEach((field) => {
-    if (!field.name || UNLOADABLE_FIELDS.has(field.name) || field.name in job.request) return;
+    if (!field.name || UNLOADABLE_FIELDS.has(field.name)) return;
+    if (field.name in job.request && !unused.has(field.name)) return;
     if (field.type === 'checkbox') field.checked = field.defaultChecked;
     else if (field.tagName === 'SELECT') field.selectedIndex = Math.max(0, [...field.options].findIndex((option) => option.defaultSelected));
-    else field.value = field.dataset.unset ?? field.defaultValue;
+    else field.value = unused.has(field.name) ? field.defaultValue : (field.dataset.unset ?? field.defaultValue);
   });
   Object.entries(job.request).forEach(([key, value]) => {
     const field = form.elements[key];
     // Fields the other channel's form doesn't have are simply not its business.
-    if (UNLOADABLE_FIELDS.has(key) || value === undefined || !field) return;
+    if (UNLOADABLE_FIELDS.has(key) || unused.has(key) || key === 'seed_trials' || value === undefined || !field) return;
     if (field.type === 'checkbox') field.checked = Boolean(value);
     // null means the job left it unset, so clear whatever is in the form now.
     else field.value = value === null ? '' : value;
   });
+  // A job with a seed source also records the sets it took from it; only sets
+  // typed by hand go back into the field.
+  if (form.elements.seed_trials) {
+    const typed = !job.request.seed_source && job.request.seed_trials?.length ? job.request.seed_trials : [];
+    form.elements.seed_trials.value = typed.map(formatSeedSet).join('\n');
+  }
   showView(target.view);
-  // Setting .checked or .value fires no events, so what depends on them needs a nudge.
-  syncLowVramMoe();
+  // Setting .checked or .value fires no events, so what depends on them needs a
+  // nudge; syncModifier also brings low-VRAM MoE's export choice in line.
+  syncModifier();
   target.sides.forEach((side) => detectDatasetConfigs(side));
   form.scrollIntoView({ behavior: 'smooth', block: 'start' });
   toast(t('settingsLoaded'));
@@ -688,10 +866,31 @@ function formPayload(form) {
   if (!values.hf_token) delete values.hf_token;
   if (!values.response_prefix) delete values.response_prefix;
   if (!values.seed_source) delete values.seed_source;
+  // Typed seed sets go out as the list the server takes, and only without a
+  // seed source (the field is disabled then, and the server refuses both).
+  delete values.seed_trials;
+  const typedSeeds = form.elements.seed_trials;
+  if (typedSeeds && !typedSeeds.disabled && !values.seed_source && typedSeeds.value.trim()) {
+    const parsed = parseSeedTrials(typedSeeds.value);
+    if (parsed.error) throw new Error(parsed.error);
+    values.seed_trials = parsed.sets;
+  }
   // Blank means "not set": the server then uses its default (no config, no
   // evaluation dataset of its own, the "text" column).
   ['good_config', 'bad_config', 'good_eval_dataset', 'good_eval_config', 'good_eval_column', 'bad_eval_dataset', 'bad_eval_config', 'bad_eval_column']
     .forEach((key) => { if (!values[key] || !values[key].trim()) delete values[key]; });
+  // Only the master form has a method. The server refuses Abliteration's
+  // settings on an ARA job (the form's weight limit of 2 among them), so only
+  // the chosen method's go out and the server's defaults stand for the rest.
+  if (form.elements.modifier) {
+    const ara = values.modifier === 'ara';
+    if (ara) {
+      values.ara_modifier_preserve_row_magnitudes = form.elements.ara_modifier_preserve_row_magnitudes.checked;
+      MODIFIER_FIELDS.ara.filter((key) => key !== 'ara_modifier_preserve_row_magnitudes')
+        .forEach((key) => { values[key] = Number(form.elements[key].value); });
+    }
+    MODIFIER_FIELDS[ara ? 'abliteration' : 'ara'].forEach((key) => { delete values[key]; });
+  }
   return values;
 }
 
@@ -965,7 +1164,44 @@ function syncLowVramMoe() {
   exportSelect.querySelector('option[value="merge"]').disabled = enabled;
 }
 $('#lowVramMoe').addEventListener('change', syncLowVramMoe);
-syncLowVramMoe();
+// The method decides which settings apply. The other method's are disabled,
+// keeping what they hold for a switch back, and stay out of the job; ARA's own
+// show only with ARA, and each Abliteration setting says why it is off.
+function syncModifier() {
+  const form = $('#jobForm');
+  const modifier = form.elements.modifier.value;
+  const ara = modifier === 'ara';
+  form.querySelectorAll('[data-modifier-only]').forEach((element) => { element.hidden = element.dataset.modifierOnly !== modifier; });
+  MODIFIER_FIELDS.ara.forEach((name) => { form.elements[name].disabled = !ara; });
+  MODIFIER_FIELDS.abliteration.forEach((name) => { form.elements[name].disabled = ara; });
+  form.querySelectorAll('[data-ara-note]').forEach((note) => { note.hidden = !ara; });
+  // Retarget data-i18n so a later language switch keeps the right text.
+  const help = $('#modifierHelp');
+  help.dataset.i18n = ara ? 'modifierHelpAra' : 'modifierHelpAbliteration';
+  help.textContent = t(help.dataset.i18n);
+  syncLowVramMoe();
+  renderSeedSources();
+  // The list may not have changed, but the names the typed sets may use did.
+  syncSeedTrials();
+}
+$('#modifierSelect').addEventListener('change', syncModifier);
+$('#seedSource').addEventListener('change', syncSeedTrials);
+$('#seedTrials').addEventListener('input', syncSeedTrials);
+// The template only puts ARA's names on a new line; the values are the user's.
+$('#seedTemplateButton').addEventListener('click', () => {
+  const typed = $('#seedTrials');
+  const template = ARA_SEED_NAMES.map((name) => `${name}=`).join(', ');
+  typed.value = typed.value.trim() ? `${typed.value.replace(/\s+$/, '')}\n${template}` : template;
+  typed.focus();
+  syncSeedTrials();
+});
+syncModifier();
+// A field the browser refuses inside the closed advanced section could not
+// show its message, and the job would silently not start.
+$('#jobForm').addEventListener('invalid', (event) => {
+  const details = event.target.closest('details');
+  if (details) details.open = true;
+}, true);
 bindJobForm({ formId: '#araJobForm', buttonId: '#araSubmitButton', quantNoticeId: '#araQuantNotice', tokenHelpId: '#araHfTokenHelp' });
 // The ARA LoRA rank only applies while ARA LoRA mode is active, which itself
 // requires ARA to be enabled.
@@ -1011,6 +1247,7 @@ async function openTrialsModal() {
 $('#exportTrialsButton').addEventListener('click', openTrialsModal);
 initTrialChart();
 ollamaModels.init();
+hfUpload.init();
 $('#loadSettingsButton').addEventListener('click', () => {
   const job = state.jobs.find((entry) => entry.id === state.selectedId);
   if (job) loadJobSettings(job);
@@ -1183,6 +1420,170 @@ $('#evalCancelButton').addEventListener('click', async () => {
   if (!window.confirm('確定取消目前的評測？')) return;
   try { await api('/api/evals/cancel', { method: 'POST' }); await refreshEvalTask(); await refreshEvals(); toast('已取消評測'); }
   catch (error) { toast(error?.message || error); }
+});
+
+// The transfer speed limit on the settings page (GET/PUT /api/settings/network).
+// The form holds what is stored: it is filled when the page opens and when a
+// save answers, never by the polls, so they cannot overwrite what is being
+// typed. The polls (2 seconds after each answer, only while the page is open
+// and the tab visible) bring the live read-out and whether the limit can work.
+const NETWORK_POLL_MS = 2000;
+const network = { status: null, error: null, fill: true, loaded: false, saving: false, request: 0, timer: 0 };
+const networkPageOpen = () => $('#settingsView').classList.contains('active');
+const networkLimitFields = () => [[$('#netDownloadLimit'), $('#netDownloadMbps')], [$('#netUploadLimit'), $('#netUploadMbps')]];
+
+function formatNetworkNumber(value, fixed = false) {
+  return new Intl.NumberFormat(state.locale, { minimumFractionDigits: fixed ? 2 : 0, maximumFractionDigits: 2 }).format(value);
+}
+
+// What a typed cap is in Mbps (1 MB = 1,000,000 bytes), or why it is not one;
+// the bounds are the input's own, which the browser also enforces on save.
+function networkMbpsText(input) {
+  if (!input.validity.valid) return t('netOutOfRange', { min: formatNetworkNumber(Number(input.min)), max: formatNetworkNumber(Number(input.max)) });
+  if (input.value.trim() === '') return t('netNoCap');
+  return t('netMbps', { mbps: formatNetworkNumber(Number(input.value) * 8) });
+}
+
+function renderNetworkMbps() {
+  networkLimitFields().forEach(([input, note]) => { note.textContent = networkMbpsText(input); });
+}
+
+function fillNetworkForm(status) {
+  const form = $('#networkForm');
+  form.elements.enabled.checked = Boolean(status.enabled);
+  form.elements.download_limit_mb_s.value = status.download_limit_mb_s ?? '';
+  form.elements.upload_limit_mb_s.value = status.upload_limit_mb_s ?? '';
+  renderNetworkMbps();
+}
+
+// Where the limit cannot work it cannot be switched on; a limit stored on
+// before that can still be switched off, and then stays off.
+function syncNetworkSwitch() {
+  const box = $('#netEnabled');
+  box.disabled = network.status?.available === false && !box.checked;
+}
+
+// Saving before the stored values have come in would overwrite them with blanks.
+function syncNetworkSaveButton() {
+  $('#netSaveButton').disabled = !network.loaded || network.saving;
+}
+
+function renderNetworkLive() {
+  const status = network.status;
+  syncNetworkSwitch();
+  const unavailable = $('#netUnavailable');
+  unavailable.hidden = status?.available !== false;
+  // The server's reason is a zh-TW sentence; the lead-in is in the page's language.
+  unavailable.textContent = unavailable.hidden ? '' : [t('netUnavailable'), status.unavailable_reason].filter(Boolean).join(' ');
+  const error = $('#netLiveError');
+  error.hidden = !network.error;
+  error.textContent = network.error ? t('netLiveError', { error: network.error }) : '';
+  // After a failed poll the last numbers would pass for current ones.
+  const live = network.error ? null : status;
+  const badge = $('#netActiveBadge');
+  badge.className = `status-badge ${live?.active ? 'running' : 'idle'}`;
+  badge.textContent = live ? t(live.active ? 'netActive' : (live.enabled ? 'netNotRunning' : 'netOff')) : '—';
+  [['#netDownloadRate', '#netDownloadRateMbps', 'download_rate_mb_s'], ['#netUploadRate', '#netUploadRateMbps', 'upload_rate_mb_s']].forEach(([rate, mbps, key]) => {
+    const value = Number(live?.[key]);
+    const known = Boolean(live) && Number.isFinite(value);
+    $(rate).textContent = known ? `${formatNetworkNumber(value, true)} MB/s` : '—';
+    $(mbps).textContent = known ? `${formatNetworkNumber(value * 8)} Mbps` : '';
+  });
+  const connections = Number(live?.connections);
+  $('#netConnections').textContent = live && Number.isFinite(connections) ? formatNetworkNumber(connections) : '—';
+  // While the limiter runs, a command started in the container can be pointed
+  // at it by hand. Unchanged text is not rewritten, so a poll keeps a selection.
+  const proxy = live?.proxy_url || '';
+  $('#netProxy').hidden = !proxy;
+  const example = proxy ? `docker exec -e HTTPS_PROXY=${proxy} <container> hf upload …` : '';
+  if ($('#netProxyUrl').textContent !== proxy) $('#netProxyUrl').textContent = proxy;
+  if ($('#netProxyExample').textContent !== example) $('#netProxyExample').textContent = example;
+}
+
+// The clipboard API needs a secure page; over plain http from another machine
+// the command is selected instead, for the user to copy.
+async function copyNetworkProxyExample() {
+  const example = $('#netProxyExample');
+  try {
+    await navigator.clipboard.writeText(example.textContent);
+    toast(t('netCopied'));
+  } catch (_) {
+    window.getSelection().selectAllChildren(example);
+    toast(t('netCopyFailed'));
+  }
+}
+
+// One GET. `announce` toasts a failure: on opening the page, not on every poll.
+async function refreshNetworkSettings(announce = false) {
+  const requestId = ++network.request;
+  try {
+    const status = await api('/api/settings/network');
+    if (requestId !== network.request) return;
+    network.status = status;
+    network.error = null;
+    if (network.fill) { fillNetworkForm(status); network.fill = false; network.loaded = true; }
+  } catch (error) {
+    if (requestId !== network.request) return;
+    network.error = error?.message || String(error);
+    if (announce) toast(t('netLoadError', { error: network.error }));
+  }
+  syncNetworkSaveButton();
+  renderNetworkLive();
+}
+
+function stopNetworkPolling() {
+  window.clearTimeout(network.timer);
+  network.timer = 0;
+}
+
+function scheduleNetworkPoll() {
+  stopNetworkPolling();
+  if (document.hidden || !networkPageOpen()) return;
+  network.timer = window.setTimeout(async () => {
+    network.timer = 0;
+    await refreshNetworkSettings();
+    scheduleNetworkPoll();
+  }, NETWORK_POLL_MS);
+}
+
+async function openNetworkSettings() {
+  stopNetworkPolling();
+  // Opening the page shows what is stored, not what was typed and left unsaved.
+  network.fill = true;
+  await refreshNetworkSettings(true);
+  scheduleNetworkPoll();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopNetworkPolling();
+  else if (networkPageOpen()) refreshNetworkSettings().then(scheduleNetworkPoll);
+});
+networkLimitFields().forEach(([input]) => input.addEventListener('input', renderNetworkMbps));
+$('#netEnabled').addEventListener('change', syncNetworkSwitch);
+$('#netProxyCopy').addEventListener('click', copyNetworkProxyExample);
+$('#networkForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  // An empty field is no cap in that direction, which is not a cap of 0.
+  const limit = (input) => (input.value.trim() === '' ? null : Number(input.value));
+  const body = {
+    enabled: form.elements.enabled.checked,
+    download_limit_mb_s: limit(form.elements.download_limit_mb_s),
+    upload_limit_mb_s: limit(form.elements.upload_limit_mb_s),
+  };
+  const wasEnabled = Boolean(network.status?.enabled);
+  const button = $('#netSaveButton');
+  network.saving = true; syncNetworkSaveButton(); button.textContent = t('netSaving');
+  try {
+    const status = await api('/api/settings/network', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    // A poll sent before the save would bring back the state before it.
+    network.request += 1;
+    Object.assign(network, { status, error: null, fill: false, loaded: true });
+    fillNetworkForm(status);
+    renderNetworkLive();
+    toast(t(status.enabled ? (wasEnabled ? 'netSavedApplied' : 'netSavedOn') : (wasEnabled ? 'netSavedOff' : 'netSaved')));
+  } catch (error) { toast(error.message); }
+  finally { network.saving = false; syncNetworkSaveButton(); button.textContent = t('netSave'); }
 });
 
 async function initialize() {

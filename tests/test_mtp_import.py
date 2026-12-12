@@ -745,7 +745,9 @@ def test_the_page_has_the_toggle_and_every_language_has_its_strings():
     for element in ("ollamaIncludeMtp", "ollamaMtpNote", "ollamaMtpField"):
         assert f'id="{element}"' in page
     assert 'name="include_mtp"' in page
-    assert re.findall(r"\?v=([\w-]+)", page) == ["20261211-2"] * 5
+    # Every static asset carries the same, current version tag.
+    versions = re.findall(r"\?v=([\w-]+)", page)
+    assert len(versions) >= 5 and set(versions) == {"20261212-3"}
     keys = set(re.findall(r"'(mtp\w+|includeMtp\w*)'", application)) | set(re.findall(r'data-i18n="(includeMtp\w*)"', page))
     assert {"includeMtp", "includeMtpHelp", "mtpFromBase", "mtpReasonNoBase", "mtpReasonGgufFile"} <= keys
     blocks = re.split(r"\n  '?(?:zh-TW|zh-CN|en|ja)'?: \{", catalog)[1:]

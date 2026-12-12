@@ -1,0 +1,48 @@
+diff --git a/src/heretic/modifiers/ara.py b/src/heretic/modifiers/ara.py
+index 46bff2c..b2f1813 100644
+--- a/src/heretic/modifiers/ara.py
++++ b/src/heretic/modifiers/ara.py
+@@ -16,6 +16,7 @@ from peft.tuners.lora.layer import Linear
+ from pydantic import (
+     BaseModel,
+     Field,
++    NonNegativeFloat,
+     PositiveInt,
+ )
+ from torch import Tensor
+@@ -107,6 +108,26 @@ class Settings(BaseModel):
+         description="Number of past updates to store for approximating the Hessian matrix in the L-BFGS optimizer.",
+     )
+ 
++    tolerance_grad: NonNegativeFloat = Field(
++        default=1e-7,
++        description=(
++            "Termination tolerance of the L-BFGS optimizer on the largest absolute gradient: "
++            "an optimization step ends as soon as no gradient is larger. A module whose gradient "
++            "starts out that small is left unedited, which happens with small loss weights "
++            "(such as a small steer_bad_behavior_weight). The default is PyTorch's; "
++            "0 only stops at a gradient of exactly zero."
++        ),
++    )
++
++    tolerance_change: NonNegativeFloat = Field(
++        default=1e-9,
++        description=(
++            "Termination tolerance of the L-BFGS optimizer on the change of the loss and of "
++            "the weights between iterations. The default is PyTorch's; 0 only stops when "
++            "nothing changes at all."
++        ),
++    )
++
+     print_loss: bool = Field(
+         default=False,
+         description="Whether to print the loss value for each L-BFGS optimization step.",
+@@ -366,6 +387,8 @@ class ARA(Modifier[Parameters]):
+                         [lora_A, lora_B],
+                         lr=self.settings.learning_rate,
+                         max_iter=self.settings.max_iter,
++                        tolerance_grad=self.settings.tolerance_grad,
++                        tolerance_change=self.settings.tolerance_change,
+                         history_size=self.settings.history_size,
+                         line_search_fn="strong_wolfe",
+                     )
