@@ -1923,8 +1923,8 @@ class OllamaImportManager:
         if plan.origin == "source":
             self._log(
                 item,
-                f"MTP head：此模型的權重已有 {len(plan.tensors)} 個 mtp.* 張量（{format_bytes(plan.size)}），"
-                "直接轉換，不加 --no-mtp",
+                f"MTP head：會帶入。此模型的權重已有 {len(plan.tensors)} 個 mtp.* 張量（{format_bytes(plan.size)}），"
+                "轉換時一併寫進 GGUF（轉換器預設就會帶入，所以指令不需要額外參數）",
             )
         else:
             self._log(
