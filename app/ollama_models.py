@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""List, inspect and delete the models of an Ollama server without ever waiting long.
+"""List, inspect, rename and delete the models of an Ollama server without ever waiting long.
 
 The model manager on the Ollama page talks to a server that may be slow, down,
 behind a name that does not resolve, or not Ollama at all, and none of that may
@@ -16,6 +16,12 @@ hang the WebUI. Every call runs in a worker thread under one overall deadline:
 - endpoints await the worker without holding a thread of their own, the same
   question to the same address shares one worker, and when the workers are all
   busy a call answers at once rather than queueing.
+
+Ollama has no rename. A rename is /api/copy to the new name (only a second
+manifest over the same blobs, so it takes no disk) and then /api/delete of the
+old name, both under the one deadline. Which request the worker had reached when
+something failed tells whether the model is untouched, may exist under the new
+name too, or exists under the new name and perhaps still the old one.
 
 `OllamaClient` in ollama_import.py is not used: its socket timeout bounds each
 read rather than the whole call, and its default (a day) is meant for blob uploads.
@@ -36,11 +42,14 @@ import time
 from collections.abc import Callable
 from urllib.parse import quote, urlsplit
 
-DEFAULT_TIMEOUTS = {"list": 5.0, "show": 8.0, "delete": 30.0}
+from .ollama_import import ollama_model_name_error
+
+DEFAULT_TIMEOUTS = {"list": 5.0, "show": 8.0, "delete": 30.0, "rename": 30.0}
 TIMEOUT_VARIABLES = {
     "list": "OLLAMA_MANAGER_LIST_TIMEOUT",
     "show": "OLLAMA_MANAGER_SHOW_TIMEOUT",
     "delete": "OLLAMA_MANAGER_DELETE_TIMEOUT",
+    "rename": "OLLAMA_MANAGER_RENAME_TIMEOUT",
 }
 TIMEOUT_RANGE = (0.5, 600.0)
 # Workers that may be talking to Ollama at once, in all and per address. A
@@ -61,6 +70,9 @@ TEXT_LIMIT = 4000
 # delete must be able to name the model exactly).
 SHORT_TEXT_LIMIT = 300
 MODEL_NAME_LIMIT = 500
+# Ollama's rule for each part of a name (types/model/name.go isValidPart): an
+# ASCII letter, digit or "_", then those, "-" and "."; a namespace takes no ".".
+NAME_PART_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 PHASE_LABELS = {
     "resolve": "解析主機名稱",
@@ -108,7 +120,9 @@ class OllamaAnswerError(Exception):
         self.error = error
 
 
-class DeleteRefused(Exception):
+class Refused(Exception):
+    """The manager declines a delete or rename: the endpoint's HTTP status and answer."""
+
     def __init__(self, status_code: int, status: str, message: str) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -151,6 +165,35 @@ def validate_model_name(name: str) -> str:
         raise ValueError(f"模型名稱不可超過 {MODEL_NAME_LIMIT} 字元")
     if any(ord(character) < 0x20 or ord(character) == 0x7F for character in name):
         raise ValueError("模型名稱不可包含控制字元")
+    return name
+
+
+def validate_new_model_name(value) -> str:
+    """The name a model is renamed to, stripped; ValueError in zh-TW for a name
+    Ollama would refuse.
+
+    A registry host with a port (localhost:5000/...) is refused too: the ":"
+    only separates the tag here, as in ollama_model_name_error.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("請輸入新的模型名稱")
+    name = validate_model_name(value.strip())
+    error = ollama_model_name_error(name)
+    if error:
+        raise ValueError(error)
+    body, colon, tag = name.partition(":")
+    if colon and not tag:
+        # ollama_model_name_error skips an empty tag; Ollama refuses "model:".
+        raise ValueError("Ollama 名稱不可包含空白的段（連續的 / 或 :）")
+    if "/" in tag:
+        raise ValueError("名稱中的 : 只能用在最後一段，分隔模型名與 tag")
+    parts = body.split("/")  # one to three parts, none empty: checked above
+    labels = ("registry 主機", "namespace", "模型名")[-len(parts):]
+    for label, part in [*zip(labels, parts), *([("tag", tag)] if colon else [])]:
+        if not NAME_PART_PATTERN.fullmatch(part):
+            raise ValueError(f"{label}「{part}」只能包含英文字母、數字、_、. 與 -，並以字母、數字或 _ 開頭")
+        if label == "namespace" and "." in part:
+            raise ValueError(f"namespace「{part}」不可包含 .（Ollama 只允許模型名與 tag 有 .）")
     return name
 
 
@@ -626,7 +669,8 @@ class OllamaModelService:
         max_workers_per_address: int = MAX_WORKERS_PER_ADDRESS,
     ) -> None:
         self.default_base_url = default_base_url
-        self.timeouts = dict(timeouts or timeouts_from_env())
+        # A caller's own deadlines; a kind it leaves out keeps its default.
+        self.timeouts = {**DEFAULT_TIMEOUTS, **timeouts} if timeouts else timeouts_from_env()
         self._in_use = in_use or dict
         self.max_workers = max_workers
         self.max_workers_per_address = max_workers_per_address
@@ -800,11 +844,11 @@ class OllamaModelService:
             entries = [item for item in tags if isinstance(item, dict)] if isinstance(tags, list) else []
             match = next((item for item in entries if name in (item.get("name"), item.get("model"))), None)
             if match is None:
-                raise DeleteRefused(404, "not_found", f"Ollama 上沒有名稱完全相符的模型：{name}")
+                raise Refused(404, "not_found", f"Ollama 上沒有名稱完全相符的模型：{name}")
             # Checked again here: a task may have started since the request came in.
             reason = self.in_use().get(canonical_model_name(name))
             if reason:
-                raise DeleteRefused(409, "in_use", reason)
+                raise Refused(409, "in_use", reason)
             deadline.step = "delete"
             status, body = exchange(target, "DELETE", "/api/delete", {"model": name, "name": name}, deadline)
             check_answer(status, body)
@@ -814,7 +858,7 @@ class OllamaModelService:
         try:
             worker = self._start("delete", target, ("delete", target.address, name), work)
             result = await self._wait(worker)
-        except DeleteRefused as exc:
+        except Refused as exc:
             return exc.status_code, {"status": exc.status, "detail": exc.message, "name": name,
                                      **self._outcome(target, "delete", started)}
         except OllamaUnreachable as exc:
@@ -838,3 +882,106 @@ class OllamaModelService:
                          **self._outcome(target, "delete", started),
                          "detail": f"Ollama 在{during}時回應錯誤：{exc.message}"}
         return 200, {**result, **self._outcome(target, "delete", started)}
+
+    async def rename_model(self, base_url: str | None, name: str, new_name: str) -> tuple[int, dict]:
+        """Rename a model whose name is exactly one Ollama lists right now, to a
+        name no listed model has: /api/copy, then /api/delete of the old name.
+
+        Returns the HTTP status for the endpoint and its body.
+        """
+        target = self.target(base_url)
+        name = validate_model_name(name)
+        new_name = validate_new_model_name(new_name)
+        source_key, target_key = canonical_model_name(name), canonical_model_name(new_name)
+        if source_key == target_key:
+            # Ollama would copy onto the model itself, and the delete would then remove it.
+            raise ValueError("新名稱與目前名稱相同：Ollama 比對名稱時不分大小寫，沒寫 tag 視為 :latest，"
+                             "只改大小寫或只加上、拿掉 :latest 不算改名")
+        names = {"name": name, "new_name": new_name}
+        started = time.monotonic()
+
+        def in_use_reason() -> str | None:
+            in_use = self.in_use()
+            return in_use.get(source_key) or in_use.get(target_key)
+
+        reason = in_use_reason()
+        if reason:
+            return 409, {"status": "in_use", "detail": reason, **names,
+                         **self._outcome(target, "rename", started)}
+
+        def work(deadline: _Deadline) -> dict:
+            deadline.step = "tags"
+            tags = request_json(target, "GET", "/api/tags", None, deadline).get("models")
+            entries = [item for item in tags if isinstance(item, dict)] if isinstance(tags, list) else []
+            match = next((item for item in entries if name in (item.get("name"), item.get("model"))), None)
+            if match is None:
+                raise Refused(404, "not_found", f"Ollama 上沒有名稱完全相符的模型：{name}")
+            # /api/copy overwrites a model of the destination's name, matched as
+            # canonical_model_name matches: such a name is refused, never replaced.
+            taken = next((
+                listed for item in entries for listed in (item.get("name"), item.get("model"))
+                if isinstance(listed, str) and listed.strip() and canonical_model_name(listed) == target_key
+            ), None)
+            if taken is not None:
+                raise Refused(409, "exists", f"Ollama 上已經有名為 {taken} 的模型（Ollama 比對名稱時不分大小寫，"
+                                             "沒寫 tag 視為 :latest）；改名不會覆蓋既有的模型，請換一個名稱或先刪除它")
+            # Checked again here: a task may have started since the request came in.
+            reason = in_use_reason()
+            if reason:
+                raise Refused(409, "in_use", reason)
+            deadline.step = "copy"
+            status, body = exchange(
+                target, "POST", "/api/copy", {"source": name, "destination": new_name}, deadline
+            )
+            check_answer(status, body)
+            # From here on the model exists under the new name.
+            deadline.step = "delete"
+            status, body = exchange(target, "DELETE", "/api/delete", {"model": name, "name": name}, deadline)
+            check_answer(status, body)
+            return {"status": "ok", **names, "size": _integer(match.get("size"))}
+
+        worker = None
+        try:
+            worker = self._start("rename", target, ("rename", target.address, name, new_name), work)
+            result = await self._wait(worker)
+        except Refused as exc:
+            return exc.status_code, {"status": exc.status, "detail": exc.message, **names,
+                                     **self._outcome(target, "rename", started)}
+        except OllamaUnreachable as exc:
+            outcome = self._outcome(target, "rename", started)
+            step = worker.deadline.step if worker is not None else ""
+            sent = worker is not None and worker.deadline.phase in ("send", "receive")
+            if step == "delete":
+                if sent:
+                    detail = (f"模型已複製為新名稱 {new_name}，但刪除舊名稱 {name} 的要求沒有收到 Ollama 的確認"
+                              f"（{exc.message}）；舊名稱可能已刪除，也可能還在，請重新整理清單，"
+                              "若仍在可以從清單中刪除它（兩個名稱共用同一份模型檔，不多佔空間）")
+                else:
+                    detail = (f"模型已複製為新名稱 {new_name}，但無法送出刪除舊名稱 {name} 的要求"
+                              f"（{exc.message}）；舊名稱沒有刪除，可以從清單中刪除它"
+                              "（兩個名稱共用同一份模型檔，不多佔空間）")
+                return 504, {**self._unreachable(exc), "status": "partial", **names, **outcome,
+                             "detail": detail}
+            if step == "copy" and sent:
+                return 504, {
+                    **self._unreachable(exc), "status": "unknown", **names, **outcome,
+                    "detail": f"已送出複製要求，但沒有收到 Ollama 的確認（{exc.message}）；"
+                              f"新名稱 {new_name} 可能已建立，也可能沒有，舊名稱 {name} 沒有刪除；"
+                              "請重新整理清單確認",
+                }
+            return 503, {**self._unreachable(exc), **names, **outcome,
+                         "detail": f"找不到 Ollama：{exc.message}"}
+        except OllamaAnswerError as exc:
+            outcome = self._outcome(target, "rename", started)
+            step = worker.deadline.step if worker is not None else ""
+            if step == "delete":
+                return 502, {**self._answer_error(exc), "status": "partial", **names, **outcome,
+                             "detail": f"模型已複製為新名稱 {new_name}，但 Ollama 在刪除舊名稱 {name} 時回應錯誤："
+                                       f"{exc.message}；舊名稱沒有刪除，可以從清單中刪除它"
+                                       "（兩個名稱共用同一份模型檔，不多佔空間）"}
+            if step == "copy":
+                detail = f"Ollama 在複製時回應錯誤：{exc.message}；模型沒有改名"
+            else:
+                detail = f"Ollama 在取得模型清單時回應錯誤：{exc.message}"
+            return 502, {**self._answer_error(exc), **names, **outcome, "detail": detail}
+        return 200, {**result, **self._outcome(target, "rename", started)}

@@ -332,9 +332,21 @@ details[open] .chevron { transform: rotate(180deg); }
 .ollama-text summary:hover { color: var(--ink-muted); }
 .ollama-text summary small { color: var(--ink-tertiary); font-size: 11px; }
 .ollama-text pre { max-height: 280px; margin: 8px 0 0; padding: 10px 12px; overflow: auto; color: var(--ink-muted); background: var(--surface-1); border: 1px solid var(--hairline); border-radius: 8px; white-space: pre-wrap; word-break: break-word; font: 11px/1.55 ui-monospace, "SFMono-Regular", Consolas, monospace; }
-.ollama-delete-modal code { white-space: normal; word-break: break-all; }
+.ollama-delete-modal code, .ollama-rename-modal code { white-space: normal; word-break: break-all; }
 .ollama-delete-modal .ollama-delete-size { margin: 10px 0 0; color: var(--ink-tertiary); font: 12px/1.4 ui-monospace, "SFMono-Regular", Consolas, monospace; }
-.ollama-delete-modal .ollama-delete-error { margin: 14px 0 0; padding: 10px 12px; color: var(--ink-muted); background: var(--canvas); border: 1px solid var(--hairline); border-left: 2px solid #c47f17; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.ollama-delete-modal .ollama-delete-error, .ollama-rename-modal .ollama-rename-error { margin: 14px 0 0; padding: 10px 12px; color: var(--ink-muted); background: var(--canvas); border: 1px solid var(--hairline); border-left: 2px solid #c47f17; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
+/* Rename: the delete dialog's sibling, with the name field of the push form. */
+.ollama-rename-modal { width: min(480px, 100%); }
+.ollama-rename-modal:focus { outline: none; }
+.ollama-rename-modal .field { margin-top: 16px; }
+.ollama-rename-modal .field input { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 13px; }
+.ollama-rename-modal .field input:disabled { opacity: .45; cursor: not-allowed; }
+.ollama-rename-modal .field small { overflow-wrap: anywhere; }
+.ollama-rename-modal .ollama-rename-notes { margin-top: 14px; }
+.ollama-rename-modal .primary:disabled { cursor: not-allowed; }
+.ollama-rename-modal .secondary:disabled { opacity: .45; cursor: not-allowed; }
+/* A rename that did not fully finish, above the list until dismissed. */
+.ollama-manager-notice { margin-bottom: 12px; }
 @media (max-width: 520px) {
   .ollama-model-main { grid-template-columns: minmax(0, 1fr) auto; padding: 12px; }
   .ollama-model-main .model-icon { display: none; }
@@ -350,7 +362,7 @@ details[open] .chevron { transform: rotate(180deg); }
 .ollama-push-form { display: grid; gap: 12px; }
 .ollama-push-form h3, .ollama-push-head h3 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -.2px; }
 .ollama-push-form .field input { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 13px; }
-.ollama-push-form .field input[aria-invalid="true"] { border-color: #c47f17; }
+.ollama-push-form .field input[aria-invalid="true"], .ollama-rename-modal .field input[aria-invalid="true"] { border-color: #c47f17; }
 .ollama-push-copy-note { margin: 0; padding-left: 8px; color: var(--ink-muted); border-left: 2px solid var(--primary); font-size: 12px; overflow-wrap: anywhere; }
 .ollama-push-account { padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; background: var(--surface-1); border: 1px solid var(--hairline); border-radius: 8px; }
 .ollama-push-account > .ollama-details-note { flex: 1 1 auto; }
@@ -365,8 +377,8 @@ details[open] .chevron { transform: rotate(180deg); }
 .ollama-push-raw span, .ollama-push-log > span { display: block; margin-bottom: 4px; color: var(--ink-tertiary); font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }
 .ollama-push-raw pre, .ollama-push-log pre { max-height: 180px; margin: 0; padding: 8px 10px; overflow: auto; color: var(--ink-muted); background: var(--canvas); border: 1px solid var(--hairline); border-radius: 6px; white-space: pre-wrap; word-break: break-word; font: 11px/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace; }
 .ollama-push-log pre { color: var(--ink-subtle); background: var(--surface-1); }
-.ollama-push-notes { margin: 0; padding-left: 18px; color: var(--ink-tertiary); font-size: 12px; }
-.ollama-push-notes li + li { margin-top: 2px; }
+.ollama-push-notes, .ollama-rename-notes { margin: 0; padding-left: 18px; color: var(--ink-tertiary); font-size: 12px; }
+.ollama-push-notes li + li, .ollama-rename-notes li + li { margin-top: 2px; }
 .ollama-push-alert { margin: 0; padding-left: 8px; color: var(--ink-muted); border-left: 2px solid #c47f17; font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .ollama-push-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .ollama-push-actions button, .ollama-push-copy button, .ollama-push-cancel button { min-height: 34px; padding: 6px 12px; font-size: 13px; }
@@ -376,8 +388,8 @@ details[open] .chevron { transform: rotate(180deg); }
 .ollama-push-head { display: flex; align-items: center; gap: 10px; }
 .ollama-push-head h3 { min-width: 0; flex: 1 1 auto; outline: none; }
 .ollama-push-percent { flex: 0 0 auto; color: var(--ink-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
-.ollama-push-names { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
-.ollama-push-names code { min-width: 0; color: var(--ink); font: 12px/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
+.ollama-push-names, .ollama-state .ollama-notice-names { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.ollama-push-names code, .ollama-state .ollama-notice-names code { min-width: 0; color: var(--ink); font: 12px/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace; overflow-wrap: anywhere; }
 .ollama-push-arrow { color: var(--ink-tertiary); }
 .ollama-push-meta { font-size: 11px; }
 .ollama-push .progress-track { border-radius: 2px; overflow: hidden; }
@@ -395,9 +407,9 @@ details[open] .chevron { transform: rotate(180deg); }
 .ollama-push-cancel { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
 .ollama-push-cancel p { min-width: 0; flex: 1 1 240px; margin: 0; color: var(--ink-subtle); font-size: 12px; }
 @media (max-width: 520px) {
-  /* Three buttons leave a phone no room for the name: they go to a line of their own. */
+  /* Four buttons leave a phone no room for the name: they go to a line of their own. */
   .ollama-model-main { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .ollama-model-actions { justify-content: flex-end; }
+  .ollama-model-actions { flex-wrap: wrap; justify-content: flex-end; }
   .ollama-push { padding: 14px; }
   .ollama-push-form-region { padding: 12px; }
   .ollama-push-actions { flex-direction: column-reverse; align-items: stretch; }

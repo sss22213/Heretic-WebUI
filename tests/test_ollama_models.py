@@ -1,7 +1,8 @@
 """The Ollama model manager: its deadline in every way a server can fail,
-what it makes of Ollama's answers, and when it refuses to delete."""
+what it makes of Ollama's answers, and when it refuses to delete or rename."""
 
 import asyncio
+import copy
 import json
 import socket
 import threading
@@ -18,12 +19,13 @@ from app.ollama_models import (
     canonical_model_name,
     summarize_models,
     timeouts_from_env,
+    validate_new_model_name,
 )
 
 # Every failure case must come back within its deadline plus this.
 MARGIN = 0.75
 DEADLINE = 1.0
-FAST = {"list": DEADLINE, "show": DEADLINE, "delete": DEADLINE}
+FAST = {"list": DEADLINE, "show": DEADLINE, "delete": DEADLINE, "rename": DEADLINE}
 
 
 def run(coroutine):
@@ -98,16 +100,22 @@ SHOW = {
 
 
 class FakeOllama:
-    """A local Ollama stand-in that records what it was asked."""
+    """A local Ollama stand-in that records what it was asked.
+
+    Its models are its own copy of TAGS: /api/copy adds one (replacing a model
+    of the same name, as Ollama does) and /api/delete removes one.
+    """
 
     def __init__(self, routes=None):
         self.requests = []
+        self.models = copy.deepcopy(TAGS["models"])
         self.routes = {
-            ("GET", "/api/tags"): (200, TAGS),
+            ("GET", "/api/tags"): lambda handler: (200, {"models": self.models}),
             ("GET", "/api/ps"): (200, PS),
             ("GET", "/api/version"): (200, {"version": "0.40.21"}),
             ("POST", "/api/show"): (200, SHOW),
-            ("DELETE", "/api/delete"): (200, None),
+            ("POST", "/api/copy"): self.copy_model,
+            ("DELETE", "/api/delete"): self.delete_model,
         }
         self.routes.update(routes or {})
         fake = self
@@ -121,7 +129,8 @@ class FakeOllama:
             def _handle(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length) if length else b""
-                fake.requests.append((self.command, self.path, json.loads(body) if body else None))
+                self.payload = json.loads(body) if body else None
+                fake.requests.append((self.command, self.path, self.payload))
                 route = fake.routes.get((self.command, self.path), (404, {"error": "not found"}))
                 if callable(route):
                     route = route(self)
@@ -158,6 +167,36 @@ class FakeOllama:
 
     def paths(self, method=None):
         return [path for command, path, _ in self.requests if method in (None, command)]
+
+    def names(self):
+        return [item["name"] for item in self.models if isinstance(item, dict) and "name" in item]
+
+    def _find(self, name):
+        # Ollama matches a name case aside, with ":latest" implied.
+        wanted = canonical_model_name(name or "")
+        return next((item for item in self.models
+                     if isinstance(item, dict) and "name" in item and canonical_model_name(item["name"]) == wanted),
+                    None)
+
+    def copy_model(self, handler):
+        source, destination = handler.payload.get("source"), handler.payload.get("destination")
+        found = self._find(source)
+        if found is None:
+            return 404, {"error": f"model '{source}' not found"}
+        replaced = self._find(destination)
+        if replaced is not None:
+            self.models.remove(replaced)
+        shown = destination if ":" in destination.rsplit("/", 1)[-1] else destination + ":latest"
+        self.models.append({**copy.deepcopy(found), "name": shown, "model": shown})
+        return 200, None
+
+    def delete_model(self, handler):
+        name = handler.payload.get("model") or handler.payload.get("name")
+        found = self._find(name)
+        if found is None:
+            return 404, {"error": f"model '{name}' not found"}
+        self.models.remove(found)
+        return 200, None
 
 
 @contextmanager
@@ -243,14 +282,31 @@ def assert_unreachable_in_time(result, elapsed, *reasons):
 
 
 def test_timeouts_default_and_follow_the_environment():
-    assert timeouts_from_env({}) == {"list": 5.0, "show": 8.0, "delete": 30.0}
+    assert timeouts_from_env({}) == {"list": 5.0, "show": 8.0, "delete": 30.0, "rename": 30.0}
     assert timeouts_from_env({
         "OLLAMA_MANAGER_LIST_TIMEOUT": "2.5",
         "OLLAMA_MANAGER_SHOW_TIMEOUT": "nonsense",
         "OLLAMA_MANAGER_DELETE_TIMEOUT": "0",
-    }) == {"list": 2.5, "show": 8.0, "delete": 30.0}
-    clamped = timeouts_from_env({"OLLAMA_MANAGER_LIST_TIMEOUT": "0.01", "OLLAMA_MANAGER_SHOW_TIMEOUT": "1e9"})
-    assert clamped["list"] == 0.5 and clamped["show"] == 600.0
+        "OLLAMA_MANAGER_RENAME_TIMEOUT": "12",
+    }) == {"list": 2.5, "show": 8.0, "delete": 30.0, "rename": 12.0}
+    clamped = timeouts_from_env({"OLLAMA_MANAGER_LIST_TIMEOUT": "0.01", "OLLAMA_MANAGER_SHOW_TIMEOUT": "1e9",
+                                 "OLLAMA_MANAGER_RENAME_TIMEOUT": "-3"})
+    assert clamped["list"] == 0.5 and clamped["show"] == 600.0 and clamped["rename"] == 30.0
+    assert timeouts_from_env({"OLLAMA_MANAGER_RENAME_TIMEOUT": "1e9"})["rename"] == 600.0
+    # A caller's own deadlines without "rename" leave it its default.
+    assert OllamaModelService("http://127.0.0.1:1", timeouts={"list": 1.0}).timeouts["rename"] == 30.0
+
+
+def test_the_rename_deadline_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MANAGER_RENAME_TIMEOUT", "0.6")
+    monkeypatch.setenv("OLLAMA_MANAGER_DELETE_TIMEOUT", "5")
+    with raw_server(never_answer) as url:
+        manager = OllamaModelService(url)
+        assert manager.timeouts["rename"] == 0.6
+        (status, body), elapsed = timed(manager.rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 503 and body["status"] == "unreachable" and body["phase"] == "receive"
+    assert body["timeout"] == 0.6 and body["base_url"] == url
+    assert 0.6 - 0.05 <= elapsed < 0.6 + MARGIN
 
 
 def test_connection_refused_is_not_reachable_at_once():
@@ -376,13 +432,16 @@ def test_error_reply_carries_ollamas_message():
     assert elapsed < DEADLINE + MARGIN
 
 
-def test_show_and_delete_have_their_own_deadline():
+def test_show_delete_and_rename_have_their_own_deadline():
     with raw_server(never_answer) as url:
-        manager = service(url, timeouts={"list": 5.0, "show": 0.6, "delete": 0.8})
+        manager = service(url, timeouts={"list": 5.0, "show": 0.6, "delete": 0.8, "rename": 0.7})
         details, elapsed = timed(manager.show_model(None, "qwen3:8b"))
         assert details["status"] == "unreachable" and elapsed < 0.6 + MARGIN
         (status, body), elapsed = timed(manager.delete_model(None, "qwen3:8b"))
         assert status == 503 and body["status"] == "unreachable" and elapsed < 0.8 + MARGIN
+        (status, body), elapsed = timed(manager.rename_model(None, "qwen3:8b", "qwen3:other"))
+        assert status == 503 and body["status"] == "unreachable" and elapsed < 0.7 + MARGIN
+        assert body["timeout"] == 0.7 and body["name"] == "qwen3:8b" and body["new_name"] == "qwen3:other"
 
 
 def test_busy_workers_answer_at_once_instead_of_queueing():
@@ -610,6 +669,232 @@ def test_delete_reports_ollamas_refusal_and_unknown_outcome():
     assert elapsed < DEADLINE + MARGIN
 
 
+# --- rename ---------------------------------------------------------------------
+
+
+def stall(handler):
+    time.sleep(DEADLINE + 1)
+    return 200, None
+
+
+def test_rename_copies_then_deletes_the_exact_names():
+    with FakeOllama() as fake:
+        manager = service(fake.url)
+        status, body = run(manager.rename_model(None, "user/abliterated:latest", "  user/abliterated-v2.1:Q8_0 "))
+        assert fake.requests == [
+            ("GET", "/api/tags", None),
+            ("POST", "/api/copy", {"source": "user/abliterated:latest", "destination": "user/abliterated-v2.1:Q8_0"}),
+            ("DELETE", "/api/delete", {"model": "user/abliterated:latest", "name": "user/abliterated:latest"}),
+        ]
+        listed = run(manager.list_models(None))
+    assert status == 200
+    assert body["status"] == "ok" and body["size"] == 2_000_000_000
+    assert body["name"] == "user/abliterated:latest" and body["new_name"] == "user/abliterated-v2.1:Q8_0"
+    assert body["base_url"] == fake.url and body["timeout"] == DEADLINE and isinstance(body["elapsed_ms"], int)
+    assert [model["name"] for model in listed["models"]] == ["qwen3:8b", "user/abliterated-v2.1:Q8_0"]
+    assert listed["models"][1]["size"] == 2_000_000_000
+
+
+def test_rename_to_a_name_without_tag_sends_it_as_typed():
+    with FakeOllama() as fake:
+        status, body = run(service(fake.url).rename_model(None, "qwen3:8b", "my_qwen"))
+    assert status == 200 and body["new_name"] == "my_qwen"
+    assert fake.requests[1] == ("POST", "/api/copy", {"source": "qwen3:8b", "destination": "my_qwen"})
+    assert fake.names() == ["user/abliterated:latest", "my_qwen:latest"]
+
+
+@pytest.mark.parametrize("new_name", [
+    "", "   ", "my model", "bad*name", "-leading", ".hidden", "qwen3:-tag", "ns/.model", "ns/model:.tag",
+    "模型", "a:b:c", "model:", "a//b", "/model", "model/", "a/b/c/d", "dotted.namespace/model",
+    "localhost:5000/ns/model", "x" * 81, "ns/model:" + "t" * 81, "model@sha256:abc", "bad\tname", "x" * 501,
+])
+def test_rename_rejects_names_ollama_would_refuse(new_name):
+    with FakeOllama() as fake:
+        with pytest.raises(ValueError):
+            run(service(fake.url).rename_model(None, "qwen3:8b", new_name))
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("new_name, expected", [
+    ("my-model_v2.1:q4_K_M", "my-model_v2.1:q4_K_M"),
+    (" ns/model ", "ns/model"),
+    ("_private:_tag", "_private:_tag"),
+    ("hf.co/user/repo:Q4", "hf.co/user/repo:Q4"),
+    ("user-1/model.v1:1.0", "user-1/model.v1:1.0"),
+    ("x" * 80 + ":" + "t" * 80, "x" * 80 + ":" + "t" * 80),
+])
+def test_valid_new_names_are_returned_stripped(new_name, expected):
+    assert validate_new_model_name(new_name) == expected
+
+
+def test_rename_messages_name_the_rule_that_was_broken():
+    with pytest.raises(ValueError, match="三段"):
+        validate_new_model_name("a/b/c/d")
+    with pytest.raises(ValueError, match="80"):
+        validate_new_model_name("x" * 81)
+    with pytest.raises(ValueError, match="模型名「my model」"):
+        validate_new_model_name("my model")
+    with pytest.raises(ValueError, match="namespace「dotted.ns」"):
+        validate_new_model_name("dotted.ns/model")
+    with pytest.raises(ValueError, match="tag「-x」"):
+        validate_new_model_name("model:-x")
+
+
+@pytest.mark.parametrize("name, new_name", [
+    ("qwen3:8b", "Qwen3:8B"),
+    ("user/abliterated:latest", "user/abliterated"),
+    ("user/abliterated:latest", "USER/Abliterated:LATEST"),
+    ("qwen3:8b", "registry.ollama.ai/library/qwen3:8b"),
+    ("qwen3:8b", " library/qwen3:8b "),
+])
+def test_rename_refuses_the_same_name_in_another_spelling(name, new_name):
+    with FakeOllama() as fake:
+        with pytest.raises(ValueError, match="相同"):
+            run(service(fake.url).rename_model(None, name, new_name))
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("name", ["user/abliterated", "USER/abliterated:latest", "qwen3:8b ", "missing:latest"])
+def test_rename_refuses_a_source_not_exactly_in_a_fresh_list(name):
+    with FakeOllama() as fake:
+        status, body = run(service(fake.url).rename_model(None, name, "renamed:v1"))
+    assert status == 404 and body["status"] == "not_found" and body["detail"]
+    assert body["name"] == name and body["new_name"] == "renamed:v1"
+    assert fake.paths() == ["/api/tags"]
+
+
+@pytest.mark.parametrize("new_name", ["qwen3:8b", "QWEN3:8b", "library/qwen3:8b", "registry.ollama.ai/library/qwen3:8B"])
+def test_rename_never_overwrites_a_listed_model(new_name):
+    with FakeOllama() as fake:
+        status, body = run(service(fake.url).rename_model(None, "user/abliterated:latest", new_name))
+    assert status == 409 and body["status"] == "exists"
+    assert "qwen3:8b" in body["detail"] and body["new_name"] == new_name
+    assert fake.paths() == ["/api/tags"]
+
+
+def test_rename_never_overwrites_a_model_that_differs_only_by_latest():
+    with FakeOllama() as fake:
+        for new_name in ("user/abliterated", "User/Abliterated"):
+            status, body = run(service(fake.url).rename_model(None, "qwen3:8b", new_name))
+            assert status == 409 and body["status"] == "exists"
+            assert "user/abliterated:latest" in body["detail"]
+    assert fake.paths("POST") == [] and fake.paths("DELETE") == []
+
+
+def test_rename_refuses_a_source_or_target_a_task_is_using_without_asking_ollama():
+    with FakeOllama() as fake:
+        manager = service(fake.url, in_use=lambda: {"qwen3:8b": "評測任務正在使用此模型"})
+        status, body = run(manager.rename_model(None, "qwen3:8b", "qwen3:renamed"))
+        assert status == 409 and body["status"] == "in_use" and "評測" in body["detail"]
+        assert body["name"] == "qwen3:8b" and body["new_name"] == "qwen3:renamed" and body["base_url"] == fake.url
+        # The target: an import task is creating a model of that name.
+        manager = service(fake.url, in_use=lambda: {"New-Model": "Ollama 匯入任務正在建立此模型"})
+        status, body = run(manager.rename_model(None, "qwen3:8b", "new-model:latest"))
+        assert status == 409 and body["status"] == "in_use" and "匯入" in body["detail"]
+        assert fake.requests == []
+
+
+@pytest.mark.parametrize("busy", ["qwen3:8b", "qwen3:renamed"])
+def test_rename_checks_tasks_again_before_copying(busy):
+    state = {"calls": 0}
+
+    def in_use():
+        state["calls"] += 1
+        return {} if state["calls"] == 1 else {busy: "Ollama 匯入任務正在建立此模型"}
+
+    with FakeOllama() as fake:
+        status, body = run(service(fake.url, in_use=in_use).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 409 and body["status"] == "in_use" and "匯入" in body["detail"]
+    assert fake.paths() == ["/api/tags"]
+    assert "qwen3:8b" in fake.names()
+
+
+def test_rename_reports_ollama_refusing_the_copy_and_deletes_nothing():
+    with FakeOllama({("POST", "/api/copy"): (400, {"error": 'destination "x" is invalid'})}) as fake:
+        status, body = run(service(fake.url).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 502 and body["status"] == "error" and body["http_status"] == 400
+    assert "複製" in body["detail"] and "is invalid" in body["detail"]
+    assert body["name"] == "qwen3:8b" and body["new_name"] == "qwen3:renamed"
+    assert fake.paths() == ["/api/tags", "/api/copy"]
+    assert fake.names() == ["qwen3:8b", "user/abliterated:latest"]
+
+
+def test_rename_reports_an_error_listing_the_models():
+    with FakeOllama({("GET", "/api/tags"): (500, {"error": "disk on fire"})}) as fake:
+        status, body = run(service(fake.url).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 502 and body["status"] == "error"
+    assert "取得模型清單" in body["detail"] and "disk on fire" in body["detail"]
+    assert fake.paths() == ["/api/tags"]
+
+
+def test_rename_of_an_unreachable_server_is_not_reachable():
+    status, body = run(service(f"http://127.0.0.1:{unused_port()}").rename_model(None, "qwen3:8b", "qwen3:x"))
+    assert status == 503 and body["status"] == "unreachable" and body["reason"] == "refused"
+    assert "找不到 Ollama" in body["detail"] and body["new_name"] == "qwen3:x"
+
+
+def test_rename_whose_copy_goes_unconfirmed_is_unknown_and_deletes_nothing():
+    with FakeOllama({("POST", "/api/copy"): stall}) as fake:
+        (status, body), elapsed = timed(service(fake.url).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+        assert fake.paths("DELETE") == []
+    assert status == 504 and body["status"] == "unknown"
+    assert "qwen3:renamed" in body["detail"] and "沒有刪除" in body["detail"]
+    assert body["name"] == "qwen3:8b" and body["new_name"] == "qwen3:renamed"
+    assert elapsed < DEADLINE + MARGIN
+
+
+def test_rename_whose_delete_is_refused_is_partial():
+    with FakeOllama({("DELETE", "/api/delete"): (500, {"error": "permission denied"})}) as fake:
+        status, body = run(service(fake.url).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 502 and body["status"] == "partial" and body["http_status"] == 500
+    assert "qwen3:renamed" in body["detail"] and "permission denied" in body["detail"]
+    assert "沒有刪除" in body["detail"]
+    assert fake.paths() == ["/api/tags", "/api/copy", "/api/delete"]
+    assert fake.names() == ["qwen3:8b", "user/abliterated:latest", "qwen3:renamed"]
+
+
+def test_rename_whose_delete_goes_unconfirmed_is_partial():
+    with FakeOllama({("DELETE", "/api/delete"): stall}) as fake:
+        (status, body), elapsed = timed(service(fake.url).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 504 and body["status"] == "partial" and body["phase"] == "receive"
+    assert "qwen3:renamed" in body["detail"] and "可能已刪除" in body["detail"]
+    assert elapsed < DEADLINE + MARGIN
+
+
+def test_rename_whose_delete_cannot_be_sent_is_partial(monkeypatch):
+    # The copy is confirmed, then the server's name stops resolving.
+    resolve, calls = ollama_models._resolve, []
+
+    def flaky(host, port):
+        calls.append(host)
+        if len(calls) > 2:
+            raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        return resolve(host, port)
+
+    monkeypatch.setattr(ollama_models, "_resolve", flaky)
+    with FakeOllama() as fake:
+        status, body = run(service(fake.url).rename_model(None, "qwen3:8b", "qwen3:renamed"))
+    assert status == 504 and body["status"] == "partial" and body["phase"] == "resolve"
+    assert "無法送出" in body["detail"] and "沒有刪除" in body["detail"]
+    assert fake.paths() == ["/api/tags", "/api/copy"]
+
+
+def test_the_same_rename_shares_one_worker():
+    def slow_tags(handler):
+        time.sleep(0.3)
+        return 200, {"models": fake.models}
+
+    with FakeOllama({("GET", "/api/tags"): slow_tags}) as fake:
+        manager = service(fake.url)
+
+        async def scenario():
+            return await asyncio.gather(*(manager.rename_model(None, "qwen3:8b", "qwen3:renamed") for _ in range(3)))
+
+        results = run(scenario())
+    assert [status for status, _ in results] == [200, 200, 200]
+    assert fake.paths() == ["/api/tags", "/api/copy", "/api/delete"]
+
+
 def test_canonical_names():
     assert canonical_model_name("Qwen3") == "qwen3:latest"
     assert canonical_model_name("library/qwen3:8b") == "qwen3:8b"
@@ -682,6 +967,45 @@ def test_endpoints(monkeypatch):
         assert client.get("/api/system").json()["ollama_manager_timeouts"] == FAST
     assert fake.paths("DELETE") == ["/api/delete"]
 
+    # Renaming: a ValueError is a 400, the service's own status passes through.
+    rename = "/api/ollama/manager/model/rename"
+    with FakeOllama() as fake:
+        monkeypatch.setattr(main_module, "ollama_model_service", OllamaModelService(
+            fake.url, timeouts=FAST, in_use=lambda: {"evaluated:latest": "評測任務正在使用此模型"},
+        ))
+        client = TestClient(main_module.app)
+        source = "user/abliterated:latest"
+        for bad in ("bad name", "dotted.ns/model", "a/b/c/d", "User/Abliterated"):
+            refused = client.post(rename, json={"name": source, "new_name": bad})
+            assert refused.status_code == 400 and refused.json()["detail"], bad
+        assert client.post(rename, json={"name": source, "new_name": "x", "base_url": "ollama:11434"}).status_code == 400
+        for body in ({"name": source, "new_name": ""}, {"name": "", "new_name": "x"}, {"name": source},
+                     {"name": source, "new_name": "x" * 501}, {"name": source, "new_name": "x", "base_url": "h" * 501}):
+            assert client.post(rename, json=body).status_code == 422, body
+        in_use = client.post(rename, json={"name": source, "new_name": "Evaluated"})
+        assert in_use.status_code == 409 and in_use.json()["status"] == "in_use" and in_use.json()["detail"]
+        exists = client.post(rename, json={"name": source, "new_name": "QWEN3:8b"})
+        assert exists.status_code == 409 and exists.json()["status"] == "exists"
+        missing = client.post(rename, json={"name": "nope", "new_name": "other"})
+        assert missing.status_code == 404 and missing.json()["status"] == "not_found"
+        unreachable = client.post(rename, json={"name": source, "new_name": "user/renamed:v1",
+                                                "base_url": f"http://127.0.0.1:{unused_port()}"})
+        assert unreachable.status_code == 503 and unreachable.json()["status"] == "unreachable"
+        renamed = client.post(rename, json={"name": source, "new_name": " user/renamed:v1 ", "base_url": None})
+        assert renamed.status_code == 200
+        assert renamed.json()["status"] == "ok" and renamed.json()["base_url"] == fake.url
+        assert (renamed.json()["name"], renamed.json()["new_name"]) == (source, "user/renamed:v1")
+        assert fake.names() == ["qwen3:8b", "user/renamed:v1"]
+    assert fake.paths("POST") == ["/api/copy"] and fake.paths("DELETE") == ["/api/delete"]
+
+    def refuse_delete(handler):
+        return 500, {"error": "permission denied"}
+
+    with FakeOllama({("DELETE", "/api/delete"): refuse_delete}) as fake:
+        monkeypatch.setattr(main_module, "ollama_model_service", OllamaModelService(fake.url, timeouts=FAST))
+        partial = TestClient(main_module.app).post(rename, json={"name": "qwen3:8b", "new_name": "qwen3:renamed"})
+    assert partial.status_code == 502 and partial.json()["status"] == "partial" and partial.json()["detail"]
+
 
 def test_the_panel_script_is_wired_into_the_page():
     from pathlib import Path
@@ -709,3 +1033,15 @@ def test_the_panel_script_is_wired_into_the_page():
     for block in blocks:
         missing = [key for key in keys if f" {key}:'" not in block]
         assert not missing, missing
+
+
+def test_the_rename_dialog_is_wired_into_the_page():
+    from pathlib import Path
+
+    static = Path(__file__).resolve().parent.parent / "app" / "static"
+    page = (static / "index.html").read_text(encoding="utf-8")
+    for element in ("ollamaRenameDialog", "ollamaRenameInput", "ollamaRenameConfirm"):
+        assert f'id="{element}"' in page, element
+    panel = (static / "ollama-models.js").read_text(encoding="utf-8")
+    assert "/api/ollama/manager/model/rename" in panel
+    assert "data-om-rename" in panel

@@ -1,13 +1,17 @@
 // The Ollama model manager on the "模型與 Ollama" page: every model the Ollama
-// server at the page's address holds, which are loaded, details on demand, and
-// delete. Loaded before app.js, which calls ollamaModels.init() once,
+// server at the page's address holds, which are loaded, details on demand,
+// rename and delete. Loaded before app.js, which calls ollamaModels.init() once,
 // configure() with /api/system, refresh() when the page opens, render() when
 // the language changes and noteImport() with every poll of the Ollama import.
 //
 // The server gives each call a hard deadline and answers "not reachable" when
 // it passes; the browser has a deadline of its own, a little longer, so the
 // panel never stays on "loading". Nothing polls: the list loads when the page
-// opens, on the refresh button, after a delete and when an import finishes.
+// opens, on the refresh button, after a rename or a delete and when an import
+// finishes.
+//
+// A rename is a copy to the new name and the removal of the old one, both done
+// by the server (POST /api/ollama/manager/model/rename); Ollama has no rename.
 //
 // Everything Ollama sends (names, templates, licenses) is untrusted text and
 // goes through esc() or textContent; attributes carry list indices, not names.
@@ -24,9 +28,12 @@ const ollamaModels = (() => {
   const BROWSER_MARGIN = 4;
   const panel = {
     phase: 'idle', data: null, problem: null, address: '', defaultAddress: '',
-    request: 0, controller: null, timeouts: { list: 5, show: 8, delete: 30 },
+    request: 0, controller: null, timeouts: { list: 5, show: 8, delete: 30, rename: 30 },
     details: new Map(), lastImport: null,
     pendingDelete: null, deleting: false, returnFocus: null,
+    // The rename dialog's model (name and server, as it was opened), and a
+    // rename that did not fully finish, shown above the list until dismissed.
+    pendingRename: null, renaming: false, notice: null,
   };
   // The push to ollama.com: the server's current or last task, the stored
   // namespace, the open form (one at a time, drawn from here like the details)
@@ -190,6 +197,7 @@ const ollamaModels = (() => {
       inUse ? `<span class="status-badge running" title="${esc(inUse)}">${esc(t('omInUse'))}</span>` : '',
     ].join('');
     const deleteLabel = inUse || t('omDeleteModel', { name: model.name });
+    const renameTitle = inUse || t('omRenameModel', { name: model.name });
     const pushTitle = inUse || (pushing ? t('opBusyTitle', { target: pushing.target }) : t('opPushTitle', { name: model.name }));
     return `
       <article class="ollama-model" data-om-model="${index}">
@@ -202,6 +210,7 @@ const ollamaModels = (() => {
           <div class="ollama-model-actions">
             <button type="button" class="secondary" data-om-toggle="${index}" data-om-key="toggle-${index}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="ollamaModelDetails${index}">${esc(t(open ? 'omHideDetails' : 'omShowDetails'))}</button>
             <button type="button" class="secondary" data-op-open="${index}" data-om-key="push-${index}" aria-expanded="${formOpen ? 'true' : 'false'}" aria-controls="ollamaPushForm${index}" ${inUse || pushing ? 'disabled' : ''} title="${esc(pushTitle)}" aria-label="${esc(t('opPushTitle', { name: model.name }))}">${esc(t('opPushButton'))}</button>
+            <button type="button" class="secondary" data-om-rename="${index}" data-om-key="rename-${index}" ${inUse ? 'disabled' : ''} title="${esc(renameTitle)}" aria-label="${esc(t('omRenameModel', { name: model.name }))}">${esc(t('omRenameButton'))}</button>
             <button type="button" class="model-delete" data-om-delete="${index}" data-om-key="delete-${index}" ${inUse ? 'disabled' : ''} title="${esc(deleteLabel)}" aria-label="${esc(deleteLabel)}">×</button>
           </div>
         </div>
@@ -248,6 +257,9 @@ const ollamaModels = (() => {
     }
     updateForm();
     renderPush();
+    renderNotice();
+    // An open rename dialog checks its name against the list just drawn.
+    updateRename();
   }
 
   function renderDetails(index) {
@@ -394,13 +406,206 @@ const ollamaModels = (() => {
     if (result.browserTimeout || [404, 504].includes(result.status)) refresh();
   }
 
+  // Tab stays inside the open dialog: the backdrop the listener is on.
   function trapFocus(event) {
-    if (event.key !== 'Tab' || el('#ollamaDeleteModal').hidden) return;
-    const buttons = [...el('#ollamaDeleteModal').querySelectorAll('button:not([disabled])')];
-    if (!buttons.length) { event.preventDefault(); return; }
-    const first = buttons[0]; const last = buttons[buttons.length - 1];
+    const modal = event.currentTarget;
+    if (event.key !== 'Tab' || modal.hidden) return;
+    const controls = [...modal.querySelectorAll('button:not([disabled]), input:not([disabled])')];
+    if (!controls.length) { event.preventDefault(); return; }
+    const first = controls[0]; const last = controls[controls.length - 1];
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+
+  // --- rename ---------------------------------------------------------------
+
+  // What is wrong with a new name, as [key, variables]; null when nothing is.
+  // The name rules the server checks: at most three "/"-separated parts and a
+  // tag after ":", each at most 80 characters of letters, digits, "_", "-" and
+  // ".", not starting with "." or "-"; and no model it would land on.
+  function renameProblem(text, pending) {
+    const value = String(text || '').trim();
+    if (!value) return ['omRenameEmpty'];
+    const pieces = value.split('/');
+    if (pieces.length > 3) return ['omRenameSlashes', { count: number(pieces.length) }];
+    const last = pieces.pop();
+    const colon = last.indexOf(':');
+    const segments = colon < 0 ? [...pieces, last] : [...pieces, last.slice(0, colon), last.slice(colon + 1)];
+    if (segments.some((segment) => !segment)) return ['omRenamePartEmpty'];
+    const long = segments.find((segment) => segment.length > SEGMENT_LIMIT);
+    if (long) return ['omRenamePartLong', { value: long, count: number(long.length), limit: SEGMENT_LIMIT }];
+    const wrong = segments.find((segment) => !PART_PATTERN.test(segment));
+    if (wrong) return ['omRenameChars', { value: wrong }];
+    const own = canonicalName(value);
+    if (own === canonicalName(pending.name)) return ['omRenameSame'];
+    // Only the list of the server the dialog renames on says what is taken.
+    const models = panel.data && (panel.data.base_url || panel.address) === pending.address ? panel.data.models : [];
+    const taken = models.find((model) => canonicalName(model.name) === own);
+    if (taken) return ['omRenameTaken', { name: taken.name }];
+    return null;
+  }
+
+  function openRename(index, trigger) {
+    const model = panel.data?.models[index];
+    if (!model || model.in_use || pushUse(model.name)) return;
+    // Renamed on the server the list came from, which the dialog names.
+    panel.pendingRename = { name: model.name, address: panel.data.base_url || panel.address, refusal: null, error: null };
+    panel.returnFocus = trigger;
+    el('#ollamaRenameName').textContent = model.name;
+    const input = el('#ollamaRenameInput');
+    input.value = model.name;
+    panel.renaming = false;
+    updateRename();
+    el('#ollamaRenameModal').hidden = false;
+    // Selected, so typing replaces the name and the arrow keys edit it.
+    input.focus();
+    input.select();
+  }
+
+  // The dialog's changing parts: the check of the typed name, the server's
+  // answer and the buttons. Called while typing, after each answer and with
+  // every render (a new list or language).
+  function updateRename() {
+    const pending = panel.pendingRename;
+    if (!pending) return;
+    const input = el('#ollamaRenameInput');
+    const value = input.value.trim();
+    setText(el('#ollamaRenameDescription'), t('omRenameDescription', { address: pending.address }));
+    // A refusal of the server's belongs to the name it was for.
+    const refusal = pending.refusal && pending.refusal.value === value ? pending.refusal : null;
+    const problem = renameProblem(value, pending);
+    const text = refusal ? refusal.text : (problem ? t(problem[0], problem[1]) : '');
+    // The untouched current name is a note, not a mistake.
+    const invalid = Boolean(refusal) || Boolean(problem && problem[0] !== 'omRenameSame');
+    const problemNode = el('#ollamaRenameProblem');
+    problemNode.hidden = !text;
+    problemNode.className = invalid ? 'field-warning' : 'field-note';
+    setText(problemNode, text);
+    input.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+    const latest = !text && !value.split('/').pop().includes(':');
+    const hint = el('#ollamaRenameHint');
+    hint.hidden = !latest;
+    setText(hint, latest ? t('omRenameLatest', { name: withTag(value) }) : '');
+    const error = el('#ollamaRenameError');
+    error.hidden = !pending.error;
+    setText(error, pending.error || '');
+    input.disabled = panel.renaming;
+    el('#ollamaRenameCancel').disabled = panel.renaming;
+    const confirm = el('#ollamaRenameConfirm');
+    confirm.disabled = panel.renaming || Boolean(problem) || Boolean(refusal?.blocking);
+    setText(confirm, t(panel.renaming ? 'omRenaming' : 'omRenameConfirm'));
+  }
+
+  function closeRename() {
+    if (panel.renaming) return;
+    const name = panel.pendingRename?.name;
+    panel.pendingRename = null;
+    el('#ollamaRenameModal').hidden = true;
+    // The button it was opened from, or the same model's once the list was drawn again.
+    let target = panel.returnFocus && document.body.contains(panel.returnFocus) ? panel.returnFocus : null;
+    if (!target) {
+      const index = (panel.data?.models || []).findIndex((model) => model.name === name);
+      if (index >= 0) target = el(`[data-om-rename="${index}"]`);
+    }
+    if (!target || target.disabled) target = el('#ollamaManagerRefresh');
+    panel.returnFocus = null;
+    target?.focus();
+  }
+
+  // After the list reloads, the keyboard goes to the rename button of the
+  // first of `names` it holds, unless it has moved on outside the list.
+  function focusModel(names) {
+    const active = document.activeElement;
+    if (active && active !== document.body && !el('#ollamaManagerList').contains(active)) return;
+    const models = panel.data?.models || [];
+    for (const name of names) {
+      const index = models.findIndex((model) => canonicalName(model.name) === canonicalName(name));
+      if (index < 0) continue;
+      const button = el(`[data-om-rename="${index}"]`);
+      (button && !button.disabled ? button : el(`[data-om-toggle="${index}"]`))?.focus();
+      return;
+    }
+  }
+
+  async function confirmRename() {
+    const pending = panel.pendingRename;
+    if (!pending || panel.renaming) return;
+    const input = el('#ollamaRenameInput');
+    const value = input.value.trim();
+    const refused = pending.refusal?.blocking && pending.refusal.value === value;
+    if (renameProblem(value, pending) || refused) { input.focus(); return; }
+    pending.refusal = null;
+    pending.error = null;
+    panel.renaming = true;
+    updateRename();
+    // Every control is disabled meanwhile; the dialog keeps the keyboard.
+    el('#ollamaRenameDialog').focus();
+    const result = await request('/api/ollama/manager/model/rename', {
+      method: 'POST', body: { name: pending.name, new_name: value, base_url: pending.address },
+      seconds: panel.timeouts.rename + BROWSER_MARGIN,
+    });
+    panel.renaming = false;
+    const status = result.data?.status;
+    if (result.ok && status === 'ok') {
+      const renamed = result.data.new_name || value;
+      // The old name's push form has nothing left to push.
+      if (push.form?.name === pending.name) { push.form = null; push.accountRequest += 1; }
+      closeRename();
+      toast(t('omRenamed', { from: pending.name, to: renamed }));
+      await refresh();
+      focusModel([renamed]);
+      return;
+    }
+    if (status === 'partial' || status === 'unknown') {
+      // Both names, or only the old one, may be there now: the list shows
+      // which, and the server's account stays above it until dismissed.
+      panel.notice = { kind: status, from: pending.name, to: result.data.new_name || value, detail: refusalText(result) };
+      closeRename();
+      renderNotice();
+      await refresh();
+      focusModel([pending.name, value]);
+      return;
+    }
+    if (['exists', 'in_use'].includes(status) || [400, 422].includes(result.status)) {
+      // A taken or refused name stays refused until it is changed; a model in
+      // use may be free again in a moment.
+      pending.refusal = { value, text: refusalText(result), blocking: status !== 'in_use' };
+      updateRename();
+      input.focus();
+      // The list may not have shown the name that is taken.
+      if (status === 'exists') refresh();
+      return;
+    }
+    if (result.browserTimeout) pending.error = t('omRenameBrowserTimeout', { seconds: result.seconds });
+    else if (result.ok) pending.error = t('omBadAnswer');
+    else pending.error = refusalText(result);
+    updateRename();
+    // Ollama refused or was not reached: nothing changed, and trying again may work.
+    const retry = !result.browserTimeout && status !== 'not_found';
+    el(retry ? '#ollamaRenameConfirm' : '#ollamaRenameCancel').focus();
+    // The list may no longer be what the dialog was opened from.
+    if (result.browserTimeout || status === 'not_found') refresh();
+  }
+
+  function renderNotice() {
+    const node = el('#ollamaManagerNotice');
+    if (!node) return;
+    const notice = panel.notice;
+    node.hidden = !notice;
+    setHtml(node, notice ? `
+      <div class="ollama-state error">
+        <h3>${esc(t(notice.kind === 'partial' ? 'omRenamePartialTitle' : 'omRenameUnknownTitle'))}</h3>
+        <p class="ollama-notice-names"><code>${esc(notice.from)}</code><span class="ollama-push-arrow" aria-hidden="true">→</span><span class="sr-only">${esc(t('omRenameNoticeArrow'))}</span><code>${esc(notice.to)}</code></p>
+        <p class="ollama-push-multiline">${esc(notice.detail)}</p>
+        <p class="ollama-hint">${esc(t('omRenameNoticeHint'))}</p>
+        <button type="button" class="secondary" data-om-notice-dismiss>${esc(t('omRenameNoticeDismiss'))}</button>
+      </div>` : '');
+  }
+
+  function dismissNotice() {
+    panel.notice = null;
+    renderNotice();
+    el('#ollamaManagerRefresh').focus();
   }
 
   // --- push to ollama.com ---------------------------------------------------
@@ -1041,6 +1246,8 @@ const ollamaModels = (() => {
       else if (button.dataset.omToggle !== undefined) toggleDetails(Number(button.dataset.omToggle));
       else if (button.dataset.omDetailsRetry !== undefined) loadDetails(Number(button.dataset.omDetailsRetry));
       else if (button.dataset.omDelete !== undefined) openDelete(Number(button.dataset.omDelete), button);
+      else if (button.dataset.omRename !== undefined) openRename(Number(button.dataset.omRename), button);
+      else if (button.hasAttribute('data-om-notice-dismiss')) dismissNotice();
       else if (button.dataset.opOpen !== undefined) openPushForm(Number(button.dataset.opOpen));
       else if (button.hasAttribute('data-op-close')) closePushForm();
       else if (button.hasAttribute('data-op-recheck')) checkAccount();
@@ -1070,15 +1277,32 @@ const ollamaModels = (() => {
     el('#ollamaDeleteConfirm').addEventListener('click', confirmDelete);
     el('#ollamaDeleteModal').addEventListener('click', (event) => { if (event.target.id === 'ollamaDeleteModal') closeDelete(); });
     el('#ollamaDeleteModal').addEventListener('keydown', trapFocus);
+    el('#ollamaRenameCancel').addEventListener('click', closeRename);
+    el('#ollamaRenameConfirm').addEventListener('click', confirmRename);
+    el('#ollamaRenameModal').addEventListener('click', (event) => { if (event.target.id === 'ollamaRenameModal') closeRename(); });
+    el('#ollamaRenameModal').addEventListener('keydown', trapFocus);
+    el('#ollamaRenameInput').addEventListener('input', () => {
+      if (panel.pendingRename) panel.pendingRename.error = null;
+      updateRename();
+    });
+    el('#ollamaRenameInput').addEventListener('keydown', (event) => {
+      // Not the Enter that ends an input method's composition.
+      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      confirmRename();
+    });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !el('#ollamaDeleteModal').hidden) closeDelete();
+      if (event.key !== 'Escape' || event.isComposing) return;
+      if (!el('#ollamaDeleteModal').hidden) closeDelete();
+      else if (!el('#ollamaRenameModal').hidden) closeRename();
     });
   }
 
   function configure(system) {
     if (system?.ollama_base_url) panel.defaultAddress = system.ollama_base_url;
     const timeouts = system?.ollama_manager_timeouts;
-    if (timeouts) ['list', 'show', 'delete'].forEach((kind) => { if (Number(timeouts[kind]) > 0) panel.timeouts[kind] = Number(timeouts[kind]); });
+    // A server without the rename deadline leaves the default.
+    if (timeouts) ['list', 'show', 'delete', 'rename'].forEach((kind) => { if (Number(timeouts[kind]) > 0) panel.timeouts[kind] = Number(timeouts[kind]); });
   }
 
   // The import's poll: a model it just created belongs in the list. (Opening

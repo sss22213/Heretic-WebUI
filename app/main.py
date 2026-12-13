@@ -2554,6 +2554,23 @@ async def delete_ollama_manager_model(
     return JSONResponse(body, status_code=status_code)
 
 
+class OllamaRenameRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=500)
+    new_name: str = Field(min_length=1, max_length=500)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
+@app.post("/api/ollama/manager/model/rename")
+async def rename_ollama_manager_model(request: OllamaRenameRequest):
+    try:
+        status_code, body = await ollama_model_service.rename_model(
+            request.base_url, request.name, request.new_name
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(body, status_code=status_code)
+
+
 # Pushing a model from the Ollama server to ollama.com (app/ollama_push.py).
 # The last namespace used is kept beside the UI settings for the form.
 ollama_push_service = OllamaPushService(
