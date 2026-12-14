@@ -22,6 +22,16 @@
 // every second while the push is active and every ten seconds otherwise, only
 // while the page is open and the tab visible (app.js calls openPage() and
 // leavePage()); the task comes from the server, so a reload shows it again.
+//
+// Each row can also be loaded into the GPU and unloaded. A load is a
+// background task of the server's (POST /api/ollama/manager/load): it first
+// reads the model's lookup table into the page cache when the model files are
+// mounted and the setting is on, then asks Ollama to load the model. Its
+// progress shows under the row, from GET /api/ollama/manager/load polled every
+// second only while a load runs, the page is open and the tab visible; nothing
+// is polled otherwise. Unload is one request. The list shows what /api/ps said
+// when it loaded, and a lookup table the server already knows; the details read
+// the model file's header and estimate whether the table is in memory.
 
 const ollamaModels = (() => {
   // Seconds the browser waits past the server's deadline for its answer.
@@ -41,6 +51,14 @@ const ollamaModels = (() => {
   const push = {
     task: null, namespace: null, loaded: false, error: null, timer: 0, request: 0, accountRequest: 0,
     form: null, busy: '', actionError: null, shape: '',
+  };
+  // Loads: the server's tasks (newest first), the stored setting, whether the
+  // model files are reachable, the open dialog, and the unloads and cancels
+  // under way (keyed by address and name, and by task id).
+  const load = {
+    tasks: [], loaded: false, error: null, preread: true, modelsDir: null,
+    timeouts: { load: 900, unload: 30 }, timer: 0, request: 0,
+    dialog: null, saving: false, unloading: new Set(), cancelling: new Set(),
   };
   const el = (selector) => document.querySelector(selector);
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => (
@@ -187,15 +205,26 @@ const ollamaModels = (() => {
 
   function renderModel(model, index) {
     const open = panel.details.get(index)?.open;
-    // The server marks what its tasks use; the active push is marked here too,
-    // so its models show as in use without waiting for the list to reload.
-    const inUse = model.in_use || pushUse(model.name);
+    // The server marks what its tasks use; the active push and load are marked
+    // here too, so their models show as in use without waiting for the list.
+    const task = loadTaskFor(model);
+    const loading = Boolean(task?.active);
+    const inUse = model.in_use || pushUse(model.name) || (loading ? t('olLoadingTitle', { name: model.name }) : null);
+    const unloading = load.unloading.has(unloadKey(model.name));
     const pushing = push.task?.active ? push.task : null;
     const formOpen = push.form?.name === model.name;
+    const table = model.lookup_table;
+    const loadedParts = [
+      model.size_vram ? formatBytes(model.size_vram) : '',
+      model.loaded_context_length ? t('olContext', { count: number(model.loaded_context_length) }) : '',
+    ].filter(Boolean).map((part) => ` · ${esc(part)}`).join('');
     const badges = [
-      model.loaded ? `<span class="status-badge loaded" title="${esc(model.expires_at ? t('omLoadedUntil', { time: when(model.expires_at) }) : '')}">${esc(t('omLoaded'))}${model.size_vram ? ` · ${esc(formatBytes(model.size_vram))}` : ''}</span>` : '',
+      model.loaded ? `<span class="status-badge loaded" title="${esc(model.expires_at ? t('omLoadedUntil', { time: when(model.expires_at) }) : '')}">${esc(t('omLoaded'))}${loadedParts}</span>` : '',
+      table?.badge ? `<span class="status-badge lookup-table" title="${esc(t('olTableBadgeTitle', { size: formatBytes(table.size) }))}">${esc(t('olTableBadge', { size: formatBytes(table.size) }))}</span>` : '',
       inUse ? `<span class="status-badge running" title="${esc(inUse)}">${esc(t('omInUse'))}</span>` : '',
     ].join('');
+    const loadTitle = loading ? t('olLoadingTitle', { name: model.name }) : t('olLoadTitle', { name: model.name });
+    const unloadTitle = inUse || t('olUnloadTitle', { name: model.name });
     const deleteLabel = inUse || t('omDeleteModel', { name: model.name });
     const renameTitle = inUse || t('omRenameModel', { name: model.name });
     const pushTitle = inUse || (pushing ? t('opBusyTitle', { target: pushing.target }) : t('opPushTitle', { name: model.name }));
@@ -209,12 +238,15 @@ const ollamaModels = (() => {
           </div>
           <div class="ollama-model-actions">
             <button type="button" class="secondary" data-om-toggle="${index}" data-om-key="toggle-${index}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="ollamaModelDetails${index}">${esc(t(open ? 'omHideDetails' : 'omShowDetails'))}</button>
+            <button type="button" class="secondary" data-ol-open="${index}" data-om-key="load-${index}" ${loading ? 'disabled' : ''} title="${esc(loadTitle)}" aria-label="${esc(t('olLoadTitle', { name: model.name }))}">${esc(t('olLoadButton'))}</button>
+            <button type="button" class="secondary" data-ol-unload="${index}" data-om-key="unload-${index}" ${inUse || unloading ? 'disabled' : ''} title="${esc(unloadTitle)}" aria-label="${esc(t('olUnloadTitle', { name: model.name }))}">${esc(t(unloading ? 'olUnloading' : 'olUnloadButton'))}</button>
             <button type="button" class="secondary" data-op-open="${index}" data-om-key="push-${index}" aria-expanded="${formOpen ? 'true' : 'false'}" aria-controls="ollamaPushForm${index}" ${inUse || pushing ? 'disabled' : ''} title="${esc(pushTitle)}" aria-label="${esc(t('opPushTitle', { name: model.name }))}">${esc(t('opPushButton'))}</button>
             <button type="button" class="secondary" data-om-rename="${index}" data-om-key="rename-${index}" ${inUse ? 'disabled' : ''} title="${esc(renameTitle)}" aria-label="${esc(t('omRenameModel', { name: model.name }))}">${esc(t('omRenameButton'))}</button>
             <button type="button" class="model-delete" data-om-delete="${index}" data-om-key="delete-${index}" ${inUse ? 'disabled' : ''} title="${esc(deleteLabel)}" aria-label="${esc(deleteLabel)}">×</button>
           </div>
         </div>
         <div class="ollama-model-details" id="ollamaModelDetails${index}" ${open ? '' : 'hidden'}>${open ? renderDetails(index) : ''}</div>
+        <div class="ollama-load-region" id="ollamaLoad${index}" hidden></div>
         <div class="ollama-push-form-region" id="ollamaPushForm${index}" ${formOpen ? '' : 'hidden'}>${formOpen ? pushFormHtml(index) : ''}</div>
       </article>`;
   }
@@ -250,6 +282,8 @@ const ollamaModels = (() => {
       status.innerHTML = renderProblem(panel.problem);
       list.innerHTML = '';
     }
+    // The rows' load regions are new: fill them before the keyboard goes back.
+    renderLoads();
     if (focusKey) {
       const target = list.querySelector(`[data-om-key="${focusKey}"]`);
       target?.focus();
@@ -260,6 +294,7 @@ const ollamaModels = (() => {
     renderNotice();
     // An open rename dialog checks its name against the list just drawn.
     updateRename();
+    updateLoadDialog();
   }
 
   function renderDetails(index) {
@@ -291,7 +326,9 @@ const ollamaModels = (() => {
       ['omBaseModels', (info.base_models || []).join(', ') || info.basename],
       ['omDigest', model?.short_digest],
       ['omModified', info.modified_at ? when(info.modified_at) : null],
-      ['omVram', model?.loaded ? `${formatBytes(model.size_vram)}${model.expires_at ? ` · ${t('omLoadedUntil', { time: when(model.expires_at) })}` : ''}` : null],
+      ['omVram', model?.loaded ? `${formatBytes(model.size_vram)}${model.loaded_context_length ? ` · ${t('olContext', { count: number(model.loaded_context_length) })}` : ''}${model.expires_at ? ` · ${t('omLoadedUntil', { time: when(model.expires_at) })}` : ''}` : null],
+      ['olFactTable', tableFact(info.lookup_table), true],
+      ['olFactResidency', info.lookup_table?.residency ? residencyText(info.lookup_table.residency) : (info.lookup_table?.residency_error || null), true],
       ['omRenderer', [info.renderer, info.parser].filter(Boolean).join(' / ')],
     ].filter(([, value]) => value !== null && value !== undefined && value !== '');
     const texts = ['parameters', 'system', 'template', 'license'].map((name) => {
@@ -300,7 +337,7 @@ const ollamaModels = (() => {
       const note = text.truncated ? ` <small>${esc(t('omTruncated', { shown: number(text.text.length), total: number(text.length) }))}</small>` : '';
       return `<details class="ollama-text"><summary>${esc(t(`omText_${name}`))}${note}</summary><pre>${esc(text.text)}</pre></details>`;
     }).join('');
-    return `<dl class="ollama-facts">${facts.map(([key, value]) => `<div><dt>${esc(t(key))}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>${texts || `<p class="ollama-details-note">${esc(t('omNoTexts'))}</p>`}`;
+    return `<dl class="ollama-facts">${facts.map(([key, value, wide]) => `<div${wide ? ' class="wide"' : ''}><dt>${esc(t(key))}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>${texts || `<p class="ollama-details-note">${esc(t('omNoTexts'))}</p>`}`;
   }
 
   function updateDetails(index) {
@@ -334,6 +371,13 @@ const ollamaModels = (() => {
     const problem = problemFrom(result, 'show');
     if (problem) { entry.phase = 'failed'; entry.problem = problem; } else { entry.phase = 'ok'; entry.data = result.data; }
     if (entry.open) updateDetails(index);
+    // The header just read can mark the row; the list only knew tables read before.
+    const table = !problem && result.data?.lookup_table;
+    if (table?.status === 'ok') {
+      const changed = Boolean(model.lookup_table?.badge) !== Boolean(table.badge);
+      model.lookup_table = { size: table.size, badge: table.badge, tensors: table.tensors };
+      if (changed) render();
+    }
   }
 
   function toggleDetails(index) {
@@ -1231,8 +1275,528 @@ const ollamaModels = (() => {
 
   async function openPage() {
     stopPushPolling();
-    await loadPush();
+    stopLoadPolling();
+    await Promise.all([loadPush(), loadStatus()]);
     schedulePush();
+    scheduleLoad();
+  }
+
+  function leavePage() {
+    stopPushPolling();
+    stopLoadPolling();
+  }
+
+  // --- load and unload ------------------------------------------------------
+
+  const LOAD_POLL = 1000;
+  // Seconds the browser waits: every call but the unload answers at once.
+  const LOAD_SECONDS = { status: 10, start: 15, cancel: 10, setting: 10, dismiss: 10 };
+  const LOAD_STORAGE = { ctx: 'heretic-ollama-load-num-ctx', keep: 'heretic-ollama-load-keep-alive' };
+  const NUM_CTX_LIMIT = 10000000;
+  const KEEP_ALIVE_PATTERN = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/;
+
+  const storageGet = (key) => { try { return localStorage.getItem(key) || ''; } catch (_) { return ''; } };
+  const storageSet = (key, value) => { try { localStorage.setItem(key, value); } catch (_) { /* private mode */ } };
+  const listAddress = () => String(panel.data?.base_url || panel.address || '').replace(/\/+$/, '');
+  const unloadKey = (name) => `${listAddress()}\n${name}`;
+  const decimal = (value, digits) => new Intl.NumberFormat(state.locale, { maximumFractionDigits: digits }).format(value);
+  // Chinese and Japanese sentences follow each other without a space.
+  const sentences = (...parts) => parts.filter(Boolean).join(/^(zh|ja)/.test(state.locale) ? '' : ' ');
+
+  // The newest load of a model on the list's server (the server sends newest first).
+  function loadTaskFor(model) {
+    const address = listAddress();
+    return load.tasks.find((task) => task.name === model.name && task.base_url === address) || null;
+  }
+
+  function residencyText(result) {
+    return sentences(t(`olResidency_${result.estimate}`), t('olResidencyDetail', {
+      samples: number(result.samples), slow: number(result.slow),
+      threshold: decimal(result.threshold_ms, 3), median: decimal(result.median_ms, 3),
+    }));
+  }
+
+  function tableFact(table) {
+    if (!table) return null;
+    if (table.status === 'ok') {
+      return table.size > 0
+        ? `${formatBytes(table.size)} (${(table.tensors || []).map((item) => item.name).join(', ')})`
+        : t('olFactTableNone');
+    }
+    let reason = table.detail || table.status;
+    if (table.status === 'unavailable') {
+      const key = `olDirReason_${table.reason}`;
+      const text = t(key, { path: table.path || '' });
+      if (text !== key) reason = text;
+    }
+    return t('olFactTableUnavailable', { reason });
+  }
+
+  // Why the read was skipped, in the page's language when the server gave the facts.
+  function skipText(pre) {
+    const memory = pre.memory || {};
+    const key = `olSkip_${pre.reason}`;
+    let text = t(key, {
+      size: formatBytes(pre.bytes_total || 0), available: formatBytes(memory.available || 0),
+      limit: formatBytes(memory.limit || 0), reserve: formatBytes(memory.reserve || 0), name: pre.shared_with || '',
+    });
+    if (text === key) text = pre.detail || '';
+    if (pre.reason === 'models_dir' && pre.dir_reason) {
+      const reasonKey = `olDirReason_${pre.dir_reason}`;
+      const reason = t(reasonKey, { path: load.modelsDir?.path || '' });
+      if (reason !== reasonKey) text = sentences(text, reason);
+    }
+    return text;
+  }
+
+  function readText(task) {
+    const pre = task.preread || {};
+    const total = formatBytes(pre.bytes_total || 0);
+    switch (pre.state) {
+      case 'pending': return task.status === 'waiting' ? t('olWaiting') : t('olReadPending');
+      case 'running': {
+        const parts = [`${formatBytes(pre.bytes_done || 0)} / ${total}`];
+        if (pre.rate_bytes_per_s > 0) {
+          parts.push(t('olReadRate', { rate: formatBytes(pre.rate_bytes_per_s), time: durationText(pre.eta_seconds || 0) }));
+        }
+        return parts.join(' · ');
+      }
+      case 'done': return t('olReadDone', { size: formatBytes(pre.bytes_done || 0), time: durationText(pre.seconds || 0) });
+      case 'skipped': return skipText(pre);
+      case 'failed': return sentences(t('olReadFailed'), pre.detail);
+      case 'cancelled': return pre.bytes_total ? sentences(t('olReadCancelled'), `${formatBytes(pre.bytes_done || 0)} / ${total}`) : t('olReadCancelled');
+      default: return '';
+    }
+  }
+
+  function loadText(task) {
+    const step = task.load || {};
+    const limit = durationText(task.load_timeout ?? load.timeouts.load);
+    switch (step.state) {
+      case 'pending': return t('olLoadPending');
+      case 'running': return t('olLoadRunning', { time: durationText(step.seconds || 0), limit });
+      case 'done': return t('olLoadDone', { time: durationText(step.seconds || 0) });
+      case 'unknown': {
+        const key = `olLoadUnknown_${step.reason || 'cancelled'}`;
+        const text = t(key, { limit });
+        return text === key ? t('olLoadUnknown_cancelled') : text;
+      }
+      case 'failed': return t('olLoadFailedLine');
+      case 'cancelled': case 'skipped': return t('olLoadNotAsked');
+      default: return '';
+    }
+  }
+
+  // A task's card; its changing numbers are filled by updateTaskLive().
+  function loadTaskHtml(task, named) {
+    const pre = task.preread || {};
+    const step = task.load || {};
+    const cancelling = task.status === 'cancelling' || load.cancelling.has(task.id);
+    const badge = task.active ? 'running' : ({ completed: 'completed', failed: 'failed', cancelled: 'cancelled' }[task.status] || '');
+    const stepState = (value) => `<span class="ollama-load-state ${esc(value)}">${esc(t(`olState_${value}`))}</span>`;
+    const bar = ['running', 'done'].includes(pre.state) || (pre.state === 'cancelled' && pre.bytes_done > 0);
+    const options = t('olOptions', {
+      ctx: task.num_ctx ? number(task.num_ctx) : t('olDefault'), keep: task.keep_alive || t('olDefault'),
+    });
+    const id = esc(task.id);
+    const actions = task.active
+      ? `<div class="ollama-push-cancel">
+          <button type="button" class="danger" data-ol-cancel="${id}" data-om-key="load-cancel-${id}"${cancelling ? ' disabled' : ''}>${esc(t(cancelling ? 'olCancelling' : 'olCancel'))}</button>
+          <p>${esc(t(step.state === 'running' ? 'olCancelHelpLoad' : 'olCancelHelpRead'))}</p>
+        </div>`
+      : `<div class="ollama-push-actions"><button type="button" class="secondary" data-ol-dismiss="${id}" data-om-key="load-dismiss-${id}">${esc(t('olDismiss'))}</button></div>`;
+    const residency = task.residency
+      ? `<div class="ollama-load-residency ${esc(task.residency.estimate)}"><p>${esc(t(`olResidency_${task.residency.estimate}`))}</p>
+          <p class="ollama-push-hint">${esc(t('olResidencyDetail', {
+            samples: number(task.residency.samples), slow: number(task.residency.slow),
+            threshold: decimal(task.residency.threshold_ms, 3), median: decimal(task.residency.median_ms, 3),
+          }))}</p></div>`
+      : '';
+    return `
+      <div class="ollama-load-task">
+        <div class="ollama-push-head">
+          <span class="status-badge ${badge}">${esc(t(`olStatus_${task.status}`))}</span>
+          <h3>${esc(named ? `${t('olTaskTitle')} · ${task.name}` : t('olTaskTitle'))}</h3>
+          <span class="ollama-push-percent" data-ol-live="percent"></span>
+        </div>
+        <div class="ollama-summary ollama-push-meta">
+          ${named ? `<span class="ollama-address" title="${esc(task.base_url)}">${esc(task.base_url)}</span>` : ''}
+          <span>${esc(options)}</span>
+          ${task.started_at ? `<span>${esc(t('opMetaStarted', { time: when(task.started_at) }))}</span>` : ''}
+        </div>
+        <ol class="ollama-load-steps">
+          <li class="${esc(pre.state)}">
+            <div class="ollama-load-step"><strong>${esc(t('olStepRead'))}</strong>${stepState(pre.state)}</div>
+            ${bar ? `<div class="progress-track" role="progressbar" aria-label="${esc(t('olStepRead'))}" aria-valuemin="0" aria-valuemax="100" data-ol-live="track"><div data-ol-live="bar"></div></div>` : ''}
+            <p class="ollama-load-line" data-ol-live="read"></p>
+          </li>
+          <li class="${esc(step.state)}">
+            <div class="ollama-load-step"><strong>${esc(t('olStepLoad'))}</strong>${stepState(step.state)}</div>
+            <p class="ollama-load-line" data-ol-live="load"></p>
+          </li>
+        </ol>
+        ${residency}
+        ${task.error ? `<p class="ollama-push-alert">${esc(task.error)}</p>` : ''}
+        ${actions}
+        <details class="ollama-text ollama-load-log"><summary>${esc(t('olLog'))}</summary><pre data-ol-live="log" tabindex="0"></pre></details>
+      </div>`;
+  }
+
+  function updateTaskLive(region, task) {
+    const live = (name) => region.querySelector(`[data-ol-live="${name}"]`);
+    const pre = task.preread || {};
+    let percent = pre.percent !== null && pre.percent !== undefined && Number.isFinite(Number(pre.percent)) ? Number(pre.percent) : null;
+    if (pre.state === 'done') percent = 100;
+    setText(live('percent'), pre.state === 'running' && percent !== null ? `${decimal(percent, 1)}%` : '');
+    const bar = live('bar');
+    if (bar) bar.style.width = `${percent ?? 0}%`;
+    const track = live('track');
+    if (track) {
+      if (percent === null) track.removeAttribute('aria-valuenow');
+      else track.setAttribute('aria-valuenow', percent.toFixed(1));
+    }
+    setText(live('read'), readText(task));
+    setText(live('load'), loadText(task));
+    const log = live('log');
+    if (log) {
+      const text = (task.log || []).join('\n');
+      if (log.textContent !== text) {
+        const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+        log.textContent = text;
+        if (nearBottom) log.scrollTop = log.scrollHeight;
+      }
+    }
+  }
+
+  // A region shows one task: redrawn when what it offers changes, else only its numbers.
+  function drawTask(region, task, named) {
+    region.hidden = !task;
+    if (!task) {
+      if (region.olShape) { region.innerHTML = ''; region.olShape = ''; }
+      return;
+    }
+    const pre = task.preread || {};
+    const step = task.load || {};
+    const shape = JSON.stringify([state.locale, named, task.id, task.status, pre.state, pre.reason, step.state, step.reason,
+      task.error, task.residency, load.cancelling.has(task.id)]);
+    if (shape !== region.olShape) {
+      const focusKey = document.activeElement?.dataset?.omKey;
+      const logOpen = Boolean(region.querySelector('details')?.open);
+      region.innerHTML = loadTaskHtml(task, named);
+      region.olShape = shape;
+      if (logOpen) region.querySelector('details')?.setAttribute('open', '');
+      if (focusKey) region.querySelector(`[data-om-key="${focusKey}"]`)?.focus();
+    }
+    updateTaskLive(region, task);
+  }
+
+  function renderLoads() {
+    const models = panel.data && ['ok', 'loading'].includes(panel.phase) ? panel.data.models : [];
+    const address = listAddress();
+    const listed = new Set(models.map((model) => model.name));
+    models.forEach((model, index) => {
+      const region = el(`#ollamaLoad${index}`);
+      if (region) drawTask(region, loadTaskFor(model), false);
+    });
+    // Loads of models the list does not show (another address, a model gone):
+    // the newest of each, above the list.
+    const other = el('#ollamaLoadOther');
+    if (!other) return;
+    const seen = new Set();
+    // Not before the first list has come: its rows will show most of them.
+    const ready = panel.phase !== 'idle' && !(panel.phase === 'loading' && !panel.data);
+    const rest = !ready ? [] : load.tasks.filter((task) => {
+      const key = `${task.base_url}\n${task.name}`;
+      if (seen.has(key) || (task.base_url === address && listed.has(task.name))) return false;
+      seen.add(key);
+      return true;
+    });
+    other.hidden = !rest.length && !load.error;
+    setHtml(other, `${rest.length ? `<h3 id="ollamaLoadOtherTitle">${esc(t('olOtherTitle'))}</h3>` : ''}`
+      + `${load.error ? `<p class="ollama-push-alert" role="status">${esc(t('olStatusError', { error: load.error }))}</p>` : ''}`
+      + rest.map((task) => `<div class="ollama-load-region" data-ol-other="${esc(task.id)}"></div>`).join(''));
+    rest.forEach((task) => {
+      const region = other.querySelector(`[data-ol-other="${CSS.escape(task.id)}"]`);
+      if (region) drawTask(region, task, true);
+    });
+  }
+
+  async function loadStatus() {
+    const id = ++load.request;
+    const result = await request('/api/ollama/manager/load', { seconds: LOAD_SECONDS.status });
+    if (id !== load.request) return;
+    const data = result.ok ? result.data : null;
+    if (!data || !Array.isArray(data.tasks)) {
+      // The last tasks stay, under the reason they may be out of date.
+      load.error = data ? t('omBadAnswer') : refusalText(result);
+      renderLoads();
+      return;
+    }
+    const previous = new Map(load.tasks.map((task) => [task.id, task]));
+    const activeBefore = load.tasks.filter((task) => task.active).map((task) => task.id).join(',');
+    const wasLoaded = load.loaded;
+    Object.assign(load, {
+      tasks: data.tasks, loaded: true, error: null, preread: data.preread !== false, modelsDir: data.models_dir || null,
+    });
+    if (data.timeouts) load.timeouts = { ...load.timeouts, ...data.timeouts };
+    let ended = false;
+    if (wasLoaded) {
+      data.tasks.forEach((task) => {
+        if (previous.get(task.id)?.active && !task.active) {
+          ended = true;
+          toast(t(`olDone_${task.status}`, { name: task.name }));
+        }
+      });
+    }
+    const activeAfter = load.tasks.filter((task) => task.active).map((task) => task.id).join(',');
+    // The rows' buttons change when a load starts or ends; otherwise only the cards.
+    if (activeBefore !== activeAfter && pageOpen()) render();
+    else renderLoads();
+    updateLoadDialog();
+    // Whether the model is loaded now comes from /api/ps, with the list.
+    if (ended && pageOpen()) refresh();
+  }
+
+  function stopLoadPolling() {
+    window.clearTimeout(load.timer);
+    load.timer = 0;
+  }
+
+  function scheduleLoad() {
+    stopLoadPolling();
+    if (document.hidden || !pageOpen() || !load.tasks.some((task) => task.active)) return;
+    load.timer = window.setTimeout(async () => {
+      load.timer = 0;
+      await loadStatus();
+      scheduleLoad();
+    }, LOAD_POLL);
+  }
+
+  function ctxProblem(text) {
+    const value = String(text || '').trim();
+    if (!value) return null;
+    if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > NUM_CTX_LIMIT) {
+      return t('olCtxInvalid', { max: number(NUM_CTX_LIMIT) });
+    }
+    return null;
+  }
+
+  // The keep-alive the server accepts: seconds, a duration of h, m and s, or -1.
+  function keepProblem(text) {
+    const value = String(text || '').trim().toLowerCase();
+    if (!value || value === '-1') return null;
+    if (/^\d+$/.test(value)) return Number(value) === 0 ? t('olKeepZero') : null;
+    const match = value.match(KEEP_ALIVE_PATTERN);
+    if (!match || !(match[1] || match[2] || match[3])) return t('olKeepInvalid');
+    const total = Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
+    return total === 0 ? t('olKeepZero') : null;
+  }
+
+  function setProblem(input, node, text) {
+    node.hidden = !text;
+    setText(node, text || '');
+    input.setAttribute('aria-invalid', text ? 'true' : 'false');
+  }
+
+  function openLoad(index, trigger) {
+    const model = panel.data?.models[index];
+    if (!model || loadTaskFor(model)?.active) return;
+    // Loaded on the server the list came from, which the dialog names.
+    load.dialog = { name: model.name, address: panel.data.base_url || panel.address, table: model.lookup_table ?? null, starting: false, error: null };
+    panel.returnFocus = trigger;
+    el('#ollamaLoadName').textContent = model.name;
+    el('#ollamaLoadCtx').value = storageGet(LOAD_STORAGE.ctx);
+    el('#ollamaLoadKeep').value = storageGet(LOAD_STORAGE.keep);
+    updateLoadDialog();
+    el('#ollamaLoadModal').hidden = false;
+    el('#ollamaLoadCtx').focus();
+    // The setting and whether the model files are reachable, as they are now.
+    loadStatus();
+  }
+
+  // The dialog's changing parts; called while typing, with every answer and render.
+  function updateLoadDialog() {
+    const dialog = load.dialog;
+    if (!dialog) return;
+    setText(el('#ollamaLoadDescription'), t('olDialogDescription', { address: dialog.address || '—' }));
+    const directory = load.modelsDir;
+    const reachable = Boolean(directory?.reachable);
+    let tableText = '';
+    if (reachable) {
+      if (dialog.table) tableText = dialog.table.size > 0 ? t('olTableKnown', { size: formatBytes(dialog.table.size) }) : t('olTableNone');
+      else tableText = t('olTableUnknown');
+    }
+    const tableNode = el('#ollamaLoadTable');
+    tableNode.hidden = !tableText;
+    setText(tableNode, tableText);
+    const ctx = el('#ollamaLoadCtx');
+    const keep = el('#ollamaLoadKeep');
+    const ctxText = ctxProblem(ctx.value);
+    const keepText = keepProblem(keep.value);
+    setProblem(ctx, el('#ollamaLoadCtxProblem'), ctxText);
+    setProblem(keep, el('#ollamaLoadKeepProblem'), keepText);
+    ctx.disabled = dialog.starting;
+    keep.disabled = dialog.starting;
+    // What a load will do: off and disabled while the model files cannot be read.
+    const box = el('#ollamaLoadPreread');
+    box.checked = load.preread && reachable;
+    box.disabled = !load.loaded || !reachable || load.saving || dialog.starting;
+    const mount = el('#ollamaLoadMount');
+    mount.hidden = !load.loaded || reachable;
+    if (!mount.hidden) {
+      setText(el('#ollamaLoadMountTitle'), t('olMountTitle'));
+      const key = `olDirReason_${directory?.reason}`;
+      const reason = t(key, { path: directory?.path || '' });
+      setText(el('#ollamaLoadMountReason'), reason === key ? (directory?.detail || '') : reason);
+    }
+    const error = el('#ollamaLoadError');
+    error.hidden = !dialog.error;
+    setText(error, dialog.error || '');
+    el('#ollamaLoadCancel').disabled = dialog.starting;
+    const confirm = el('#ollamaLoadConfirm');
+    confirm.disabled = dialog.starting || Boolean(ctxText || keepText);
+    setText(confirm, t(dialog.starting ? 'olStarting' : 'olConfirm'));
+  }
+
+  function closeLoad() {
+    if (load.dialog?.starting) return;
+    const name = load.dialog?.name;
+    load.dialog = null;
+    el('#ollamaLoadModal').hidden = true;
+    let target = panel.returnFocus && document.body.contains(panel.returnFocus) ? panel.returnFocus : null;
+    if (!target) {
+      const index = (panel.data?.models || []).findIndex((model) => model.name === name);
+      if (index >= 0) target = el(`[data-ol-open="${index}"]`);
+    }
+    if (!target || target.disabled) target = el('#ollamaManagerRefresh');
+    panel.returnFocus = null;
+    target?.focus();
+  }
+
+  async function savePreread(box) {
+    if (load.saving) return;
+    load.saving = true;
+    if (load.dialog) load.dialog.error = null;
+    updateLoadDialog();
+    const result = await request('/api/ollama/manager/load/settings', {
+      method: 'PUT', body: { preread: box.checked }, seconds: LOAD_SECONDS.setting,
+    });
+    load.saving = false;
+    if (result.ok && typeof result.data?.preread === 'boolean') {
+      load.preread = result.data.preread;
+      if (result.data.models_dir) load.modelsDir = result.data.models_dir;
+      toast(t('olPrereadSaved'));
+    } else if (load.dialog) {
+      load.dialog.error = t('olPrereadFailed', { error: refusalText(result) });
+    }
+    updateLoadDialog();
+  }
+
+  async function confirmLoad(confirmGpu = false) {
+    const dialog = load.dialog;
+    if (!dialog || dialog.starting) return;
+    const ctx = el('#ollamaLoadCtx').value.trim();
+    const keep = el('#ollamaLoadKeep').value.trim();
+    if (ctxProblem(ctx) || keepProblem(keep)) return;
+    dialog.starting = true;
+    dialog.error = null;
+    updateLoadDialog();
+    // Every control is disabled meanwhile; the dialog keeps the keyboard.
+    el('#ollamaLoadDialog').focus();
+    const result = await request('/api/ollama/manager/load', {
+      method: 'POST', seconds: LOAD_SECONDS.start,
+      body: { name: dialog.name, base_url: dialog.address || null, num_ctx: ctx || null, keep_alive: keep || null, confirm_gpu: confirmGpu },
+    });
+    dialog.starting = false;
+    if (load.dialog !== dialog) return;
+    const task = result.ok ? result.data?.task : null;
+    if (task) {
+      storageSet(LOAD_STORAGE.ctx, ctx);
+      storageSet(LOAD_STORAGE.keep, keep);
+      // A status poll sent before the start would bring back the tasks without it.
+      load.request += 1;
+      load.tasks = [task, ...load.tasks.filter((item) => item.id !== task.id)];
+      panel.returnFocus = null;
+      closeLoad();
+      render();
+      el(`[data-om-key="load-cancel-${CSS.escape(task.id)}"]`)?.focus();
+      toast(t('olStarted', { name: task.name }));
+      scheduleLoad();
+      return;
+    }
+    if (result.status === 409 && result.data?.status === 'gpu_busy' && !confirmGpu) {
+      const jobs = (result.data.jobs || []).map((job) => `• ${job}`).join('\n');
+      updateLoadDialog();
+      if (window.confirm(t('olGpuConfirm', { jobs }))) { confirmLoad(true); return; }
+      el('#ollamaLoadCancel').focus();
+      return;
+    }
+    dialog.error = refusalText(result);
+    updateLoadDialog();
+    el('#ollamaLoadCancel').focus();
+    // Another load of this model runs, or the answer did not come in time: show what the server has.
+    if (result.status === 409 || result.browserTimeout) loadStatus().then(scheduleLoad);
+  }
+
+  async function unloadModel(index) {
+    const model = panel.data?.models[index];
+    if (!model) return;
+    const key = unloadKey(model.name);
+    if (load.unloading.has(key)) return;
+    load.unloading.add(key);
+    render();
+    const result = await request('/api/ollama/manager/unload', {
+      method: 'POST', body: { name: model.name, base_url: panel.data.base_url || null },
+      seconds: load.timeouts.unload + BROWSER_MARGIN,
+    });
+    load.unloading.delete(key);
+    if (result.ok && result.data?.status === 'ok') {
+      toast(t('olUnloaded', { name: model.name }));
+      refresh();
+      return;
+    }
+    toast(t('olUnloadFailed', { name: model.name, error: refusalText(result) }));
+    render();
+    // The list may no longer be what it showed.
+    if (result.browserTimeout || [404, 504].includes(result.status)) refresh();
+  }
+
+  async function cancelLoad(id) {
+    const task = load.tasks.find((item) => item.id === id);
+    if (!task?.active || task.status === 'cancelling' || load.cancelling.has(id)) return;
+    if (!window.confirm(t('olConfirmCancel', { name: task.name }))) return;
+    load.cancelling.add(id);
+    renderLoads();
+    const result = await request(`/api/ollama/manager/load/${encodeURIComponent(id)}/cancel`, { method: 'POST', seconds: LOAD_SECONDS.cancel });
+    load.cancelling.delete(id);
+    if (result.ok && result.data?.task) {
+      load.request += 1;
+      load.tasks = load.tasks.map((item) => (item.id === id ? result.data.task : item));
+      toast(t('opCancelSent'));
+    } else if (result.status !== 409) {
+      // 409: it had ended meanwhile; the next answer shows how.
+      toast(refusalText(result));
+    }
+    renderLoads();
+    await loadStatus();
+    scheduleLoad();
+  }
+
+  // Dismissing a finished load also drops the older ones of the same model.
+  async function dismissLoad(id) {
+    const task = load.tasks.find((item) => item.id === id);
+    if (!task || task.active) return;
+    const same = load.tasks.filter((item) => !item.active && item.name === task.name && item.base_url === task.base_url);
+    const results = await Promise.all(same.map((item) => request(`/api/ollama/manager/load/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE', seconds: LOAD_SECONDS.dismiss,
+    })));
+    const gone = new Set(same.filter((_item, index) => results[index].ok || results[index].status === 404).map((item) => item.id));
+    load.tasks = load.tasks.filter((item) => !gone.has(item.id));
+    const failed = results.find((result) => !result.ok && result.status !== 404);
+    if (failed) toast(refusalText(failed));
+    renderLoads();
+    const index = (panel.data?.models || []).findIndex((model) => model.name === task.name);
+    if (index >= 0) el(`[data-ol-open="${index}"]`)?.focus();
   }
 
   // --- hooks for app.js -----------------------------------------------------
@@ -1247,6 +1811,10 @@ const ollamaModels = (() => {
       else if (button.dataset.omDetailsRetry !== undefined) loadDetails(Number(button.dataset.omDetailsRetry));
       else if (button.dataset.omDelete !== undefined) openDelete(Number(button.dataset.omDelete), button);
       else if (button.dataset.omRename !== undefined) openRename(Number(button.dataset.omRename), button);
+      else if (button.dataset.olOpen !== undefined) openLoad(Number(button.dataset.olOpen), button);
+      else if (button.dataset.olUnload !== undefined) unloadModel(Number(button.dataset.olUnload));
+      else if (button.dataset.olCancel !== undefined) cancelLoad(button.dataset.olCancel);
+      else if (button.dataset.olDismiss !== undefined) dismissLoad(button.dataset.olDismiss);
       else if (button.hasAttribute('data-om-notice-dismiss')) dismissNotice();
       else if (button.dataset.opOpen !== undefined) openPushForm(Number(button.dataset.opOpen));
       else if (button.hasAttribute('data-op-close')) closePushForm();
@@ -1266,9 +1834,9 @@ const ollamaModels = (() => {
     el('#ollamaManager').addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && event.target.closest?.('[data-op-form]')) closePushForm();
     });
-    // The push polls only while someone can see it.
+    // The push and the loads poll only while someone can see them.
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) stopPushPolling();
+      if (document.hidden) leavePage();
       else if (pageOpen()) openPage();
     });
     // The address field is the panel's address too: a committed change reloads it.
@@ -1291,10 +1859,27 @@ const ollamaModels = (() => {
       event.preventDefault();
       confirmRename();
     });
+    el('#ollamaLoadCancel').addEventListener('click', closeLoad);
+    el('#ollamaLoadConfirm').addEventListener('click', () => confirmLoad());
+    el('#ollamaLoadModal').addEventListener('click', (event) => { if (event.target.id === 'ollamaLoadModal') closeLoad(); });
+    el('#ollamaLoadModal').addEventListener('keydown', trapFocus);
+    el('#ollamaLoadPreread').addEventListener('change', (event) => savePreread(event.target));
+    ['#ollamaLoadCtx', '#ollamaLoadKeep'].forEach((selector) => {
+      el(selector).addEventListener('input', () => {
+        if (load.dialog) load.dialog.error = null;
+        updateLoadDialog();
+      });
+      el(selector).addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        confirmLoad();
+      });
+    });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || event.isComposing) return;
       if (!el('#ollamaDeleteModal').hidden) closeDelete();
       else if (!el('#ollamaRenameModal').hidden) closeRename();
+      else if (!el('#ollamaLoadModal').hidden) closeLoad();
     });
   }
 
@@ -1316,5 +1901,5 @@ const ollamaModels = (() => {
     if (finished && pageOpen()) refresh();
   }
 
-  return { init, configure, refresh, render, noteImport, openPage, leavePage: stopPushPolling };
+  return { init, configure, refresh, render, noteImport, openPage, leavePage };
 })();

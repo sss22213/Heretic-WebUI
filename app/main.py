@@ -43,6 +43,14 @@ from .lora_manager import LoRAManager, adapter_supported_by_ollama, suggest_merg
 from .study_journal import seed_trials as read_seed_trials
 from .ollama_models import OllamaModelService
 from .ollama_push import NAMESPACE_SETTING, OllamaPushRequest, OllamaPushService, PushRefused
+from .ollama_warm import (
+    PREREAD_SETTING,
+    LoadRefused,
+    OllamaLoadRequest,
+    OllamaLoadService,
+    OllamaUnloadRequest,
+    PrereadSettingRequest,
+)
 from .transfer_limit import NetworkLimitSettings, TransferLimitService
 from .hf_upload import HFUploadError, HFUploadManager, HFUploadRequest, HFUploadStartRequest
 from .ollama_import import (
@@ -64,6 +72,9 @@ DATASET_RESOLVED_DIR = DATA_DIR / "datasheets" / "_resolved"
 HF_TOKEN_FILE = DATA_DIR / "hf_token"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 NETWORK_LIMIT_FILE = DATA_DIR / "network_limit.json"
+# What the GGUF headers of Ollama's model files say about their lookup tables,
+# by blob digest (see app/ollama_warm.py).
+OLLAMA_GGUF_HEADER_FILE = DATA_DIR / "ollama_gguf_headers.json"
 HERETIC_VERSION_FILE = DATA_DIR / "heretic_version.json"
 HERETIC_SOURCE_DIR = Path(
     os.getenv("HERETIC_SOURCE_DIR", DATA_DIR / "heretic_upstream")
@@ -2510,11 +2521,29 @@ def ollama_models_in_use() -> dict[str, str]:
             names[task.base_model] = f"LoRA 匯入任務以此模型為基底（{task.base_model}）"
         if task.model_name:
             names[task.model_name] = f"LoRA 匯入任務正在建立此模型（{task.model_name}）"
-    # The source and target of a push to ollama.com (defined further down);
-    # another task's claim on the same name is kept, so the push still sees it.
+    # The source and target of a push to ollama.com, and the model a load is
+    # for (both defined further down); another task's claim on the same name
+    # is kept, so the push and the load still see it.
     for name, reason in ollama_push_service.in_use().items():
         names.setdefault(name, reason)
+    for name, reason in ollama_load_service.in_use().items():
+        names.setdefault(name, reason)
     return names
+
+
+def gpu_jobs_running() -> list[str]:
+    """The WebUI's own tasks that use this machine's GPU, for the load guard:
+    Heretic jobs (each needs the GPU for its whole run) and an evaluation on
+    the local GPU. A LoRA merge runs on the CPU."""
+    reasons = []
+    for job in manager.list():
+        if job.status in ("queued", "running"):
+            state = "執行中" if job.status == "running" else "排隊中"
+            reasons.append(f"Heretic 任務 {Path(job.output_directory).name}（{state}）")
+    run = eval_manager.active()
+    if run is not None and run.uses_local_gpu():
+        reasons.append(f"評測任務（{run.model_path}）")
+    return reasons
 
 
 # The model manager on the Ollama page. Its endpoints are async and await
@@ -2526,9 +2555,13 @@ ollama_model_service = OllamaModelService(OLLAMA_BASE_URL, in_use=ollama_models_
 @app.get("/api/ollama/manager/models")
 async def list_ollama_manager_models(base_url: str | None = Query(default=None, max_length=500)):
     try:
-        return await ollama_model_service.list_models(base_url)
+        result = await ollama_model_service.list_models(base_url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.get("status") == "ok":
+        # Only lookup tables already known: no model file is read for the list.
+        await ollama_load_service.annotate_models(result.get("models") or [])
+    return result
 
 
 @app.get("/api/ollama/manager/model")
@@ -2537,9 +2570,13 @@ async def show_ollama_manager_model(
     base_url: str | None = Query(default=None, max_length=500),
 ):
     try:
-        return await ollama_model_service.show_model(base_url, name)
+        result = await ollama_model_service.show_model(base_url, name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.get("status") == "ok":
+        # The model file's header and an estimate of whether its lookup table is in memory.
+        result["lookup_table"] = await ollama_load_service.lookup_table_async(name, result.get("blob_digests"))
+    return result
 
 
 @app.delete("/api/ollama/manager/model")
@@ -2566,6 +2603,84 @@ async def rename_ollama_manager_model(request: OllamaRenameRequest):
         status_code, body = await ollama_model_service.rename_model(
             request.base_url, request.name, request.new_name
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(body, status_code=status_code)
+
+
+# Loading a model into the GPU, after reading its lookup table into the page
+# cache, and unloading it (app/ollama_warm.py). The setting is kept beside the
+# UI settings.
+ollama_load_service = OllamaLoadService(
+    OLLAMA_BASE_URL,
+    cache_path=OLLAMA_GGUF_HEADER_FILE,
+    load_preread=lambda: settings_store.get_value(PREREAD_SETTING),
+    save_preread=lambda value: settings_store.set_value(PREREAD_SETTING, value),
+    gpu_busy=gpu_jobs_running,
+    in_use=ollama_models_in_use,
+)
+
+
+@app.get("/api/ollama/manager/load")
+def get_ollama_loads():
+    return ollama_load_service.status()
+
+
+@app.put("/api/ollama/manager/load/settings")
+def update_ollama_load_settings(request: PrereadSettingRequest):
+    try:
+        return ollama_load_service.set_preread(request.preread)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"無法儲存設定：{exc}") from exc
+
+
+@app.post("/api/ollama/manager/load", status_code=202)
+def start_ollama_load(request: OllamaLoadRequest):
+    try:
+        task = ollama_load_service.start(
+            request.name, request.base_url, num_ctx=request.num_ctx,
+            keep_alive=request.keep_alive, confirm_gpu=request.confirm_gpu,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LoadRefused as exc:
+        return JSONResponse(exc.body(), status_code=exc.status_code)
+    return {"task": task}
+
+
+@app.get("/api/ollama/manager/load/{task_id}")
+def get_ollama_load(task_id: str):
+    try:
+        return {"task": ollama_load_service.snapshot(task_id)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="找不到這個載入工作") from exc
+
+
+@app.post("/api/ollama/manager/load/{task_id}/cancel")
+def cancel_ollama_load(task_id: str):
+    try:
+        return {"task": ollama_load_service.cancel(task_id)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="找不到這個載入工作") from exc
+    except LoadRefused as exc:
+        return JSONResponse(exc.body(), status_code=exc.status_code)
+
+
+@app.delete("/api/ollama/manager/load/{task_id}")
+def dismiss_ollama_load(task_id: str):
+    try:
+        ollama_load_service.dismiss(task_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="找不到這個載入工作") from exc
+    except LoadRefused as exc:
+        return JSONResponse(exc.body(), status_code=exc.status_code)
+    return {"status": "ok"}
+
+
+@app.post("/api/ollama/manager/unload")
+async def unload_ollama_model(request: OllamaUnloadRequest):
+    try:
+        status_code, body = await ollama_load_service.unload(request.base_url, request.name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return JSONResponse(body, status_code=status_code)

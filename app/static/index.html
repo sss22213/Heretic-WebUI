@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20261213-1">
+  <link rel="stylesheet" href="/static/styles.css?v=20261215-1">
 </head>
 <body>
   <header class="topbar">
@@ -331,6 +331,7 @@
           <div class="ollama-manager-status" id="ollamaManagerStatus" role="status" aria-live="polite"></div>
           <div class="ollama-manager-notice" id="ollamaManagerNotice" role="alert" hidden></div>
           <section class="ollama-push" id="ollamaPush" aria-labelledby="ollamaPushTitle" hidden></section>
+          <section class="ollama-load-other" id="ollamaLoadOther" aria-labelledby="ollamaLoadOtherTitle" hidden></section>
           <div class="ollama-model-list" id="ollamaManagerList" aria-busy="false"></div>
         </section>
 
@@ -577,6 +578,46 @@
       <div class="modal-actions"><button type="button" class="secondary" id="ollamaRenameCancel" data-i18n="omRenameCancel">取消</button><button type="button" class="primary" id="ollamaRenameConfirm" data-i18n="omRenameConfirm">重新命名</button></div>
     </div>
   </div>
+  <div class="modal-backdrop" id="ollamaLoadModal" hidden>
+    <div class="modal ollama-rename-modal ollama-load-modal" id="ollamaLoadDialog" role="dialog" aria-modal="true" aria-labelledby="ollamaLoadTitle" aria-describedby="ollamaLoadDescription" tabindex="-1">
+      <div class="modal-icon" aria-hidden="true">▲</div>
+      <h2 id="ollamaLoadTitle" data-i18n="olDialogTitle">載入模型</h2>
+      <p id="ollamaLoadDescription"></p>
+      <code id="ollamaLoadName">—</code>
+      <p class="ollama-load-table" id="ollamaLoadTable" hidden></p>
+      <div class="field">
+        <label for="ollamaLoadCtx" data-i18n="olCtxLabel">上下文長度（num_ctx，選填）</label>
+        <input id="ollamaLoadCtx" inputmode="numeric" autocomplete="off" spellcheck="false" data-i18n-placeholder="olCtxPlaceholder" aria-describedby="ollamaLoadCtxHelp ollamaLoadCtxProblem">
+        <small id="ollamaLoadCtxHelp" data-i18n="olCtxHelp">留空＝Ollama 的預設。請填你的聊天程式要求的上下文長度：要求的長度和載入時不同，Ollama 會重新載入模型。</small>
+        <small class="field-warning" id="ollamaLoadCtxProblem" hidden></small>
+      </div>
+      <div class="field">
+        <label for="ollamaLoadKeep" data-i18n="olKeepLabel">保持載入時間（keep_alive，選填）</label>
+        <input id="ollamaLoadKeep" autocomplete="off" autocapitalize="off" spellcheck="false" data-i18n-placeholder="olKeepPlaceholder" aria-describedby="ollamaLoadKeepHelp ollamaLoadKeepProblem">
+        <small id="ollamaLoadKeepHelp" data-i18n="olKeepHelp">留空＝Ollama 的預設（沒有另外設定時是 5 分鐘）。可填秒數（例如 300）、時間長度（例如 10m、1h、30s），或 -1（一直保持載入）。</small>
+        <small class="field-warning" id="ollamaLoadKeepProblem" hidden></small>
+      </div>
+      <label class="toggle-field ollama-load-preread"><input type="checkbox" id="ollamaLoadPreread" aria-describedby="ollamaLoadPrereadHelp ollamaLoadMount"><span class="toggle"></span><span><strong data-i18n="olPrereadLabel">載入時先讀一遍查表</strong><small id="ollamaLoadPrereadHelp" data-i18n="olPrereadHelp">把模型檔中查表那一段先讀進系統的檔案快取，Ollama 生成時就不必等硬碟。這個設定對所有模型都有效。</small></span></label>
+      <div class="ollama-load-mount" id="ollamaLoadMount" hidden>
+        <p id="ollamaLoadMountTitle"></p>
+        <p id="ollamaLoadMountReason"></p>
+        <p id="ollamaLoadMountHelp" data-i18n="olMountHelp">要啟用，請把 Ollama 的 models 目錄以唯讀方式掛進 WebUI 容器並設定 OLLAMA_MODELS_DIR，例如在 docker-compose.override.yml 加上下面這段（/path/to/ollama/models 換成主機上 Ollama 的 models 目錄），再重新建立容器：</p>
+        <pre>services:
+  webui:
+    volumes:
+      - /path/to/ollama/models:/ollama-models:ro
+    environment:
+      OLLAMA_MODELS_DIR: /ollama-models</pre>
+      </div>
+      <ul class="ollama-rename-notes">
+        <li data-i18n="olNoteStart">先讀查表只會縮短回覆開始前的等待，不會加快生成速度。</li>
+        <li data-i18n="olNoteEvict">讀進快取的資料之後可能被系統清掉；WebUI 不會自動再讀一次，需要時請再按一次「載入」。</li>
+        <li data-i18n="olNoteOthers">Ollama 可能會卸載其他模型來騰出空間。</li>
+      </ul>
+      <p class="ollama-rename-error" id="ollamaLoadError" role="alert" hidden></p>
+      <div class="modal-actions"><button type="button" class="secondary" id="ollamaLoadCancel" data-i18n="olDialogCancel">取消</button><button type="button" class="primary" id="ollamaLoadConfirm" data-i18n="olConfirm">開始載入</button></div>
+    </div>
+  </div>
   <div class="modal-backdrop" id="trialsModal" hidden>
     <div class="modal trials-modal" role="dialog" aria-modal="true" aria-labelledby="trialsModalTitle">
       <h2 id="trialsModalTitle">選擇要匯出的 trial</h2>
@@ -586,10 +627,10 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261213-1"></script>
-  <script src="/static/trial-chart.js?v=20261213-1"></script>
-  <script src="/static/ollama-models.js?v=20261213-1"></script>
-  <script src="/static/hf-upload.js?v=20261213-1"></script>
-  <script src="/static/app.js?v=20261213-1"></script>
+  <script src="/static/i18n.js?v=20261215-1"></script>
+  <script src="/static/trial-chart.js?v=20261215-1"></script>
+  <script src="/static/ollama-models.js?v=20261215-1"></script>
+  <script src="/static/hf-upload.js?v=20261215-1"></script>
+  <script src="/static/app.js?v=20261215-1"></script>
 </body>
 </html>

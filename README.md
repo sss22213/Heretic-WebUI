@@ -15,6 +15,7 @@ A Docker-based web interface for [p-e-w/heretic](https://github.com/p-e-w/hereti
 - Download and manage Safetensors or GGUF LoRA adapters from Hugging Face.
 - Import full models and LoRA-based models into Ollama over its HTTP API.
 - Push a model from the Ollama server to ollama.com, with live progress, cancel, and the sign-in steps when the server is not connected to the account.
+- Load a model on the Ollama server into the GPU, first reading a large lookup table (such as Qwen4's) into memory so that replies do not start minutes late on a hard disk, and unload it again.
 - Convert unsupported Safetensors models to GGUF with llama.cpp.
 - Manage completed model outputs and generated GGUF artifacts.
 - Upload stored models, adapters and their GGUF files to Hugging Face, private by default, after reviewing exactly what will be sent.
@@ -244,7 +245,7 @@ The backend validates the Modelfile and converts it into fields accepted by Olla
 
 ### Models on the Ollama server
 
-Between the stored models and the import form, the **Models & Ollama** page lists every model on the Ollama server at the page's **Ollama API URL** (the server default `OLLAMA_BASE_URL` when the field is empty): name, size, parameter size, quantization, family, modification time and whether it is loaded (with its VRAM use), plus the Ollama version, the model count and the total size. **Details** asks Ollama's `/api/show` on demand: architecture, context length, capabilities, parameters, system prompt, template and license (long texts cut at 4,000 characters), parent and base model. The list loads when the page opens, on **Refresh**, after a rename or a delete, after an Ollama import finishes and when the address field changes; nothing polls in the background.
+Between the stored models and the import form, the **Models & Ollama** page lists every model on the Ollama server at the page's **Ollama API URL** (the server default `OLLAMA_BASE_URL` when the field is empty): name, size, parameter size, quantization, family, modification time and whether it is loaded (with its VRAM use and context length), plus the Ollama version, the model count and the total size. **Details** asks Ollama's `/api/show` on demand: architecture, context length, capabilities, parameters, system prompt, template and license (long texts cut at 4,000 characters), parent and base model. The list loads when the page opens, on **Refresh**, after a rename or a delete, after an Ollama import finishes and when the address field changes; nothing polls in the background.
 
 **Delete** asks for confirmation with the model's name and size, then calls Ollama's `DELETE /api/delete`. The name must match an entry of a list fetched at that moment exactly. A model a running WebUI task is creating or using is refused: the model an Ollama import is creating, the model a GGUF (Ollama) evaluation runs against, and the model a LoRA import creates or uses as its base. Tasks are matched by model name (Ollama's implied `:latest` and default namespace included) whatever Ollama address they use.
 
@@ -282,6 +283,63 @@ The push runs inside the Ollama server, so the WebUI's transfer speed limit does
 | `OLLAMA_PUSH_COPY_TIMEOUT` | `30` | 0.5–600 | the copy, and removing it |
 
 `docker-compose.yml` passes them to the container from `.env` (see `.env.example`); a value that is not a positive number falls back to the default.
+
+### Loading models into the GPU
+
+Each model in the list also has **Load** and **Unload** buttons.
+
+**Why.** Some GGUFs carry a large lookup table that llama.cpp keeps in the model file instead of moving it to the GPU: Qwen4's `per_layer_token_embd.weight` is about 13.4 GiB. Ollama maps the file into memory and reads the table from it while it generates, so until that part of the file is in the operating system's page cache, every new token waits for the disk. On a hard disk, prompts are then read at about 100 tokens a second and a reply can start minutes late. Reading that part of the file once, from start to end, puts it in the cache.
+
+**Load** opens a dialog with two optional fields; the browser remembers what was entered last:
+
+- **Context length** (`num_ctx`): blank uses Ollama's default. Use the context length your chat client asks for: when a request asks for a different length than the model was loaded with, Ollama loads the model again.
+- **Keep loaded for** (`keep_alive`): blank uses Ollama's default (5 minutes unless set otherwise). Seconds (`300`), a duration (`10m`, `1h`, `1h30m`, `30s`), or `-1` to keep the model loaded. `0` is refused, since it would unload the model right away (that is what **Unload** is for).
+
+The load then runs as a background task, with its progress under the model's row and a **Cancel load** button, in two steps:
+
+1. **Read the lookup table**, only when the setting **Read the lookup table first when loading** is on (the default; it is in the dialog and kept in `data/settings.json`), the model files are reachable (see *Setting it up* below) and the model has such a table. The WebUI finds the model's GGUF blob through Ollama's manifest (`manifests-v2/` or `manifests/` in Ollama's models directory; when neither names the model, through the `FROM` lines of `/api/show`), parses the GGUF header itself, takes the tensors whose names end in `token_embd.weight` (`token_embd.weight` and `per_layer_token_embd.weight`), and reads their byte range in order, 8 MiB at a time. The card shows the bytes read, the speed and the time left. The read is skipped, with the reason, when the available memory (`MemAvailable`) or the container's memory limit cannot hold the table plus 2 GiB. Any failure in this step (the file missing or unreadable, a damaged header) is recorded on the card and the load goes on. Two names of the same blob never read it at the same time: the second load waits for the first, then skips the read.
+2. **Load into the GPU**: `POST /api/generate` with the model name and no prompt (`stream: false`, plus `keep_alive` and `options.num_ctx` when given), which is Ollama's documented way to load a model. From a cold hard disk this can take minutes; the WebUI waits up to `OLLAMA_LOAD_TIMEOUT`.
+
+After a load, the card shows an estimate of whether the table is in memory, and the list is refreshed, so the **Loaded** badge shows the VRAM and context length `/api/ps` reports.
+
+**Unload** sends `POST /api/generate` with `keep_alive: 0`. It is refused while the model is being loaded and while another WebUI task uses it.
+
+**Protections.**
+
+- While a Heretic job (queued or running) or an evaluation on the local GPU runs, **Load** asks for confirmation first: the server answers `409` with `status: "gpu_busy"` and the tasks until the request says the user confirmed. If such a task starts while the table is being read, the load stops before Ollama is asked.
+- One load per model (and Ollama address) at a time. Meanwhile the model counts as in use, so it cannot be renamed, deleted, pushed or unloaded.
+- **Cancel load** stops the read at once, and Ollama is not asked to load anything. Once the request has gone to Ollama, cancelling only closes the WebUI's request: Ollama's API cannot cancel a load, so Ollama may still finish loading the model, and the card says so.
+
+**The lookup table in the list and the details.** **Details** read the model file's header and show the table's size and an estimate of whether it is in memory: 32 single-page reads at random places of the table, with read-ahead off, each timed (at most 2 seconds in all); a read slower than 1 ms went to the disk. The estimate cannot tell the page cache from a fast SSD, which is fine since both are fast. (`mincore()` cannot be used: the kernel reports every page as resident to a process that does not own the file, which is the case for the container's user.) Headers are cached by blob digest in `data/ollama_gguf_headers.json`, since a blob never changes. The list marks a model **Large lookup table** when a header read earlier (in the details or by a load) found at least 1 GiB of such tensors; an ordinary model's `token_embd.weight` is a few hundred MiB and is not marked. The list itself never reads a model file. Nothing runs in the background: the WebUI looks again only while a load runs, when the list loads and when details open.
+
+**Limits.**
+
+- It only shortens the wait before a reply starts; it does not make generation any faster.
+- The cached data can be evicted later (memory pressure, other large files read). The WebUI does not read the table again by itself; press **Load** again when needed.
+- Ollama loads the model again when a client asks for a different context length, so the context length entered here should be the one the client uses.
+- Ollama may unload other models to make room for this one.
+- The page cache belongs to the host's kernel: the WebUI's read helps the Ollama container only when both containers read the same files on the same machine, which is what the mount below gives.
+
+**Setting it up.** The WebUI needs Ollama's models directory (the one that contains `blobs/` and `manifests/`) mounted read-only, and `OLLAMA_MODELS_DIR` set to where it is inside the container. Without it, the setting is shown disabled with these steps, and **Load** only asks Ollama to load the model. Put the mount in `docker-compose.override.yml`, which Docker Compose reads together with `docker-compose.yml`, so that the tracked file keeps no machine-specific path:
+
+```yaml
+services:
+  webui:
+    volumes:
+      - /path/to/ollama/models:/ollama-models:ro
+    environment:
+      OLLAMA_MODELS_DIR: /ollama-models
+```
+
+Replace `/path/to/ollama/models` with the host directory Ollama keeps its models in (with the official Ollama image, the host side of its `/root/.ollama` volume, followed by `/models`). It must be the directory of the Ollama server the page talks to, on the same machine as the WebUI: the WebUI does not check that, and reading another server's files does not help the one that loads the model. The container's user (`PUID`/`PGID`) must be able to read the files; Ollama's blobs are normally readable by everyone. Recreate the container afterwards (`docker compose up -d`).
+
+| Variable | Default | Range | Meaning |
+|---|---|---|---|
+| `OLLAMA_MODELS_DIR` | empty | — | Ollama's models directory inside the container; empty, or not a directory there, means the model files are not reachable |
+| `OLLAMA_LOAD_TIMEOUT` | `900` | 10–86400 s | how long a load waits for Ollama to finish loading the model |
+| `OLLAMA_UNLOAD_TIMEOUT` | `30` | 0.5–600 s | an unload |
+
+`docker-compose.yml` passes them to the container from `.env` (see `.env.example`); a timeout that is not a positive number falls back to the default.
 
 ## LoRA Management
 

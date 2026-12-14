@@ -600,6 +600,24 @@ def summarize_models(
     }
 
 
+MODELFILE_BLOB = re.compile(r"/blobs/sha256-([0-9a-f]{64})\b")
+
+
+def modelfile_blob_digests(modelfile) -> list[str]:
+    """The blobs the FROM lines of /api/show's modelfile name (hex digests), in
+    order: a vision model names its weights and its projector."""
+    if not isinstance(modelfile, str):
+        return []
+    digests: list[str] = []
+    for line in modelfile.splitlines()[:2000]:
+        if not line.lstrip().upper().startswith("FROM "):
+            continue
+        for digest in MODELFILE_BLOB.findall(line):
+            if digest not in digests:
+                digests.append(digest)
+    return digests[:8]
+
+
 def summarize_show(name: str, data: dict) -> dict:
     """What /api/show says of one model, long texts cut to TEXT_LIMIT."""
     details = data.get("details") if isinstance(data.get("details"), dict) else {}
@@ -636,6 +654,8 @@ def summarize_show(name: str, data: dict) -> dict:
         "has_projector": bool(data.get("projector_info")),
         "renderer": _string(data.get("renderer"), 80),
         "parser": _string(data.get("parser"), 80),
+        # Where the model file is when no manifest under OLLAMA_MODELS_DIR names it.
+        "blob_digests": modelfile_blob_digests(data.get("modelfile")),
         "texts": {
             "parameters": _long_text(data.get("parameters")),
             "system": _long_text(data.get("system")),

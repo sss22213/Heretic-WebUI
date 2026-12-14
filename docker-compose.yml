@@ -17,6 +17,12 @@ services:
       OLLAMA_PUSH_IDLE_TIMEOUT: ${OLLAMA_PUSH_IDLE_TIMEOUT:-600}
       OLLAMA_PUSH_CHECK_TIMEOUT: ${OLLAMA_PUSH_CHECK_TIMEOUT:-15}
       OLLAMA_PUSH_COPY_TIMEOUT: ${OLLAMA_PUSH_COPY_TIMEOUT:-30}
+      OLLAMA_LOAD_TIMEOUT: ${OLLAMA_LOAD_TIMEOUT:-900}
+      OLLAMA_UNLOAD_TIMEOUT: ${OLLAMA_UNLOAD_TIMEOUT:-30}
+      # Ollama's models directory as this container sees it, mounted read-only
+      # from docker-compose.override.yml (see the README). Empty: a load does
+      # not read the lookup table first.
+      OLLAMA_MODELS_DIR: ${OLLAMA_MODELS_DIR:-}
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
     extra_hosts:

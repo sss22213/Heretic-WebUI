@@ -1022,7 +1022,8 @@ def test_the_panel_script_is_wired_into_the_page():
         assert hook in application
     # Every element the panel looks up exists on the page.
     for element in set(re.findall(r"el\('#(\w+)'\)", panel)) | set(re.findall(r"el\(`#(\w+)\$", panel)):
-        assert f'id="{element}"' in page or element == "ollamaModelDetails", element
+        # Per-row regions (details, a load's progress) are made with the row.
+        assert f'id="{element}"' in page or element in ("ollamaModelDetails", "ollamaLoad"), element
     # Every string it asks for exists in all four languages.
     catalog = (static / "i18n.js").read_text(encoding="utf-8")
     blocks = re.split(r"\n  '?(?:zh-TW|zh-CN|en|ja)'?: \{", catalog)[1:]
