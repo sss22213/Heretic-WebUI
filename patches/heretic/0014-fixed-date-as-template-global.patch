@@ -1,0 +1,73 @@
+diff --git a/src/heretic/model.py b/src/heretic/model.py
+index 93b575c..755bfe5 100644
+--- a/src/heretic/model.py
++++ b/src/heretic/model.py
+@@ -101,6 +101,31 @@ def strftime_fixed_date(format: str) -> str:
+     return datetime(2026, 1, 1, tzinfo=timezone.utc).strftime(format)
+ 
+ 
++def pin_chat_template_date(tokenizer: PreTrainedTokenizerBase) -> bool:
++    # Passing strftime_now to apply_chat_template does not work in Transformers
++    # 5.27: everything a template receives is rebuilt from plain data, so the
++    # function arrives as a placeholder string, and a template that calls it fails
++    # with "'str' object is not callable". The compiled template's own globals are
++    # left alone, and compilation is cached per template, so the template set up
++    # here is the one every later render of this tokenizer's chat uses.
++    # Returns False when that cannot be arranged, and the caller then passes the
++    # function to each render as before.
++    try:
++        from transformers.utils.chat_template_utils import _compile_jinja_template
++
++        source = tokenizer.get_chat_template()
++        template = _compile_jinja_template(source)
++        if template is not _compile_jinja_template(source):
++            return False
++        template.globals["strftime_now"] = strftime_fixed_date
++    except Exception:
++        # The function is private and may move, and a tokenizer may have no Jinja
++        # template at all (Qwen4's renders chats in Python). Neither may stop a
++        # model from loading.
++        return False
++    return True
++
++
+ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bool:
+     # Some chat templates (e.g. Gemma 2 and its fine-tunes) reject the system role
+     # outright, raising when one is present; others silently drop it. The only
+@@ -141,6 +166,8 @@ class Model:
+     dtype: torch.dtype
+     # Whether the model's chat template accepts a system role (see __init__).
+     supports_system_role: bool
++    # Whether the chat template itself renders the fixed date (see pin_chat_template_date).
++    chat_template_date_pinned: bool
+ 
+     def __init__(self, settings: Settings):
+         self.settings = settings
+@@ -193,6 +220,10 @@ class Model:
+         #           after the prompt and thinks the sequence is complete.
+         self.tokenizer.padding_side = "left"
+ 
++        # Before the first render, so that every render of the template in this
++        # process, the probes below and in main.py included, sees the same date.
++        self.chat_template_date_pinned = pin_chat_template_date(self.tokenizer)
++
+         # Detect once whether this tokenizer's chat template accepts a system
+         # role. Templates that don't (e.g. Gemma 2) need the system prompt folded
+         # into the first user message instead (see _apply_system_role).
+@@ -661,8 +692,14 @@ class Model:
+                 chats,
+                 add_generation_prompt=True,
+                 tokenize=False,
+-                # Overrides the function that templates call to get the current date.
+-                strftime_now=strftime_fixed_date,
++                # Overrides the function that templates call to get the current date,
++                # unless the template already has the fixed date: a render argument
++                # would hide that global, and on Transformers 5.27 arrives as a string.
++                **(
++                    {}
++                    if self.chat_template_date_pinned
++                    else {"strftime_now": strftime_fixed_date}
++                ),
+                 **self.chat_template_kwargs,
+             ),
+         )

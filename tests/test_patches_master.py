@@ -21,9 +21,10 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -728,8 +729,9 @@ def test_generate_renders_with_thinking_kwargs(patched):
     ]
     assert len(calls) == 1
     call = calls[0]
-    # The fixed-date override must survive next to the thinking flag.
-    assert "strftime_now" in [keyword.arg for keyword in call.keywords]
+    # The fixed-date override must survive next to the thinking flag (as an
+    # argument where 0014 could not give the template the date itself).
+    assert "strftime_fixed_date" in ast.unparse(call)
     assert _unpacks(call, "self", "chat_template_kwargs")
 
 
@@ -2257,3 +2259,216 @@ def test_the_webui_writes_exactly_the_settings_the_ara_modifier_has(patched):
     # (its settings model would drop any other without a word); the prompts are
     # tables of their own and print_loss is left to Heretic.
     assert set(ARA_MODIFIER_KEYS) == set(fields) - {"good_prompts", "bad_prompts", "print_loss"}
+
+
+# 0014: the fixed date reaches chat templates that call strftime_now, also on
+# Transformers releases that hand a template every argument as plain data.
+
+
+# Line 5 of meta-models/Muse-Glimmer-1.5-30B's chat template, then just enough to
+# show the date, the thinking flag and the chat.
+_DATED_TEMPLATE = (
+    "{%- set current_date = current_date | default(strftime_now('%Y-%m-%d')"
+    " if strftime_now is defined else none) -%}"
+    "Current date: {{ current_date }}."
+    "{% if enable_thinking is defined and not enable_thinking %} No thinking.{% endif %}"
+    "{% for message in messages %} {{ message.role }}: {{ message.content }}{% endfor %}"
+)
+_PLAIN_TEMPLATE = "{% for message in messages %}{{ message.role }}: {{ message.content }}\n{% endfor %}"
+
+
+def _chat_template_utils(
+    *, plain_data: bool = True, private: bool = True, cached: bool = True
+) -> ModuleType:
+    """transformers.utils.chat_template_utils, as far as Heretic's renders reach it."""
+    sandbox = pytest.importorskip("jinja2.sandbox")
+    module = ModuleType("transformers.utils.chat_template_utils")
+
+    def compile_template(source):
+        environment = sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        # Transformers gives every template a function returning the real date.
+        environment.globals["strftime_now"] = lambda format: "<today>"
+        return environment.from_string(source)
+
+    compile_cached = functools.lru_cache(compile_template)
+
+    def render_jinja_template(conversations, chat_template, **kwargs):
+        if plain_data:
+            # Transformers 5.27 (_plain_template_data): anything that is not plain
+            # data reaches the template as a placeholder string.
+            kwargs = {
+                key: value
+                if value is None or isinstance(value, (str, int, float, bool))
+                else f"<{type(value).__name__}>"
+                for key, value in kwargs.items()
+            }
+        return [compile_cached(chat_template).render(messages=chat, **kwargs) for chat in conversations]
+
+    module.render_jinja_template = render_jinja_template
+    if private:
+        module._compile_jinja_template = compile_cached if cached else compile_template
+    return module
+
+
+class _Tokenizer:
+    """Renders its chat template the way a Transformers tokenizer does."""
+
+    pad_token_id = 0
+
+    def __init__(self, utils: ModuleType, chat_template: str | None):
+        self.utils = utils
+        self.chat_template = chat_template
+
+    def get_chat_template(self, chat_template=None, tools=None):
+        if self.chat_template is None:
+            raise ValueError("Cannot use chat template functions because tokenizer.chat_template is not set")
+        return self.chat_template
+
+    def apply_chat_template(self, conversation, add_generation_prompt=False, tokenize=True, **kwargs):
+        assert not tokenize
+        batched = isinstance(conversation[0], list)
+        rendered = self.utils.render_jinja_template(
+            conversation if batched else [conversation],
+            self.get_chat_template(),
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        return rendered if batched else rendered[0]
+
+    def __call__(self, prompts, **kwargs):
+        return SimpleNamespace(to=lambda device: {"prompts": prompts})
+
+
+def _pin_function(patched):
+    return _run(
+        [_function(patched.model, "strftime_fixed_date"), _function(patched.model, "pin_chat_template_date")],
+        {"PreTrainedTokenizerBase": object, "datetime": datetime, "timezone": timezone},
+    )["pin_chat_template_date"]
+
+
+def _generate(tree: ast.Module, tokenizer: _Tokenizer, *, pinned=None, disable_thinking=False) -> str:
+    """The prompt generate() of this model.py renders for one chat."""
+    namespace = _run(
+        [_function(tree, "strftime_fixed_date"), copy.deepcopy(_method(_class(tree, "Model"), "generate"))],
+        {
+            "Any": Any, "cast": cast, "datetime": datetime, "timezone": timezone,
+            "Prompt": object, "BatchEncoding": object, "GenerateDecoderOnlyOutput": object, "LongTensor": object,
+        },
+    )
+    instance = SimpleNamespace(
+        tokenizer=tokenizer,
+        model=SimpleNamespace(device="cpu", generate=lambda prompts, **kwargs: prompts),
+        settings=SimpleNamespace(response_prefix="", disable_thinking=disable_thinking),
+        thinking_forced=False,
+        chat_template_date_pinned=pinned,
+        chat_template_kwargs={"enable_thinking": False} if disable_thinking else {},
+        _apply_system_role=lambda messages: messages,
+    )
+    inputs, _ = namespace["generate"](instance, [SimpleNamespace(system="Be brief.", user="Hi")])
+    (prompt,) = inputs["prompts"]
+    return prompt
+
+
+def _outcome(render) -> tuple[str, str]:
+    try:
+        return "rendered", render()
+    except Exception as error:
+        return "failed", type(error).__name__
+
+
+def test_the_date_is_pinned_before_the_template_is_first_rendered(patched):
+    init = _method(_class(patched.model, "Model"), "__init__")
+
+    def statements(*needles: str) -> list[int]:
+        return [
+            index for index, statement in enumerate(init.body)
+            if any(needle in ast.unparse(statement) for needle in needles)
+        ]
+
+    pins = statements("pin_chat_template_date(")
+    assert [ast.unparse(init.body[index]) for index in pins] == [
+        "self.chat_template_date_pinned = pin_chat_template_date(self.tokenizer)"
+    ]
+    # Once the tokenizer exists, and before the system role probe and the test
+    # generation of each dtype render the template: the template is shared by
+    # every render in the process, so they all see the same date.
+    (tokenizer,) = statements("AutoTokenizer.from_pretrained")
+    renders = statements("apply_chat_template", "chat_template_supports_system_role", "self.generate(")
+    assert tokenizer < pins[0] < min(renders)
+
+
+def test_a_template_that_calls_strftime_now_renders_the_fixed_date(patched, monkeypatch):
+    pin = _pin_function(patched)
+    utils = _chat_template_utils()
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    tokenizer = _Tokenizer(utils, _DATED_TEMPLATE)
+
+    # Upstream passes the function to each render, which arrives as a string:
+    # the test generation fails for every dtype and the model never loads.
+    with pytest.raises(TypeError, match="'str' object is not callable"):
+        _generate(_unpatched_model(), tokenizer)
+
+    assert pin(tokenizer) is True
+    for disable_thinking in (False, True):
+        prompt = _generate(patched.model, tokenizer, pinned=True, disable_thinking=disable_thinking)
+        assert prompt == "Current date: 2026-01-01." + (" No thinking." if disable_thinking else "") + (
+            " system: Be brief. user: Hi"
+        )
+    # The renders that pass no date, such as the probes for the system role and
+    # the chain of thought, get the same one.
+    probe = tokenizer.apply_chat_template([{"role": "user", "content": "Hi"}], tokenize=False)
+    assert probe == "Current date: 2026-01-01. user: Hi"
+    # Passing the function as well would hide the template's own again.
+    with pytest.raises(TypeError, match="'str' object is not callable"):
+        _generate(patched.model, tokenizer, pinned=False)
+
+
+def test_a_render_that_worked_before_renders_the_same(patched, monkeypatch):
+    pin = _pin_function(patched)
+    unpatched = _unpatched_model()
+    # Transformers releases that pass the function through to the template (where
+    # upstream's argument works), with and without the private function, and a
+    # template that never asks for the date on the current release.
+    for plain_data, private, template in (
+        (False, True, _DATED_TEMPLATE),
+        (False, False, _DATED_TEMPLATE),
+        (True, True, _PLAIN_TEMPLATE),
+    ):
+        utils = _chat_template_utils(plain_data=plain_data, private=private)
+        monkeypatch.setitem(sys.modules, utils.__name__, utils)
+        tokenizer = _Tokenizer(utils, template)
+        before = _generate(unpatched, tokenizer)
+        pinned = pin(tokenizer)
+        assert pinned is private
+        assert _generate(patched.model, tokenizer, pinned=pinned) == before
+        if template is _DATED_TEMPLATE:
+            assert before.startswith("Current date: 2026-01-01.")
+
+
+def test_a_template_that_cannot_be_pinned_is_rendered_as_before(patched, monkeypatch):
+    pin = _pin_function(patched)
+    unpatched = _unpatched_model()
+    cases = {
+        # The private function moved or went away.
+        "private function missing": (dict(private=False), (_DATED_TEMPLATE, _PLAIN_TEMPLATE)),
+        # The template compiled here would not be the one rendered.
+        "compilation not cached": (dict(cached=False), (_DATED_TEMPLATE, _PLAIN_TEMPLATE)),
+        # A tokenizer that renders chats its own way (Qwen4's), or not at all.
+        "no chat template": (dict(), (None,)),
+        # Fails to compile when rendered just the same.
+        "broken template": (dict(), ("{% if %}",)),
+    }
+    outcomes = set()
+    for case, (options, templates) in cases.items():
+        for template in templates:
+            utils = _chat_template_utils(**options)
+            monkeypatch.setitem(sys.modules, utils.__name__, utils)
+            tokenizer = _Tokenizer(utils, template)
+            assert pin(tokenizer) is False, case
+            # Upstream's argument then goes to each render, with upstream's result:
+            # the dated template still fails on this release, the others render.
+            outcome = _outcome(lambda: _generate(patched.model, tokenizer, pinned=False))
+            assert outcome == _outcome(lambda: _generate(unpatched, tokenizer)), case
+            outcomes.add(outcome)
+    assert ("failed", "TypeError") in outcomes
+    assert any(kind == "rendered" for kind, _ in outcomes)
