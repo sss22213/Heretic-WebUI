@@ -903,14 +903,29 @@ def model_card_base(readme: Path) -> str | None:
     return None
 
 
+def record_recency(record: dict) -> tuple[str, str]:
+    """How recent a job, merge or upload record is for the output it names.
+
+    Output names can be reused after a delete, so lookups by name let the
+    newest record win. A record moved to another name by a rename of the
+    output keeps its finished_at, so it counts from the rename instead
+    (output_renamed_at): a stale record a deleted output left under the new
+    name must not win. finished_at second keeps the order among the records
+    one rename moved.
+    """
+    finished = str(record.get("finished_at") or "")
+    return str(record.get("output_renamed_at") or finished), finished
+
+
 def recorded_merge_base(data_dir: Path, output_name: str) -> tuple[str, str] | None:
     """The model a WebUI merge built output_name from, and which record says so.
 
     A LoRA merge records its base (an output name, a /models path or a Hub
     ID); a Heretic job exporting a merged model records the model it loaded.
-    Output names can be reused after a delete, so the newest record wins.
+    Output names can be reused after a delete, so the newest record wins
+    (record_recency).
     """
-    found: list[tuple[str, str, str]] = []
+    found: list[tuple[tuple[str, str], str, str]] = []
 
     def records(pattern: str):
         for path in data_dir.glob(pattern):
@@ -924,7 +939,7 @@ def recorded_merge_base(data_dir: Path, output_name: str) -> tuple[str, str] | N
     for record in records("lora_tasks/*/task.json"):
         base = record.get("base_model")
         if record.get("operation") == "merge" and record.get("output_name") == output_name and isinstance(base, str):
-            found.append((str(record.get("finished_at") or ""), base, "LoRA 合併紀錄"))
+            found.append((record_recency(record), base, "LoRA 合併紀錄"))
     for record in records("jobs/*/job.json"):
         request = record.get("request") if isinstance(record.get("request"), dict) else {}
         model = request.get("model")
@@ -933,7 +948,7 @@ def recorded_merge_base(data_dir: Path, output_name: str) -> tuple[str, str] | N
             and request.get("export_strategy", "merge") == "merge"
             and isinstance(model, str)
         ):
-            found.append((str(record.get("finished_at") or ""), model, "Heretic 任務紀錄"))
+            found.append((record_recency(record), model, "Heretic 任務紀錄"))
     if not found:
         return None
     _, base, source = max(found)
@@ -1042,6 +1057,26 @@ def gguf_artifact_paths(
     else:
         final = bf16
     return bf16, final
+
+
+def renamed_gguf_artifacts(old_name: str, new_name: str) -> dict[str, str]:
+    """The file names an import gives an output's GGUFs, under old_name → under new_name.
+
+    Exactly the names gguf_artifact_paths and projector_artifact_path can
+    produce, so renaming an output keeps its conversions reusable; any other
+    file in its .gguf/ folder (a GGUF downloaded from a repo, a merge of a
+    split set) keeps its name.
+    """
+    names = {}
+    root = Path()
+    for include_mtp in (False, True):
+        for quantize in (None, *QUANTIZED_SIZE_RATIOS):
+            old_paths = gguf_artifact_paths(root, old_name, quantize, include_mtp)
+            new_paths = gguf_artifact_paths(root, new_name, quantize, include_mtp)
+            for old_path, new_path in zip(old_paths, new_paths):
+                names[old_path.name] = new_path.name
+    names[projector_artifact_path(root, old_name).name] = projector_artifact_path(root, new_name).name
+    return names
 
 
 def normalize_extra_special_tokens(config: dict) -> tuple[dict, bool]:
@@ -1640,6 +1675,28 @@ class OllamaImportManager:
         if card and all(card != reference for reference, _ in references):
             references.append((card, "模型卡（README.md）的 base_model"))
         return references
+
+    def mtp_base_outputs(self, output_name: str) -> set[str]:
+        """The saved models an MTP import of output_name may take the head from.
+
+        Every output its references lead to, followed as far as mtp_plan
+        follows them, whether or not that one would be the base used.
+        """
+        found: set[str] = set()
+        pending = [(output_name, 0)]
+        while pending:
+            name, depth = pending.pop()
+            for reference, _ in self._mtp_references(name, self.output_dir / name):
+                location = mtp_base_location(reference, self.output_dir)
+                if location is None or location[0] != "local":
+                    continue
+                base = Path(location[1])
+                if base.parent.resolve() != self.output_dir.resolve() or base.name in found | {output_name}:
+                    continue
+                found.add(base.name)
+                if depth < MTP_BASE_DEPTH:
+                    pending.append((base.name, depth + 1))
+        return found
 
     def mtp_plan(
         self,

@@ -57,6 +57,7 @@ from .ollama_import import (
     complete_safetensors_directory,
     format_bytes,
     gguf_kind_from_name,
+    record_recency,
 )
 
 HUB_URL = "https://huggingface.co"
@@ -452,8 +453,8 @@ def hub_id_from_reference(reference: str | None) -> str | None:
 
 
 def output_provenance(records_dir: Path, output_name: str) -> dict | None:
-    """How the WebUI made an output, from its job and LoRA merge records (newest wins)."""
-    found: list[tuple[str, dict]] = []
+    """How the WebUI made an output, from its job and LoRA merge records (newest wins, see record_recency)."""
+    found: list[tuple[tuple[str, str], dict]] = []
     for path in records_dir.glob("jobs/*/job.json"):
         record = _read_json(path)
         if record.get("status") != "completed":
@@ -469,7 +470,7 @@ def output_provenance(records_dir: Path, output_name: str) -> dict | None:
             )
         found.append(
             (
-                str(record.get("finished_at") or ""),
+                record_recency(record),
                 {
                     "kind": "heretic",
                     "base": request.get("model") if isinstance(request.get("model"), str) else None,
@@ -487,7 +488,7 @@ def output_provenance(records_dir: Path, output_name: str) -> dict | None:
         ):
             found.append(
                 (
-                    str(record.get("finished_at") or ""),
+                    record_recency(record),
                     {
                         "kind": "merge",
                         "base": record.get("base_model") if isinstance(record.get("base_model"), str) else None,
@@ -786,6 +787,9 @@ class HFUploadTask:
     limited: bool = False
     error: str | None = None
     error_code: str | None = None
+    # Set when a rename of the output moved this record to its new name (see
+    # record_recency); records from before renames existed load as None.
+    output_renamed_at: str | None = None
 
 
 @dataclass
@@ -879,6 +883,9 @@ class HFUploadManager:
         self.current: HFUploadTask | None = None
         self.process: subprocess.Popen | None = None
         self._starting = False
+        # (output_name, source) of the upload start() is planning, before it
+        # becomes self.current: it reads the output already.
+        self._starting_output: tuple[str, str] | None = None
         self._cancel_requested = False
         self._last_persist = 0.0
         self._whoami_cache: dict[str, tuple[float, dict]] = {}
@@ -947,7 +954,7 @@ class HFUploadManager:
         return result
 
     def uploaded_repo(self, output_name: str) -> str | None:
-        """The repo the newest completed upload of this output's Safetensors went to."""
+        """The repo the newest completed upload of this output's Safetensors went to (see record_recency)."""
         found = []
         for path in self.tasks_dir.glob("*/task.json"):
             record = _read_json(path)
@@ -957,18 +964,21 @@ class HFUploadManager:
                 and record.get("output_name") == output_name
                 and isinstance(record.get("repo_id"), str)
             ):
-                found.append((str(record.get("finished_at") or ""), record["repo_id"]))
+                found.append((record_recency(record), record["repo_id"]))
         return max(found)[1] if found else None
 
     def reading(self, output_name: str, source: str | None = None) -> bool:
-        """Whether the running upload reads this output (or, with source, only that kind of it)."""
+        """Whether the running upload reads this output (or, with source, only that kind of it).
+
+        An upload still being planned by start() counts too.
+        """
         with self.lock:
             task = self.current
-            return (
-                task is not None
-                and task.status in ("queued", "running")
-                and task.output_name == output_name
-                and (source is None or task.source == source)
+            readers = [self._starting_output] if self._starting_output else []
+            if task is not None and task.status in ("queued", "running"):
+                readers.append((task.output_name, task.source))
+            return any(
+                name == output_name and (source is None or kind == source) for name, kind in readers
             )
 
     # ------------------------------------------------------------ sources
@@ -1430,6 +1440,7 @@ class HFUploadManager:
             if busy:
                 raise HFUploadError(409, "output_busy", busy)
             self._starting = True
+            self._starting_output = (request.output_name, request.source)
         try:
             plan = self.plan(request, token, token_accepted)
             if plan.public["digest"] != request.plan_digest:
@@ -1470,6 +1481,7 @@ class HFUploadManager:
         finally:
             with self.lock:
                 self._starting = False
+                self._starting_output = None
 
     def _stage(self, task: HFUploadTask, plan: UploadPlan, groups: list[list[dict]]) -> list[dict]:
         """A folder per commit with links to the files to send: the only thing the child reads."""

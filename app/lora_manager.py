@@ -132,6 +132,9 @@ class LoRATask:
     error: str | None = None
     output_name: str | None = None
     lora_alpha: float | None = None
+    # Set when a rename of the merged output moved this record to its new name
+    # (see record_recency in app/ollama_import.py).
+    output_renamed_at: str | None = None
 
 
 class LoRAManager:
@@ -475,9 +478,16 @@ class LoRAManager:
             raise ValueError("同名 output 已存在，請使用其他名稱")
         if base is not None:
             self._check_merge_disk_space(base, output_dir)
-        task = self._new_task(
-            "merge", name, base_model=base_output, output_name=output_name, lora_alpha=lora_alpha
-        )
+        with self.lock:
+            # Again under the lock: a saved model can be renamed (main.py's
+            # rename_output holds this lock) until the task exists.
+            if base is not None and not complete_safetensors_directory(base):
+                raise ValueError("找不到完整的基底模型（需含全部 Safetensors 分片）")
+            if destination.exists():
+                raise ValueError("同名 output 已存在，請使用其他名稱")
+            task = self._new_task(
+                "merge", name, base_model=base_output, output_name=output_name, lora_alpha=lora_alpha
+            )
         threading.Thread(
             target=self._merge,
             args=(task.id, directory, base, output_dir, hf_repo, hf_token, lora_alpha, strategy),

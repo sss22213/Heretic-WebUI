@@ -609,3 +609,19 @@ details[open] .chevron { transform: rotate(180deg); }
   .hfu-task-actions, .hfu-task-actions.hfu-done { flex-direction: column; align-items: stretch; }
   .hfu-files th:nth-child(2), .hfu-files td:nth-child(2) { display: none; }
 }
+
+/* Rename on a stored model's card: the Ollama manager's rename button; the
+   dialog reuses the Ollama rename dialog's classes. */
+.model-actions .model-rename { min-height: 32px; padding: 5px 10px; font-size: 12px; white-space: nowrap; }
+.model-actions .model-rename:disabled { opacity: .45; cursor: not-allowed; }
+.model-actions .model-rename:disabled:hover { color: var(--ink-muted); background: var(--surface-1); border-color: var(--hairline-strong); }
+/* Three buttons leave a narrow card (two columns in a small window, a phone)
+   little room for the name: once both no longer fit, the buttons go to a line
+   of their own under it. */
+.model-card:has(.model-rename) { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.model-card:has(.model-rename) .model-icon { flex: 0 0 auto; }
+.model-card:has(.model-rename) .model-copy { flex: 1 1 160px; }
+.model-card:has(.model-rename) .model-actions { flex: 0 0 auto; margin-left: auto; }
+@media (max-width: 520px) {
+  .model-actions .model-rename { min-height: 34px; }
+}

@@ -17,9 +17,11 @@ import sys
 import threading
 import tomllib
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -54,11 +56,14 @@ from .ollama_warm import (
 from .transfer_limit import NetworkLimitSettings, TransferLimitService
 from .hf_upload import HFUploadError, HFUploadManager, HFUploadRequest, HFUploadStartRequest
 from .ollama_import import (
+    GGUF_OUTPUT_DIR_NAME,
     OllamaClient,
     OllamaImportManager,
     RepoListingError,
+    complete_safetensors_directory,
     list_repo_gguf_files,
     ollama_model_name_error,
+    renamed_gguf_artifacts,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -982,6 +987,9 @@ class Job:
     heretic_slot: str | None = None
     heretic_commit: str | None = None
     heretic_channel: str = "master"
+    # Set when a rename of the output moved this job to its new name (see
+    # record_recency in app/ollama_import.py).
+    output_renamed_at: str | None = None
 
 
 PREFIX_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
@@ -2191,21 +2199,391 @@ def list_outputs():
     return ollama_manager.list_outputs()
 
 
+# One delete or rename of a saved model at a time. A delete marks the jobs of
+# the name as deleted only once the folder is gone, and a rename to that name
+# must not move other jobs onto it in between.
+output_change_lock = threading.Lock()
+
+
 @app.delete("/api/outputs/{output_name}")
 def delete_output(output_name: str):
-    if manager.output_in_use(output_name):
-        raise HTTPException(status_code=409, detail="此模型正由 Heretic 任務使用，無法刪除")
-    # Deleting the output also removes its outputs/.gguf/ folder.
-    if hf_upload_manager.reading(output_name):
-        raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
+    with output_change_lock:
+        if manager.output_in_use(output_name):
+            raise HTTPException(status_code=409, detail="此模型正由 Heretic 任務使用，無法刪除")
+        # Deleting the output also removes its outputs/.gguf/ folder.
+        if hf_upload_manager.reading(output_name):
+            raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
+        try:
+            result = ollama_manager.delete_output(output_name)
+            manager.mark_output_deleted(output_name)
+            return result
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------- renaming a saved model
+#
+# A saved model is keyed by its folder name almost everywhere: its GGUF
+# conversions live in outputs/.gguf/<name>/ named after it, the job or LoRA
+# merge that made it (and the merges that used it as their base) find it by
+# name, and so do the Hugging Face uploads of it. A rename moves all of that
+# together. Eval runs and Ollama import records stay as they are: they record
+# what happened under the old name.
+
+# Every feature that takes an output name accepts this (LoRAManager.validate_name
+# allows 120 characters); a leading dot is for .gguf/ and staging folders.
+OUTPUT_RENAME_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}")
+
+
+class OutputRenameRequest(BaseModel):
+    new_name: str
+
+
+def local_output_name(reference) -> str | None:
+    """The saved model a job's model path points at, if any.
+
+    Only an absolute path directly in the outputs folder: Heretic runs in the
+    job's own folder, so nothing else reaches it. Records written in the
+    container say /outputs/<name>.
+    """
+    if not isinstance(reference, str):
+        return None
+    path = Path(reference.strip())
+    if path.is_absolute() and path.parent in (OUTPUT_DIR, Path("/outputs")):
+        return path.name
+    return None
+
+
+def output_rename_conflict(old: str, new: str) -> str | None:
+    """Why old cannot be renamed to new now: a task uses it, or is about to create new.
+
+    Called with the managers' locks held, so no task can start meanwhile.
+    """
+    if manager.output_in_use(old):
+        return "此模型正由 Heretic 任務寫入，無法重新命名"
+    active_jobs = [job for job in manager.jobs.values() if job.status in ("queued", "running")]
+    if any(local_output_name(job.request.get("model")) == old for job in active_jobs):
+        return "Heretic 任務正以此模型為來源模型，無法重新命名"
+    task = lora_manager.current
+    merging = task is not None and task.status in ("queued", "running") and task.operation == "merge"
+    if merging and task.output_name == old:
+        return "此模型正由 LoRA 合併寫入，無法重新命名"
+    if merging and task.base_model == old:
+        return "LoRA 合併正以此模型為基底，無法重新命名"
+    item = ollama_manager.current
+    importing = item is not None and item.status in ("queued", "running")
+    if importing and item.output_name == old:
+        return "此模型正在匯入 Ollama，無法重新命名"
+    if importing and item.include_mtp and old in ollama_manager.mtp_base_outputs(item.output_name):
+        return "Ollama 匯入任務可能從此模型帶入 MTP head，請等匯入結束後再重新命名"
+    if hf_upload_manager.reading(old):
+        return HF_UPLOAD_READING
+    run = eval_manager.active()
+    if run is not None and run.backend != "ollama" and (
+        run.model_source == old or Path(run.model_path).resolve() == (OUTPUT_DIR / old).resolve()
+    ):
+        return "評測任務正在使用此模型，無法重新命名"
+    # Tasks that will create a folder of the new name.
+    if manager.output_in_use(new):
+        return f"「{new}」是執行中 Heretic 任務的輸出名稱，請換一個名稱"
+    if merging and task.output_name == new:
+        return f"「{new}」是執行中 LoRA 合併的輸出名稱，請換一個名稱"
+    if importing and item.output_name == new:
+        return f"「{new}」是執行中 Ollama 匯入任務的下載目標，請換一個名稱"
+    return None
+
+
+def write_record(path: Path, text: str) -> None:
+    """Replace a record file atomically, keeping its modification time.
+
+    The LoRA and upload managers take the newest task.json as their latest
+    task after a restart, so a rewritten old record must not become it.
+    """
     try:
-        result = ollama_manager.delete_output(output_name)
-        manager.mark_output_deleted(output_name)
-        return result
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        stat = path.stat()
+    except FileNotFoundError:
+        stat = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        if stat is not None:
+            os.utime(temporary, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _set_fields(target, values: dict) -> None:
+    for key, value in values.items():
+        setattr(target, key, value)
+
+
+@dataclass
+class RecordRewrite:
+    """One record file a rename rewrites, with the object in memory that mirrors it."""
+
+    path: Path
+    before: str
+    after: str
+    # Update and restore the in-memory copy (a job, the managers' latest task).
+    apply: Callable[[], None] | None = None
+    revert: Callable[[], None] | None = None
+    # A job's config.toml goes with its job.json and is not counted apart.
+    counted: bool = True
+
+
+def _record_json(record: dict) -> str:
+    return json.dumps(record, ensure_ascii=False, indent=2)
+
+
+def job_record_rewrites(old: str, new: str, stamp: str) -> list[RecordRewrite]:
+    """Jobs whose output is old, or that loaded old as their model."""
+    rewrites = []
+    for job in manager.jobs.values():
+        # A job whose output was deleted keeps the name it had.
+        moves_output = not job.output_deleted and Path(job.output_directory).name == old
+        moves_source = local_output_name(job.request.get("model")) == old
+        if not (moves_output or moves_source):
+            continue
+        changes: dict = {}
+        if moves_output:
+            # Only the last component: the path may be the container's /outputs/<name>.
+            changes["output_directory"] = str(Path(job.output_directory).with_name(new))
+            changes["output_renamed_at"] = stamp
+        if moves_source:
+            model = str(Path(job.request["model"].strip()).with_name(new))
+            changes["request"] = {**job.request, "model": model}
+        original = {key: getattr(job, key) for key in changes}
+        rewrites.append(
+            RecordRewrite(
+                manager._job_dir(job.id) / "job.json",
+                before=_record_json(asdict(job)),
+                after=_record_json({**asdict(job), **changes}),
+                apply=partial(_set_fields, job, changes),
+                revert=partial(_set_fields, job, original),
+            )
+        )
+        if job.status != "failed":
+            continue
+        # A retry runs the config.toml the job was created with again.
+        config_path = manager._job_dir(job.id) / "config.toml"
+        try:
+            config = config_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        lines = config.split("\n")
+        replaced = {}
+        if moves_output:
+            replaced[f"save_directory = {toml_string(job.output_directory)}"] = (
+                f"save_directory = {toml_string(changes['output_directory'])}"
+            )
+        if moves_source:
+            replaced[f"model = {toml_string(job.request['model'])}"] = (
+                f"model = {toml_string(changes['request']['model'])}"
+            )
+        updated = [replaced.get(line, line) for line in lines]
+        if updated != lines:
+            rewrites.append(RecordRewrite(config_path, config, "\n".join(updated), counted=False))
+    return rewrites
+
+
+def task_record_rewrites(
+    tasks_dir: Path, current, changes_for: Callable[[dict], dict]
+) -> list[RecordRewrite]:
+    """The task.json files under tasks_dir that changes_for has changes for."""
+    rewrites = []
+    for path in sorted(tasks_dir.glob("*/task.json")):
+        try:
+            before = path.read_text(encoding="utf-8")
+            record = json.loads(before)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        changes = changes_for(record)
+        if not changes:
+            continue
+        rewrite = RecordRewrite(path, before=before, after=_record_json({**record, **changes}))
+        if current is not None and current.id == record.get("id"):
+            rewrite.apply = partial(_set_fields, current, changes)
+            rewrite.revert = partial(_set_fields, current, {key: getattr(current, key) for key in changes})
+        rewrites.append(rewrite)
+    return rewrites
+
+
+def lora_record_changes(record: dict, old: str, new: str, stamp: str) -> dict:
+    """A merge that wrote old, or used old as its base (a bare name is an output)."""
+    if record.get("operation") != "merge":
+        return {}
+    changes: dict = {}
+    if record.get("output_name") == old:
+        changes.update(output_name=new, output_renamed_at=stamp)
+    if record.get("base_model") == old:
+        changes["base_model"] = new
+    return changes
+
+
+def upload_record_changes(record: dict, old: str, new: str, stamp: str, gguf_names: dict[str, str]) -> dict:
+    """An upload of old: what a new upload suggests and what a retry selects follow the name."""
+    if record.get("output_name") != old:
+        return {}
+    changes: dict = {"output_name": new, "output_renamed_at": stamp}
+    files = record.get("gguf_files")
+    if isinstance(files, list):
+        renamed = [gguf_names.get(path, path) if isinstance(path, str) else path for path in files]
+        if renamed != files:
+            changes["gguf_files"] = renamed
+    return changes
+
+
+def move_output(old: str, new: str) -> dict:
+    """Rename outputs/<old> and everything keyed by its name, or nothing at all.
+
+    Everything is checked before anything changes; a step that fails undoes
+    the ones before it, in reverse order.
+    """
+    source, target = OUTPUT_DIR / old, OUTPUT_DIR / new
+    gguf_source = OUTPUT_DIR / GGUF_OUTPUT_DIR_NAME / old
+    gguf_target = OUTPUT_DIR / GGUF_OUTPUT_DIR_NAME / new
+    gguf_names = renamed_gguf_artifacts(old, new)
+    moves_gguf = gguf_source.is_dir() and not gguf_source.is_symlink()
+    file_renames: list[tuple[str, str]] = []
+    if moves_gguf:
+        try:
+            present = {path.name for path in gguf_source.iterdir()}
+            file_renames = sorted(
+                (name, gguf_names[name])
+                for name in present
+                if name in gguf_names and (gguf_source / name).is_file()
+            )
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"無法讀取 outputs/{GGUF_OUTPUT_DIR_NAME}/{old}/（{exc}），沒有做任何變更",
+            ) from exc
+        renamed = {name for name, _ in file_renames}
+        for _, name in file_renames:
+            if name in present and name not in renamed:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"outputs/{GGUF_OUTPUT_DIR_NAME}/{old}/ 裡已有 {name}，重新命名會覆寫它；"
+                    "請換一個名稱，或先移除這個檔案",
+                )
+    stamp = utc_now()
+    rewrites = [
+        *job_record_rewrites(old, new, stamp),
+        *task_record_rewrites(
+            lora_manager.tasks_dir, lora_manager.current,
+            lambda record: lora_record_changes(record, old, new, stamp),
+        ),
+        *task_record_rewrites(
+            hf_upload_manager.tasks_dir, hf_upload_manager.current,
+            lambda record: upload_record_changes(record, old, new, stamp, gguf_names),
+        ),
+    ]
+
+    undo: list[Callable[[], None]] = []
+    try:
+        # Same file system, so these are renames of a directory entry: a
+        # model of a hundred gigabytes moves as fast as an empty folder.
+        os.rename(source, target)
+        undo.append(partial(os.rename, target, source))
+        if moves_gguf:
+            os.rename(gguf_source, gguf_target)
+            undo.append(partial(os.rename, gguf_target, gguf_source))
+            # In two steps, so one file can take a name another is giving up
+            # (renaming "a" to "a-MTP" turns a-BF16 into a-MTP-BF16, which
+            # was the MTP conversion of "a" until then).
+            parked = []
+            token = uuid.uuid4().hex[:12]
+            for index, (before, after) in enumerate(file_renames):
+                temporary = gguf_target / f".rename-{token}-{index}"
+                os.rename(gguf_target / before, temporary)
+                undo.append(partial(os.rename, temporary, gguf_target / before))
+                parked.append((temporary, gguf_target / after))
+            for temporary, destination in parked:
+                os.rename(temporary, destination)
+                undo.append(partial(os.rename, destination, temporary))
+        for rewrite in rewrites:
+            if rewrite.apply is not None:
+                rewrite.apply()
+                undo.append(rewrite.revert)
+            write_record(rewrite.path, rewrite.after)
+            undo.append(partial(write_record, rewrite.path, rewrite.before))
+    except OSError as exc:
+        problems = []
+        for action in reversed(undo):
+            try:
+                action()
+            except OSError as undo_exc:
+                problems.append(str(undo_exc))
+        if problems:
+            detail = (
+                f"重新命名途中失敗（{exc}），而且無法完全復原（{'；'.join(problems)}）。"
+                f"請檢查 outputs/{old}、outputs/{new} 與資料目錄中的任務紀錄。"
+            )
+        else:
+            detail = f"重新命名途中失敗（{exc}），已全部復原為「{old}」。"
+        raise HTTPException(status_code=500, detail=detail) from exc
+    return {
+        "output_name": old,
+        "new_name": new,
+        "gguf_renamed": moves_gguf,
+        "gguf_files_renamed": len(file_renames),
+        "records_updated": sum(rewrite.counted for rewrite in rewrites),
+    }
+
+
+@app.post("/api/outputs/{output_name}/rename")
+def rename_output(output_name: str, request: OutputRenameRequest):
+    new_name = request.new_name.strip()
+    if not OUTPUT_RENAME_PATTERN.fullmatch(new_name):
+        raise HTTPException(
+            status_code=400,
+            detail="新名稱只能使用英文字母、數字、點、底線與連字號，長度 1 到 120 字元，且不能以點開頭",
+        )
+    if new_name == output_name:
+        raise HTTPException(status_code=400, detail="新名稱與目前的名稱相同")
+    # Held from the checks through the rename, so no task can start on the old
+    # name (or create the new one) in between. The order matches the one
+    # existing code nests them in: an upload's start asks the job manager
+    # whether a job writes the output while holding its own lock.
+    with (
+        output_change_lock,
+        hf_upload_manager.lock,
+        manager.lock,
+        lora_manager.lock,
+        ollama_manager.lock,
+        eval_manager.lock,
+    ):
+        source = OUTPUT_DIR / output_name
+        try:
+            found = (
+                not output_name.startswith(".")
+                and not source.is_symlink()
+                and source.resolve().parent == OUTPUT_DIR.resolve()
+                and complete_safetensors_directory(source)
+            )
+        except (OSError, ValueError):
+            found = False
+        if not found:
+            raise HTTPException(status_code=404, detail="找不到可重新命名的完整 output 模型")
+        conflict = output_rename_conflict(output_name, new_name)
+        if conflict:
+            raise HTTPException(status_code=409, detail=conflict)
+        if os.path.lexists(OUTPUT_DIR / new_name):
+            raise HTTPException(
+                status_code=409, detail=f"outputs/ 裡已有名為「{new_name}」的檔案或資料夾，請換一個名稱"
+            )
+        if os.path.lexists(OUTPUT_DIR / GGUF_OUTPUT_DIR_NAME / new_name):
+            raise HTTPException(
+                status_code=409,
+                detail=f"outputs/{GGUF_OUTPUT_DIR_NAME}/ 裡已有名為「{new_name}」的資料夾，請換一個名稱",
+            )
+        return move_output(output_name, new_name)
 
 
 @app.get("/api/settings")

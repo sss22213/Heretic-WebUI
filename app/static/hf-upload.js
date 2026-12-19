@@ -3,8 +3,9 @@
 // a confirmation built from the server's plan, and the running upload with its
 // progress, log and Cancel. Loaded before app.js, which calls hfUpload.init()
 // once, viewChanged() from showView(), render() when the language changes,
-// decorateLibrary() after drawing the stored models or the LoRA list, and
-// outputBusy() for the delete buttons the Ollama import poll enables again.
+// decorateLibrary() after drawing the stored models or the LoRA list,
+// outputBusy() for the delete and rename buttons the Ollama import poll enables
+// again, and outputRenamed() after a stored model was renamed.
 //
 // Nothing is created or sent on Hugging Face before the user confirms: the form
 // asks for a plan (the server reads the Hub but changes nothing), and the
@@ -775,7 +776,8 @@ const hfUpload = (() => {
   }
 
   // The upload buttons of the stored models (and of adapters on the LoRA page),
-  // which output is being uploaded, and its delete button, which the server refuses.
+  // which output is being uploaded, and its delete and rename buttons, which
+  // the server refuses.
   function decorateLibrary() {
     const active = isActive(hf.task);
     document.querySelectorAll('[data-hfu-output]').forEach((button) => {
@@ -797,12 +799,12 @@ const hfUpload = (() => {
         badge.textContent = percent === null ? t('hfuCardBusy', { repo: hf.task.repo_id }) : t('hfuCardBusyPercent', { repo: hf.task.repo_id, percent });
       } else if (badge) badge.remove();
     });
-    document.querySelectorAll('[data-delete-output], [data-delete-lora][data-lora-source="outputs"]').forEach((button) => {
-      const name = button.dataset.deleteOutput ?? button.dataset.deleteLora;
+    document.querySelectorAll('[data-delete-output], [data-delete-lora][data-lora-source="outputs"], [data-rename-output]').forEach((button) => {
+      const name = button.dataset.deleteOutput ?? button.dataset.deleteLora ?? button.dataset.renameOutput;
       if (outputBusy(name)) {
         button.disabled = true;
         button.dataset.hfuBlocked = '1';
-        button.title = t('hfuDeleteBlocked');
+        button.title = t(button.dataset.renameOutput === undefined ? 'hfuDeleteBlocked' : 'outRenameBlockedUpload');
       } else if (button.dataset.hfuBlocked) {
         delete button.dataset.hfuBlocked;
         button.disabled = false;
@@ -811,6 +813,52 @@ const hfUpload = (() => {
     });
     el('#hfuNewButton').disabled = active;
     el('#hfuNewButton').title = active ? t('hfuUploadBlocked') : '';
+  }
+
+  // The GGUF files converted for an output are named after it ("<name>-Q4_K_M.gguf"),
+  // and the server renames them with the output.
+  function renamedPath(path, from, to) {
+    const parts = path.split('/');
+    const file = parts.pop();
+    const renamed = file.startsWith(`${from}-`) || file.startsWith(`${from}.`) ? to + file.slice(from.length) : file;
+    return [...parts, renamed].join('/');
+  }
+
+  // A stored output was renamed (app.js, once the server answered): what the
+  // flow holds under the old name follows it, and the sources and the task
+  // (whose record the server rewrote) are read again. A plan made for the old
+  // folder is dropped: the form asks to review the upload again.
+  function outputRenamed(from, to) {
+    const oldKey = `o:${from}`;
+    const newKey = `o:${to}`;
+    // Until the fresh list arrives, the one held is shown under the new name.
+    const listed = (hf.sources?.outputs || []).find((item) => item.name === from);
+    if (listed) {
+      listed.name = to;
+      listed.gguf = (listed.gguf || []).map((file) => ({ ...file, path: renamedPath(file.path, from, to) }));
+    }
+    const ticks = hf.ggufTicks.get(oldKey);
+    if (ticks) {
+      hf.ggufTicks.delete(oldKey);
+      hf.ggufTicks.set(newKey, new Set([...ticks].map((path) => renamedPath(path, from, to))));
+    }
+    if (hf.pendingOpen?.name === from) hf.pendingOpen.name = to;
+    const select = el('#hfuSource');
+    const chosen = select.value === oldKey;
+    renderSourceOptions();
+    if (chosen && sourceEntry(newKey)) select.value = newKey;
+    if (hf.step === 'plan' && hf.body?.output_name === from && !hf.sending) {
+      hf.planRequest += 1;
+      hf.step = 'form'; hf.plan = null; hf.body = null; hf.planNotice = false; hf.planError = null;
+      hf.formError = { detail: t('outRenameHfuReview', { from, to }) };
+      renderStep();
+    } else if (hf.step === 'form') {
+      // The last plan's base_model suggestion still belongs to this output.
+      if (hf.plan?.output_name === from) hf.plan.output_name = to;
+      renderFormDetails();
+    }
+    loadSources();
+    refreshTask();
   }
 
   // --- hooks for app.js -----------------------------------------------------------
@@ -875,5 +923,5 @@ const hfUpload = (() => {
     refreshTask();
   }
 
-  return { init, viewChanged, render, decorateLibrary, outputBusy, open };
+  return { init, viewChanged, render, decorateLibrary, outputBusy, open, outputRenamed };
 })();

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20261215-1">
+  <link rel="stylesheet" href="/static/styles.css?v=20261219-1">
 </head>
 <body>
   <header class="topbar">
@@ -546,6 +546,26 @@
       <div class="modal-actions"><button class="secondary" id="deleteCancel" data-i18n="keepModel">保留模型</button><button class="danger solid" id="deleteConfirm" data-i18n="deletePermanently">永久刪除</button></div>
     </div>
   </div>
+  <div class="modal-backdrop" id="outputRenameModal" hidden>
+    <div class="modal ollama-rename-modal" id="outputRenameDialog" role="dialog" aria-modal="true" aria-labelledby="outputRenameTitle" aria-describedby="outputRenameDescription" tabindex="-1">
+      <div class="modal-icon" aria-hidden="true">◇</div>
+      <h2 id="outputRenameTitle" data-i18n="outRenameTitle">重新命名已儲存的模型</h2>
+      <p id="outputRenameDescription" data-i18n="outRenameDescription">把這個模型在本機的資料夾改成新的名稱：</p>
+      <code id="outputRenameName">—</code>
+      <div class="field">
+        <label for="outputRenameInput" data-i18n="outRenameLabel">新名稱</label>
+        <input id="outputRenameInput" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="outputRenameProblem">
+        <small class="field-warning" id="outputRenameProblem" hidden></small>
+      </div>
+      <ul class="ollama-rename-notes">
+        <li data-i18n="outRenameNoteMoves">會一起改名的有：模型資料夾、為它轉出的 GGUF 檔，以及 WebUI 自己的紀錄（Heretic 任務、LoRA 合併、Hugging Face 上傳）。</li>
+        <li data-i18n="outRenameNoteKept">已匯入 Ollama 的模型與已上傳到 Hugging Face 的 repo 不受影響，維持原本的名稱。</li>
+        <li id="outputRenameHfNote" data-i18n="outRenameNoteHf" hidden>名稱含「--」的通常是從 Hugging Face 下載的模型（資料夾名稱為 &lt;org&gt;--&lt;repo&gt;）：改名之後，WebUI 就認不出它是那個 repo，再從同一個 repo 匯入會重新下載一次。</li>
+      </ul>
+      <p class="ollama-rename-error" id="outputRenameError" role="alert" hidden></p>
+      <div class="modal-actions"><button type="button" class="secondary" id="outputRenameCancel" data-i18n="outRenameCancel">取消</button><button type="button" class="primary" id="outputRenameConfirm" data-i18n="outRenameConfirm">重新命名</button></div>
+    </div>
+  </div>
   <div class="modal-backdrop" id="ollamaDeleteModal" hidden>
     <div class="modal ollama-delete-modal" role="dialog" aria-modal="true" aria-labelledby="ollamaDeleteTitle" aria-describedby="ollamaDeleteDescription">
       <div class="modal-icon">!</div>
@@ -627,10 +647,10 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261215-1"></script>
-  <script src="/static/trial-chart.js?v=20261215-1"></script>
-  <script src="/static/ollama-models.js?v=20261215-1"></script>
-  <script src="/static/hf-upload.js?v=20261215-1"></script>
-  <script src="/static/app.js?v=20261215-1"></script>
+  <script src="/static/i18n.js?v=20261219-1"></script>
+  <script src="/static/trial-chart.js?v=20261219-1"></script>
+  <script src="/static/ollama-models.js?v=20261219-1"></script>
+  <script src="/static/hf-upload.js?v=20261219-1"></script>
+  <script src="/static/app.js?v=20261219-1"></script>
 </body>
 </html>

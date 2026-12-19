@@ -308,6 +308,8 @@ WebUI 提供繁體中文、簡體中文、英文與日文。語言選擇同時�
 
 「模型與 Ollama」頁面的模型庫可以手動刪除已完成輸出。刪除前會顯示二次確認，並同時清理該 output 的 Safetensors 與 `outputs/.gguf/<output-name>`；正在執行 Heretic 或 Ollama 匯入的模型會拒絕刪除。刪除後原任務仍保留為完成狀態，並記錄其 output 已被移除。
 
+模型庫也可以重新命名已完成的模型。改名會變更 `./outputs` 下的資料夾，以及 WebUI 中所有以這個名稱對應的東西：`outputs/.gguf/<output-name>` 資料夾，其中 Ollama 匯入為這個模型轉換的 GGUF 檔（`<名稱>-BF16.gguf`、`<名稱>-<量化>.gguf`、含 `-MTP-` 的版本與 `<名稱>-mmproj-F16.gguf`）也會跟著改名，之後的匯入可以直接沿用（從 repo 下載的 GGUF 保留原檔名）；產生它的任務或 LoRA 合併紀錄、以它為基底的 LoRA 合併、以它為模型的 Heretic 任務；以及它的 Hugging Face 上傳紀錄（為它建議的 repo、重試時選取的檔案）。兩個資料夾都是原地改名，上百 GB 的模型也是立即完成，不佔額外空間。新名稱只能使用英文字母、數字、`.`、`_`、`-`，最長 120 字元，不能以 `.` 開頭。有任務正在使用這個模型時會拒絕改名（寫入或載入它的 Heretic 任務、寫出它或以它為基底的 LoRA 合併、匯入它或可能從它帶入 MTP head 的 Ollama 匯入、它的 Hugging Face 上傳、使用它的評測）；有任務即將建立同名資料夾，或 `outputs/<新名稱>`、`outputs/.gguf/<新名稱>` 已經存在時也會拒絕。途中任何一步失敗，先前完成的步驟都會復原。評測紀錄與 Ollama 匯入紀錄保留舊名稱，Ollama 與 Hugging Face 上的模型也不會改名。從 Hugging Face 下載的模型以 `<org>--<repo>` 命名；改名之後再從同一個 repo 匯入，會重新下載一次。
+
 若要處理本機模型，放入 `./models`，再於 WebUI 使用 `/models/<資料夾>`。單一 GPU 工作站一次只允許一個執行中任務。
 
 ## 修改方式：Abliteration 或 ARA

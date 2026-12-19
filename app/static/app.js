@@ -3,6 +3,8 @@ const state = {
   locale: localStorage.getItem('heretic-language') || 'zh-TW', pendingDelete: null, importLoaded: false,
   loraTaskSignature: null, hereticVersion: { master: null, ara: null },
   evalRuns: [], evalPresets: [], evalPresetsOllama: [], evalSignature: null, ollamaModels: [],
+  // The last poll of the Ollama import, for the stored models' delete and rename buttons.
+  ollamaImport: null,
 };
 const EVAL_NOTICE_DEFAULT = '評測與 Heretic 任務共用 GPU，同一時間只能執行一項；若評測的 Ollama 位址指向遠端主機，則不佔本機 GPU，可與 Heretic 任務並行。4-bit 量化模型的分數會與 BF16 略有差異，比較時請使用相同設定。';
 const EVAL_NOTICE_OLLAMA = 'GGUF 模式透過 Ollama 的 OpenAI 相容 API 評測，只支援生成式任務（如 gsm8k）；hellaswag、mmlu 等選擇題任務需要 logprobs，Ollama API 不提供，請改用 Safetensors 後端。';
@@ -153,8 +155,9 @@ function renderSeedSources() {
   const select = $('#seedSource');
   const modifier = $('#jobForm').elements.modifier.value;
   const sources = state.jobs.filter((job) => jobModifier(job) === modifier && !job.request.reexport_source && job.status !== 'queued');
-  // The job list is polled; rebuilding an open dropdown would close it.
-  const signature = `${modifier}:${sources.map((job) => job.id).join(',')}`;
+  // The job list is polled; rebuilding an open dropdown would close it. The
+  // output's name counts too: a renamed output changes the option's label.
+  const signature = `${modifier}:${sources.map((job) => `${job.id}=${job.output_directory}`).join(',')}`;
   if (select.dataset.sources === signature) return;
   const chosen = select.value;
   select.innerHTML = `<option value="" data-i18n="seedNone">${escapeHtml(t('seedNone'))}</option>` + sources.map((job) => {
@@ -278,6 +281,8 @@ function renderOutputs() {
   const select = $('#ollamaOutput');
   const previous = select.value;
   $('#outputCount').textContent = state.outputs.length;
+  // An open rename dialog checks its name against this list, in this language.
+  updateOutputRename();
   if (!state.outputs.length) {
     select.innerHTML = `<option value="">${escapeHtml(t('noCompleteModels'))}</option>`;
     $('#ollamaOutputHelp').textContent = t('completeOnly');
@@ -293,11 +298,30 @@ function renderOutputs() {
     <article class="model-card">
       <div class="model-icon">◇</div>
       <div class="model-copy"><strong title="${escapeHtml(output.name)}">${escapeHtml(output.name)}</strong><small>${formatBytes(output.size)} · ${output.file_count} ${escapeHtml(t('files'))} · ${escapeHtml(output.architectures?.[0] || 'Unknown')}</small></div>
-      <div class="model-actions"><button type="button" class="model-upload" data-hfu-output="${escapeHtml(output.name)}">${escapeHtml(t('hfuCardButton'))}</button><button class="model-delete" data-delete-output="${escapeHtml(output.name)}" title="${escapeHtml(t('deleteModel'))}" aria-label="${escapeHtml(t('deleteModel'))}">×</button></div>
+      <div class="model-actions"><button type="button" class="model-upload" data-hfu-output="${escapeHtml(output.name)}">${escapeHtml(t('hfuCardButton'))}</button><button type="button" class="secondary model-rename" data-rename-output="${escapeHtml(output.name)}" title="${escapeHtml(t('outRenameModel', { name: output.name }))}" aria-label="${escapeHtml(t('outRenameModel', { name: output.name }))}">${escapeHtml(t('outRenameButton'))}</button><button class="model-delete" data-delete-output="${escapeHtml(output.name)}" title="${escapeHtml(t('deleteModel'))}" aria-label="${escapeHtml(t('deleteModel'))}">×</button></div>
     </article>`).join('');
   document.querySelectorAll('[data-delete-output]').forEach((button) => button.addEventListener('click', () => openDeleteModal(button.dataset.deleteOutput)));
+  document.querySelectorAll('[data-rename-output]').forEach((button) => button.addEventListener('click', () => openOutputRename(button.dataset.renameOutput, button)));
   // The upload buttons (handled by hf-upload.js) and an output being uploaded.
   hfUpload.decorateLibrary();
+  syncOutputActions();
+}
+
+// The delete and rename buttons of the stored models: the server refuses both
+// while that output is being imported into Ollama or uploaded to Hugging Face
+// (hf-upload.js's decorateLibrary() blocks them for an upload as well). The
+// rename button says why. Called after drawing the cards and with every poll
+// of the Ollama import.
+function syncOutputActions() {
+  const item = state.ollamaImport;
+  const importing = item && ['queued', 'running'].includes(item.status) ? item.output_name : null;
+  document.querySelectorAll('[data-delete-output], [data-rename-output]').forEach((button) => {
+    const name = button.dataset.deleteOutput ?? button.dataset.renameOutput;
+    const uploading = hfUpload.outputBusy(name);
+    button.disabled = name === importing || uploading;
+    if (button.dataset.renameOutput === undefined) return;
+    button.title = t(name === importing ? 'outRenameBlockedImport' : (uploading ? 'outRenameBlockedUpload' : 'outRenameModel'), { name });
+  });
 }
 
 async function refreshOutputs() {
@@ -710,6 +734,161 @@ async function deletePendingOutput() {
   finally { button.disabled = false; button.textContent = t('deletePermanently'); }
 }
 
+// Renaming a stored model (POST /api/outputs/{name}/rename): the server moves
+// its folder, the GGUF files converted from it and the WebUI's own records,
+// and refuses (409) while anything uses it; the page then reads again every
+// list that names stored models.
+const OUTPUT_NAME_LIMIT = 120;
+// The server's rule: 1 to 120 letters, digits, ".", "_" and "-", not starting with ".".
+const OUTPUT_NAME_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$/;
+// The dialog's model (null while closed), the button it was opened from, the
+// request under way and the server's answer to the last one.
+const outputRename = { name: null, returnFocus: null, busy: false, error: '' };
+
+// What is wrong with a new name, as [key, variables]; null when nothing is.
+function outputRenameProblem(value, current) {
+  if (!value) return ['outRenameEmpty'];
+  if (value === current) return ['outRenameSame'];
+  if (!OUTPUT_NAME_PATTERN.test(value)) {
+    // Which part of the rule it breaks: the characters, the leading dot or the length.
+    const wrong = [...new Set(value.replace(/[A-Za-z0-9._-]/g, ''))];
+    if (wrong.length) return ['outRenameChars', { chars: wrong.map((char) => t('outRenameCharsItem', { char })).join(' ') }];
+    if (value.startsWith('.')) return ['outRenameDot'];
+    return ['outRenameLong', { count: value.length, limit: OUTPUT_NAME_LIMIT }];
+  }
+  // The server also refuses a folder that is not listed here (409).
+  if (state.outputs.some((output) => output.name === value)) return ['outRenameTaken', { name: value }];
+  return null;
+}
+
+// The card's rename button of a stored model, if it is drawn.
+function outputRenameButton(name) {
+  return [...document.querySelectorAll('[data-rename-output]')].find((button) => button.dataset.renameOutput === name) || null;
+}
+
+function openOutputRename(name, trigger) {
+  outputRename.name = name;
+  outputRename.returnFocus = trigger;
+  outputRename.busy = false;
+  outputRename.error = '';
+  $('#outputRenameName').textContent = name;
+  // A model downloaded from Hugging Face is kept as <org>--<repo>; the import
+  // finds it again by that name only.
+  $('#outputRenameHfNote').hidden = !name.includes('--');
+  const input = $('#outputRenameInput');
+  input.value = name;
+  updateOutputRename();
+  $('#outputRenameModal').hidden = false;
+  // Selected, so typing replaces the name and the arrow keys edit it.
+  input.focus();
+  input.select();
+}
+
+// The dialog's changing parts: the check of the typed name, the server's
+// answer and the buttons. Called while typing, after each answer and whenever
+// the stored models are drawn (a new list or language).
+function updateOutputRename() {
+  if (!outputRename.name) return;
+  const input = $('#outputRenameInput');
+  const problem = outputRenameProblem(input.value.trim(), outputRename.name);
+  // The untouched current name is a note, not a mistake.
+  const invalid = Boolean(problem) && problem[0] !== 'outRenameSame';
+  const note = $('#outputRenameProblem');
+  note.textContent = problem ? t(problem[0], problem[1]) : '';
+  note.hidden = !problem;
+  note.className = invalid ? 'field-warning' : 'field-note';
+  input.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+  const error = $('#outputRenameError');
+  error.textContent = outputRename.error;
+  error.hidden = !outputRename.error;
+  input.disabled = outputRename.busy;
+  $('#outputRenameCancel').disabled = outputRename.busy;
+  const confirm = $('#outputRenameConfirm');
+  confirm.disabled = outputRename.busy || Boolean(problem);
+  confirm.textContent = t(outputRename.busy ? 'outRenaming' : 'outRenameConfirm');
+}
+
+// restoreFocus: back to the button the dialog was opened from, or the same
+// model's once the cards were drawn again.
+function closeOutputRename(restoreFocus = true) {
+  if (outputRename.busy || !outputRename.name) return;
+  const name = outputRename.name;
+  const opener = outputRename.returnFocus;
+  outputRename.name = null;
+  outputRename.returnFocus = null;
+  $('#outputRenameModal').hidden = true;
+  if (!restoreFocus) return;
+  let target = opener && document.body.contains(opener) ? opener : outputRenameButton(name);
+  if (!target || target.disabled) target = $('#refreshOutputsButton');
+  target.focus();
+}
+
+// Tab stays inside the open dialog.
+function trapOutputRenameFocus(event) {
+  if (event.key !== 'Tab') return;
+  const controls = [...$('#outputRenameDialog').querySelectorAll('button:not([disabled]), input:not([disabled])')];
+  if (!controls.length) { event.preventDefault(); return; }
+  const first = controls[0]; const last = controls[controls.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+}
+
+async function confirmOutputRename() {
+  const from = outputRename.name;
+  if (!from || outputRename.busy) return;
+  const input = $('#outputRenameInput');
+  const value = input.value.trim();
+  if (outputRenameProblem(value, from)) { input.focus(); return; }
+  outputRename.busy = true;
+  outputRename.error = '';
+  updateOutputRename();
+  // Every control is disabled meanwhile; the dialog keeps the keyboard.
+  $('#outputRenameDialog').focus();
+  let result;
+  try {
+    result = await api(`/api/outputs/${encodeURIComponent(from)}/rename`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_name: value }),
+    });
+  } catch (error) {
+    // The server's sentence (invalid or taken name, model in use or gone, a
+    // rename rolled back) stays in the dialog, where the name can be changed.
+    outputRename.busy = false;
+    outputRename.error = error?.message || String(error);
+    updateOutputRename();
+    input.focus();
+    // The model may be gone, or (without an answer) renamed after all.
+    refreshOutputs();
+    return;
+  }
+  outputRename.busy = false;
+  const to = result?.new_name || value;
+  const chosen = $('#ollamaOutput').value === from;
+  closeOutputRename(false);
+  toast(t('outRenamed', { from, to }));
+  // A name typed or suggested in another form now names nothing.
+  [$('#mergeBaseSelect'), $('#evalModelSource')].forEach((field) => { if (field.value.trim() === from) field.value = to; });
+  // The upload flow's source list and anything it holds under the old name.
+  hfUpload.outputRenamed(from, to);
+  await refreshOutputs();
+  if (chosen && state.outputs.some((output) => output.name === to)) {
+    $('#ollamaOutput').value = to;
+    updateMtpField();
+  }
+  // The evaluation's model list; the jobs' and the LoRA page's records and
+  // merge-base suggestions come from the server, which rewrote them.
+  renderEvalForm();
+  refreshJobs();
+  refreshLoras();
+  // The keyboard goes to the renamed model's button, unless it moved on
+  // meanwhile. (Until the browser notices, the hidden dialog keeps the focus.)
+  const active = document.activeElement;
+  if (!active || active === document.body || !active.isConnected
+    || $('#outputLibrary').contains(active) || $('#outputRenameModal').contains(active)) {
+    const button = outputRenameButton(to);
+    (button && !button.disabled ? button : $('#refreshOutputsButton')).focus();
+  }
+}
+
 async function refreshOllamaImport() {
   try {
     const item = await api('/api/ollama/import');
@@ -731,8 +910,9 @@ async function refreshOllamaImport() {
     const running = ['queued', 'running'].includes(item.status);
     $('#ollamaSubmitButton').disabled = running;
     $('#ollamaSubmitButton').textContent = running ? t('importRunning') : t('startImport');
-    // An output being uploaded to Hugging Face cannot be deleted either.
-    document.querySelectorAll('[data-delete-output]').forEach((button) => { button.disabled = (running && button.dataset.deleteOutput === item.output_name) || hfUpload.outputBusy(button.dataset.deleteOutput); });
+    // The output being imported, or uploaded to Hugging Face, cannot be deleted or renamed.
+    state.ollamaImport = item;
+    syncOutputActions();
   } catch (error) { toast(`Ollama 狀態更新失敗：${error?.message || error}`); }
 }
 
@@ -960,6 +1140,20 @@ $('#deleteCancel').addEventListener('click', closeDeleteModal);
 $('#deleteConfirm').addEventListener('click', deletePendingOutput);
 $('#deleteModal').addEventListener('click', (event) => { if (event.target.id === 'deleteModal') closeDeleteModal(); });
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('#deleteModal').hidden) closeDeleteModal(); });
+$('#outputRenameCancel').addEventListener('click', () => closeOutputRename());
+$('#outputRenameConfirm').addEventListener('click', confirmOutputRename);
+$('#outputRenameModal').addEventListener('click', (event) => { if (event.target.id === 'outputRenameModal') closeOutputRename(); });
+$('#outputRenameModal').addEventListener('keydown', trapOutputRenameFocus);
+$('#outputRenameInput').addEventListener('input', () => { outputRename.error = ''; updateOutputRename(); });
+$('#outputRenameInput').addEventListener('keydown', (event) => {
+  // Not the Enter that ends an input method's composition.
+  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  confirmOutputRename();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !event.isComposing && !$('#outputRenameModal').hidden) closeOutputRename();
+});
 // The projector toggle only makes sense for a VL model, and its default follows
 // the selection: a vision model imported without it silently loses image input.
 function updateProjectorField() {
