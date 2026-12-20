@@ -305,6 +305,8 @@ def test_only_names_the_import_produces_are_renamed():
     assert names["m-Q2_K.gguf"] == "n-Q2_K.gguf"
     assert names["m-MTP-Q6_K.gguf"] == "n-MTP-Q6_K.gguf"
     assert names["m-mmproj-F16.gguf"] == "n-mmproj-F16.gguf"
+    # Muse Glimmer 1.5's projector is written in f32.
+    assert names["m-mmproj-F32.gguf"] == "n-mmproj-F32.gguf"
     for name in ("m-Q5_K_M.gguf", "m-F16.gguf", "m-q4_k_m.gguf", "m-MTP-mmproj-F16.gguf", "mm-BF16.gguf"):
         assert name not in names
 

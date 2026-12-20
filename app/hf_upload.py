@@ -539,8 +539,9 @@ def _provenance_sentence(name: str, provenance: dict | None) -> str | None:
 def _gguf_type(path: str, output_name: str) -> tuple[str, bool]:
     """(what a GGUF file is, whether its name is the WebUI conversion's)."""
     base = path.rsplit("/", 1)[-1]
-    if base == f"{output_name}-mmproj-F16.gguf":
-        return "vision projector (mmproj), F16", True
+    for float_type in ("F16", "F32"):
+        if base == f"{output_name}-mmproj-{float_type}.gguf":
+            return f"vision projector (mmproj), {float_type}", True
     match = GGUF_WEBUI_NAME.match(base)
     if match:
         kind = match["type"].upper()

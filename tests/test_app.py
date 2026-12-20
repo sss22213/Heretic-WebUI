@@ -56,6 +56,7 @@ from app.ollama_import import (
     gguf_file_name_error,
     model_has_vision,
     projector_artifact_path,
+    projector_outtype,
     projector_record_path,
     projector_reuse_blocker,
     importable_files,
@@ -3455,11 +3456,14 @@ def test_a_projector_is_only_reused_when_this_llama_cpp_converted_it(tmp_path: P
     assert projector_reuse_blocker(projector, None) is None
     # A projector from before the records, and one from another llama.cpp.
     assert "沒有紀錄" in projector_reuse_blocker(projector, "b" * 40)
-    record.write_text(json.dumps({"llama_cpp_revision": "a" * 40}))
+    record.write_text(json.dumps({"file": projector.name, "llama_cpp_revision": "a" * 40}))
     blocker = projector_reuse_blocker(projector, "b" * 40)
     assert "a" * 12 in blocker and "b" * 12 in blocker
     assert projector_reuse_blocker(projector, "a" * 40) is None
-    for broken in ("", "not json", "[]", json.dumps({"llama_cpp_revision": None})):
+    # The folder's one record may be about a projector of the other float type.
+    other = json.dumps({"file": "vl-mmproj-F32.gguf", "llama_cpp_revision": "a" * 40})
+    for broken in ("", "not json", "[]", json.dumps({"llama_cpp_revision": "a" * 40}), other,
+                   json.dumps({"file": projector.name, "llama_cpp_revision": None})):
         record.write_text(broken)
         assert projector_reuse_blocker(projector, "a" * 40) is not None
 
@@ -3497,7 +3501,9 @@ def test_a_projector_from_another_llama_cpp_is_converted_again(tmp_path: Path, m
     # No record: converted before this image kept them.
     assert manager._ensure_projector(item, source) == projector
     assert projector.read_bytes() == b"new-mmproj"
-    assert json.loads(projector_record_path(projector).read_text()) == {"llama_cpp_revision": "b" * 40}
+    assert json.loads(projector_record_path(projector).read_text()) == {
+        "file": "vl-mmproj-F16.gguf", "llama_cpp_revision": "b" * 40,
+    }
     assert (tmp_path / "calls").read_text() == "x"
     assert "沒有紀錄" in log.read_text(encoding="utf-8")
 
@@ -3510,9 +3516,94 @@ def test_a_projector_from_another_llama_cpp_is_converted_again(tmp_path: Path, m
     projector.write_bytes(b"old-mmproj")
     assert manager._ensure_projector(item, source) == projector
     assert projector.read_bytes() == b"new-mmproj"
-    assert json.loads(projector_record_path(projector).read_text()) == {"llama_cpp_revision": "c" * 40}
+    assert json.loads(projector_record_path(projector).read_text())["llama_cpp_revision"] == "c" * 40
     assert (tmp_path / "calls").read_text() == "xx"
     assert "由另一版 llama.cpp 轉出" in log.read_text(encoding="utf-8")
+
+
+def test_only_glimmer_1_5_gets_an_f32_projector(tmp_path: Path):
+    glimmer_1_5 = _glimmer_output(tmp_path, "glimmer-1.5", {"depth": 27, "use_ij_pos_encoding": True})
+    glimmer_1_0 = _glimmer_output(tmp_path, "glimmer", {"depth": 27})
+    other = _vision_output(tmp_path, "vl", "Qwen3_5ForConditionalGeneration")
+
+    assert projector_outtype(glimmer_1_5) == "f32"
+    assert projector_outtype(glimmer_1_0) == "f16"
+    assert projector_outtype(other) == "f16"
+    assert projector_outtype(tmp_path / "missing") == "f16"
+    assert projector_artifact_path(tmp_path, "m").name == "m-mmproj-F16.gguf"
+    assert projector_artifact_path(tmp_path, "m", "f32").name == "m-mmproj-F32.gguf"
+
+
+def test_glimmer_1_5_projector_is_converted_in_f32_and_replaces_the_f16_one(tmp_path: Path, monkeypatch):
+    # Ollama 0.40.25 answered every image with one repeated token when given
+    # the f16 projector, and read the images correctly with the f32 one.
+    output_root = tmp_path / "outputs"
+    source = _glimmer_output(output_root, "glimmer", {"depth": 27, "use_ij_pos_encoding": True})
+    stale = projector_artifact_path(output_root, "glimmer")
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"f16-mmproj")
+    text_gguf = stale.with_name("glimmer-Q4_K_M.gguf")
+    text_gguf.write_bytes(b"text")
+    tools = tmp_path / "llama.cpp"
+    tools.mkdir()
+    (tools / "convert_hf_to_gguf.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "outtype = sys.argv[sys.argv.index('--outtype') + 1]\n"
+        "Path(sys.argv[sys.argv.index('--outfile') + 1]).write_bytes(('mmproj-' + outtype).encode())\n"
+        f"Path({str(tmp_path / 'calls')!r}).open('a').write('x')\n"
+    )
+    (tools / "REVISION").write_text("b" * 40 + "\n")
+    monkeypatch.setattr("app.ollama_import.LLAMA_CPP_DIR", tools)
+    monkeypatch.setattr("app.ollama_import.PROJECTOR_DISK_RESERVE", 0)
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    item = OllamaImport(
+        id="glimmer-f32", status="running", output_name="glimmer", model_name="glimmer:q4_k_m",
+        base_url="http://ollama:11434", quantize="q4_K_M",
+        created_at="2026-01-01T00:00:00+00:00", modelfile="FROM .",
+        resolved_format="gguf", attach_projector=True,
+    )
+    manager.current = item
+    manager._persist(item)
+
+    projector = manager._ensure_projector(item, source)
+
+    assert projector == projector_artifact_path(output_root, "glimmer", "f32")
+    assert projector.read_bytes() == b"mmproj-f32"
+    assert json.loads(projector_record_path(projector).read_text()) == {
+        "file": "glimmer-mmproj-F32.gguf", "llama_cpp_revision": "b" * 40,
+    }
+    # The superseded projector is gone; the text model next to it is not touched.
+    assert not stale.exists() and text_gguf.read_bytes() == b"text"
+    log = (tmp_path / "data" / "ollama_imports" / item.id / "run.log").read_text(encoding="utf-8")
+    assert "F32" in log and "已移除先前的 F16 projector" in log
+    # And it is reused as any other projector is.
+    assert manager._ensure_projector(item, source) == projector
+    assert (tmp_path / "calls").read_text() == "x"
+
+
+def test_an_f32_projector_needs_more_free_disk(tmp_path: Path, monkeypatch):
+    output_root = tmp_path / "outputs"
+    source = _glimmer_output(output_root, "glimmer", {"depth": 27, "use_ij_pos_encoding": True})
+    tools = tmp_path / "llama.cpp"
+    tools.mkdir()
+    (tools / "convert_hf_to_gguf.py").write_text("raise SystemExit('must not run')\n")
+    monkeypatch.setattr("app.ollama_import.LLAMA_CPP_DIR", tools)
+    free = 10 * 1024**3
+    monkeypatch.setattr("app.ollama_import.shutil.disk_usage", lambda _path: SimpleNamespace(free=free))
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    item = OllamaImport(
+        id="glimmer-disk", status="running", output_name="glimmer", model_name="glimmer:q4_k_m",
+        base_url="http://ollama:11434", quantize="q4_K_M",
+        created_at="2026-01-01T00:00:00+00:00", modelfile="FROM .",
+        resolved_format="gguf", attach_projector=True,
+    )
+    manager.current = item
+    manager._persist(item)
+
+    # 10 GiB is plenty for an f16 projector (3 GiB), not for this one (12 GiB).
+    with pytest.raises(RuntimeError, match="12.0 GiB"):
+        manager._ensure_projector(item, source)
 
 
 def test_the_image_records_the_llama_cpp_it_builds():

@@ -248,6 +248,15 @@ def test_custom_code_follows_auto_map_and_relative_imports(tmp_path):
     assert any(item["path"] == "unrelated.py" for item in skipped)
 
 
+def test_a_projector_of_either_float_type_is_labelled_as_one():
+    from app.hf_upload import _gguf_type
+
+    assert _gguf_type("model-a-mmproj-F16.gguf", "model-a") == ("vision projector (mmproj), F16", True)
+    # Muse Glimmer 1.5's is written in f32, and must not read as an unquantized model.
+    assert _gguf_type("model-a-mmproj-F32.gguf", "model-a") == ("vision projector (mmproj), F32", True)
+    assert _gguf_type("model-a-F32.gguf", "model-a") == ("F32 (not quantized)", True)
+
+
 def test_scan_gguf_leaves_out_hidden_merges_and_partial_files(tmp_path):
     folder = tmp_path / "gguf"
     write(folder / "model-a-Q4_K_M.gguf", b"q" * 10)

@@ -30,6 +30,9 @@ LLAMA_CPP_DIR = Path(os.getenv("LLAMA_CPP_DIR", "/opt/llama.cpp"))
 GGUF_OUTPUT_DIR_NAME = ".gguf"
 # Vision encoders convert to roughly a gigabyte of f16; keep a little headroom.
 PROJECTOR_DISK_RESERVE = 3 * 1024**3
+# The one projector written in f32 is also a large one: Muse Glimmer 1.5's is
+# 7.2 GiB (3.6 GiB in f16).
+PROJECTOR_F32_RESERVE_FACTOR = 4
 # Architectures whose safetensors import is broken in current Ollama releases;
 # route them through the local llama.cpp conversion instead. Qwen3.5/3.6 VL:
 # Ollama 0.31.2's converter emits block_count including the MTP layer without
@@ -61,6 +64,38 @@ GGUF_MIN_OLLAMA_VERSION = {
 # release that adds the model; an older llama.cpp reads the vision encoder as
 # 1.0's and the model then answers every image with one repeated token.
 GLIMMER_1_5_PROJECTOR_MIN_OLLAMA_VERSION = (0, 40, 25)
+PROJECTOR_OUTTYPES = ("f16", "f32")
+
+
+def is_glimmer_1_5(directory: Path) -> bool:
+    """Whether config.json describes Muse Glimmer 1.5, the way llama.cpp's converter tells it from 1.0."""
+    try:
+        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    vision = config.get("vision_config")
+    architectures = config.get("architectures") or []
+    return (
+        "MuseGlimmerForConditionalGeneration" in architectures
+        and isinstance(vision, dict)
+        and bool(vision.get("use_ij_pos_encoding"))
+    )
+
+
+def projector_outtype(directory: Path) -> str:
+    """The float type llama.cpp writes a model's projector in.
+
+    f16, except for Muse Glimmer 1.5: the llama.cpp of Ollama 0.40.25 (b13494)
+    runs that vision encoder in half precision when its weights are f16, most
+    of the image embeddings come out non-finite, and the model answers every
+    image with one repeated token and then fails on plain text too until it
+    is reloaded (llama.cpp #35195, fixed from b13514). With f32 weights the
+    encoder runs in f32: on Ollama 0.40.25 with an RTX 5090 the f16 projector
+    failed on every image and the f32 one read them correctly.
+    """
+    return "f32" if is_glimmer_1_5(directory) else "f16"
 QUANTIZED_SIZE_RATIOS = {
     "q2_K": 0.2,
     "q3_K_M": 0.28,
@@ -166,15 +201,7 @@ def ollama_quantize_error(version: str, quantize: str | None) -> str | None:
 
 def ollama_projector_version_error(version: str, directory: Path) -> str | None:
     """Why this Ollama cannot use the projector llama.cpp will convert, if it cannot."""
-    try:
-        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    vision = config.get("vision_config")
-    if "MuseGlimmerForConditionalGeneration" not in (config.get("architectures") or []):
-        return None
-    # What llama.cpp's converter tells 1.5 from 1.0 by.
-    if not isinstance(vision, dict) or not vision.get("use_ij_pos_encoding"):
+    if not is_glimmer_1_5(directory):
         return None
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     if not match or tuple(int(part) for part in match.groups()) >= GLIMMER_1_5_PROJECTOR_MIN_OLLAMA_VERSION:
@@ -756,10 +783,11 @@ def model_has_vision(directory: Path) -> bool:
     return isinstance(config.get("vision_config"), dict) and bool(config["vision_config"])
 
 
-def projector_artifact_path(root: Path, output_name: str) -> Path:
+def projector_artifact_path(root: Path, output_name: str, outtype: str = "f16") -> Path:
     # One projector per output, shared by every quantization level: llama.cpp
-    # writes the vision encoder in f16 regardless of the text model's quant.
-    return root / GGUF_OUTPUT_DIR_NAME / output_name / f"{output_name}-mmproj-F16.gguf"
+    # writes the vision encoder in one float type (see projector_outtype)
+    # regardless of the text model's quant.
+    return root / GGUF_OUTPUT_DIR_NAME / output_name / f"{output_name}-mmproj-{outtype.upper()}.gguf"
 
 
 def llama_cpp_revision(llama_cpp_dir: Path | None = None) -> str | None:
@@ -784,6 +812,10 @@ def projector_record_path(projector: Path) -> Path:
     return projector.with_name("mmproj.source.json")
 
 
+def projector_record(projector: Path, revision: str) -> dict:
+    return {"file": projector.name, "llama_cpp_revision": revision}
+
+
 def projector_reuse_blocker(projector: Path, revision: str | None) -> str | None:
     """Why a projector converted earlier has to be converted again, if it has to.
 
@@ -797,7 +829,9 @@ def projector_reuse_blocker(projector: Path, revision: str | None) -> str | None
         return None
     try:
         record = json.loads(projector_record_path(projector).read_text(encoding="utf-8"))
-        converted_by = record.get("llama_cpp_revision") if isinstance(record, dict) else None
+        # The folder has one record: it must be this file's.
+        about_this_file = isinstance(record, dict) and record.get("file") == projector.name
+        converted_by = record.get("llama_cpp_revision") if about_this_file else None
     except (OSError, ValueError):
         converted_by = None
     if converted_by == revision:
@@ -1187,7 +1221,9 @@ def renamed_gguf_artifacts(old_name: str, new_name: str) -> dict[str, str]:
             new_paths = gguf_artifact_paths(root, new_name, quantize, include_mtp)
             for old_path, new_path in zip(old_paths, new_paths):
                 names[old_path.name] = new_path.name
-    names[projector_artifact_path(root, old_name).name] = projector_artifact_path(root, new_name).name
+    for outtype in PROJECTOR_OUTTYPES:
+        old_projector = projector_artifact_path(root, old_name, outtype)
+        names[old_projector.name] = projector_artifact_path(root, new_name, outtype).name
     return names
 
 
@@ -2664,7 +2700,8 @@ class OllamaImportManager:
         safetensors, and llama.cpp recognizes it as a projector by its GGUF
         metadata, so the file name only has to be distinct from the text GGUF.
         """
-        path = projector_artifact_path(self.output_dir, item.output_name)
+        outtype = projector_outtype(source)
+        path = projector_artifact_path(self.output_dir, item.output_name, outtype)
         revision = llama_cpp_revision()
         if path.is_file() and path.stat().st_size > 0:
             blocker = projector_reuse_blocker(path, revision)
@@ -2677,12 +2714,16 @@ class OllamaImportManager:
             raise RuntimeError(
                 f"找不到 llama.cpp 轉換器：{converter}。請重建 WebUI image 或設定 LLAMA_CPP_DIR。"
             )
+        path.parent.mkdir(parents=True, exist_ok=True)
         free = shutil.disk_usage(path.parent).free
-        if free < PROJECTOR_DISK_RESERVE:
+        reserve = PROJECTOR_DISK_RESERVE * (PROJECTOR_F32_RESERVE_FACTOR if outtype == "f32" else 1)
+        if free < reserve:
             raise RuntimeError(
-                f"視覺 projector 轉換空間不足：至少需要 {format_bytes(PROJECTOR_DISK_RESERVE)}，"
+                f"視覺 projector 轉換空間不足：至少需要 {format_bytes(reserve)}，"
                 f"目前只有 {format_bytes(free)} 可用。"
             )
+        if outtype != "f16":
+            self._log(item, f"這個模型的視覺 projector 以 {outtype.upper()} 轉換（F16 的在 Ollama 0.40.25 上看圖會失敗）")
         self._set_phase(item, "converting_projector")
         self._log(item, f"轉換視覺編碼器 → mmproj GGUF：{path.name}")
         temporary = path.with_suffix(path.suffix + ".partial")
@@ -2698,7 +2739,7 @@ class OllamaImportManager:
                     "--outfile",
                     str(temporary),
                     "--outtype",
-                    "f16",
+                    outtype,
                 ],
             )
         if not temporary.is_file() or temporary.stat().st_size == 0:
@@ -2708,7 +2749,16 @@ class OllamaImportManager:
         record.unlink(missing_ok=True)
         temporary.replace(path)
         if revision is not None:
-            record.write_text(json.dumps({"llama_cpp_revision": revision}) + "\n", encoding="utf-8")
+            record.write_text(json.dumps(projector_record(path, revision)) + "\n", encoding="utf-8")
+        # An output has one projector. One in the other float type is what an
+        # earlier import converted before this model's type changed, and it
+        # must not be the file a later upload to Hugging Face offers.
+        for other in PROJECTOR_OUTTYPES:
+            stale = projector_artifact_path(self.output_dir, item.output_name, other)
+            if stale != path and stale.is_file():
+                size = stale.stat().st_size
+                stale.unlink()
+                self._log(item, f"已移除先前的 {other.upper()} projector：{stale.name}（{format_bytes(size)}）")
         self._log(item, "視覺 projector 會保留在 .gguf/ 目錄，其他量化等級匯入時可直接重用")
         return path
 
