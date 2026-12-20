@@ -2,7 +2,7 @@
 FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime AS llama-cpp-builder
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG LLAMA_CPP_REF=fac2b1567e5ad734819fb2d30287d7e64721255d
+ARG LLAMA_CPP_REF=22089e2be17c78565b3a63f3d3a2285ff008f83e
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake git \
     && rm -rf /var/lib/apt/lists/*
@@ -21,6 +21,7 @@ RUN git init /opt/llama.cpp \
         -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build --config Release --target llama-quantize llama-gguf-split -j 4 \
     && cp build/bin/llama-quantize build/bin/llama-gguf-split /tmp/ \
+    && git rev-parse HEAD > REVISION \
     && rm -rf .git build \
     && mkdir -p build/bin \
     && mv /tmp/llama-quantize /tmp/llama-gguf-split build/bin/

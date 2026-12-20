@@ -45,14 +45,22 @@ GGUF_REQUIRED_ARCHITECTURES = {
 }
 # Oldest Ollama whose bundled llama.cpp loads the GGUF this image's llama.cpp
 # writes. Qwen4: the qwen4 manifests in Ollama's library carry
-# "requires": "0.40.21". Qwen3.5 family: the converter now writes the merged
-# attn_qkv_gate / ssm_beta_alpha tensors (llama.cpp #32102), which Ollama
-# first bundles in 0.40.18.
+# "requires": "0.40.21". Qwen3.5 family: the converter writes the merged
+# attn_qkv_gate / ssm_beta_alpha tensors, for the dense models since llama.cpp
+# #32102, which Ollama first bundles in 0.40.18, and for the MoE models since
+# #35001 (2026-12-17), which is in the b13494 that Ollama 0.40.25 bundles;
+# the llama.cpp of 0.40.24, released the same day, is not known to have it.
 GGUF_MIN_OLLAMA_VERSION = {
     "Qwen4MoeForConditionalGeneration": (0, 40, 21),
     "Qwen3_5ForConditionalGeneration": (0, 40, 18),
-    "Qwen3_5MoeForConditionalGeneration": (0, 40, 18),
+    "Qwen3_5MoeForConditionalGeneration": (0, 40, 25),
 }
+# Muse Glimmer 1.5 lays its image positions out differently from 1.0, so its
+# projector has a type of its own (clip.vision.projector_type
+# "muse-glimmer-1.5", llama.cpp #35153). Ollama loads it from 0.40.25, the
+# release that adds the model; an older llama.cpp reads the vision encoder as
+# 1.0's and the model then answers every image with one repeated token.
+GLIMMER_1_5_PROJECTOR_MIN_OLLAMA_VERSION = (0, 40, 25)
 QUANTIZED_SIZE_RATIOS = {
     "q2_K": 0.2,
     "q3_K_M": 0.28,
@@ -153,6 +161,28 @@ def ollama_quantize_error(version: str, quantize: str | None) -> str | None:
         f"Ollama {version} 的 Safetensors 匯入路徑不接受 {quantize}：{since} 起 Ollama 不再把 "
         f"Safetensors 轉成 GGUF，這條路徑只能量化成 {'、'.join(SAFETENSORS_QUANTIZE_TYPES)}。"
         "請改選其中一種，或把匯入路徑改成 GGUF（由 WebUI 內建的 llama.cpp 轉換並量化）。"
+    )
+
+
+def ollama_projector_version_error(version: str, directory: Path) -> str | None:
+    """Why this Ollama cannot use the projector llama.cpp will convert, if it cannot."""
+    try:
+        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    vision = config.get("vision_config")
+    if "MuseGlimmerForConditionalGeneration" not in (config.get("architectures") or []):
+        return None
+    # What llama.cpp's converter tells 1.5 from 1.0 by.
+    if not isinstance(vision, dict) or not vision.get("use_ij_pos_encoding"):
+        return None
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not match or tuple(int(part) for part in match.groups()) >= GLIMMER_1_5_PROJECTOR_MIN_OLLAMA_VERSION:
+        return None
+    required = ".".join(str(part) for part in GLIMMER_1_5_PROJECTOR_MIN_OLLAMA_VERSION)
+    return (
+        f"Ollama {version} 無法使用 Muse Glimmer 1.5 的視覺 projector，"
+        f"請先將 Ollama 更新至 {required} 以上，或取消「附加視覺 projector」只匯入文字模型。"
     )
 
 
@@ -730,6 +760,51 @@ def projector_artifact_path(root: Path, output_name: str) -> Path:
     # One projector per output, shared by every quantization level: llama.cpp
     # writes the vision encoder in f16 regardless of the text model's quant.
     return root / GGUF_OUTPUT_DIR_NAME / output_name / f"{output_name}-mmproj-F16.gguf"
+
+
+def llama_cpp_revision(llama_cpp_dir: Path | None = None) -> str | None:
+    """The llama.cpp commit this image converts with, if the image recorded it.
+
+    The Dockerfile writes it to REVISION next to the converter. A llama.cpp
+    set through LLAMA_CPP_DIR, or an image built before that, has none.
+    """
+    try:
+        revision = ((llama_cpp_dir or LLAMA_CPP_DIR) / "REVISION").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    return revision or None
+
+
+def projector_record_path(projector: Path) -> Path:
+    """The record next to a converted projector of which llama.cpp converted it.
+
+    An output has one projector, so the name does not repeat the output's:
+    renaming the output moves the folder and leaves the record valid.
+    """
+    return projector.with_name("mmproj.source.json")
+
+
+def projector_reuse_blocker(projector: Path, revision: str | None) -> str | None:
+    """Why a projector converted earlier has to be converted again, if it has to.
+
+    A newer llama.cpp can write a model's projector differently (Muse Glimmer
+    1.5 got a projector type of its own), and Ollama then misreads the old
+    file without any error. So a projector is only reused when this image's
+    llama.cpp is the one that converted it. Without a recorded revision of
+    this image there is nothing to compare, and the file is reused as before.
+    """
+    if revision is None:
+        return None
+    try:
+        record = json.loads(projector_record_path(projector).read_text(encoding="utf-8"))
+        converted_by = record.get("llama_cpp_revision") if isinstance(record, dict) else None
+    except (OSError, ValueError):
+        converted_by = None
+    if converted_by == revision:
+        return None
+    if isinstance(converted_by, str) and converted_by:
+        return f"由另一版 llama.cpp 轉出（{converted_by[:12]}，目前是 {revision[:12]}）"
+    return f"沒有紀錄是哪一版 llama.cpp 轉出的（目前是 {revision[:12]}）"
 
 
 def conversion_extra_args(source: Path, include_mtp: bool = False) -> list[str]:
@@ -2590,9 +2665,13 @@ class OllamaImportManager:
         metadata, so the file name only has to be distinct from the text GGUF.
         """
         path = projector_artifact_path(self.output_dir, item.output_name)
+        revision = llama_cpp_revision()
         if path.is_file() and path.stat().st_size > 0:
-            self._log(item, f"沿用既有視覺 projector：{path.name}")
-            return path
+            blocker = projector_reuse_blocker(path, revision)
+            if blocker is None:
+                self._log(item, f"沿用既有視覺 projector：{path.name}")
+                return path
+            self._log(item, f"既有視覺 projector {blocker}，重新轉換")
         converter, _ = llama_cpp_tools()
         if not converter.is_file():
             raise RuntimeError(
@@ -2624,7 +2703,12 @@ class OllamaImportManager:
             )
         if not temporary.is_file() or temporary.stat().st_size == 0:
             raise RuntimeError("llama.cpp 未產生 mmproj GGUF 輸出")
+        record = projector_record_path(path)
+        # Dropped first: a record must never describe a file it was not written for.
+        record.unlink(missing_ok=True)
         temporary.replace(path)
+        if revision is not None:
+            record.write_text(json.dumps({"llama_cpp_revision": revision}) + "\n", encoding="utf-8")
         self._log(item, "視覺 projector 會保留在 .gguf/ 目錄，其他量化等級匯入時可直接重用")
         return path
 
@@ -2740,6 +2824,11 @@ class OllamaImportManager:
                     gguf_path = self._ensure_repo_gguf(item, hf_token)
                     upload = [gguf_path]
                 else:
+                    if item.attach_projector:
+                        # Before the conversion, which can take most of an hour.
+                        blocker = ollama_projector_version_error(version, directory)
+                        if blocker:
+                            raise RuntimeError(blocker)
                     gguf_path = self._ensure_gguf(item, directory, version, hf_token)
                     upload = [gguf_path]
                     if item.attach_projector:

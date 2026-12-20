@@ -56,13 +56,17 @@ from app.ollama_import import (
     gguf_file_name_error,
     model_has_vision,
     projector_artifact_path,
+    projector_record_path,
+    projector_reuse_blocker,
     importable_files,
+    llama_cpp_revision,
     llama_cpp_tools,
     model_architectures,
     normalize_extra_special_tokens,
     ollama_compatibility_error,
     ollama_gguf_version_error,
     ollama_model_name_error,
+    ollama_projector_version_error,
     ollama_quantize_error,
     parse_modelfile,
     quantize_format_error,
@@ -2909,6 +2913,10 @@ def test_fresh_gguf_conversions_need_an_ollama_that_can_load_them():
     assert ollama_gguf_version_error("0.41.0-rc1", qwen4) is None
     assert "0.40.18" in ollama_gguf_version_error("0.40.17", qwen35)
     assert ollama_gguf_version_error("0.40.18", qwen35) is None
+    # The MoE models' merged tensors (llama.cpp #35001) load from the b13494 of Ollama 0.40.25.
+    qwen35_moe = ["Qwen3_5MoeForConditionalGeneration"]
+    assert "0.40.25" in ollama_gguf_version_error("0.40.24", qwen35_moe)
+    assert ollama_gguf_version_error("0.40.25", qwen35_moe) is None
     assert ollama_gguf_version_error("0.32.13", ["Gemma4UnifiedForConditionalGeneration"]) is None
     # An unparseable version must not block the import.
     assert ollama_gguf_version_error("未知", qwen4) is None
@@ -3368,6 +3376,153 @@ def test_gguf_import_attaches_a_converted_projector(tmp_path: Path, monkeypatch)
     # A second quantization level reuses the projector instead of reconverting.
     assert manager._ensure_projector(item, output_root / "vl") == projector
     assert (tmp_path / "calls").read_text() == "x"
+
+
+def _glimmer_output(output_root: Path, name: str, vision: dict) -> Path:
+    source = output_root / name
+    source.mkdir(parents=True)
+    (source / "config.json").write_text(
+        json.dumps({"architectures": ["MuseGlimmerForConditionalGeneration"], "vision_config": vision})
+    )
+    (source / "model.safetensors").write_bytes(b"safetensors")
+    return source
+
+
+def test_glimmer_1_5_projector_needs_an_ollama_that_reads_its_type(tmp_path: Path):
+    # llama.cpp's converter tells 1.5 from 1.0 by use_ij_pos_encoding.
+    glimmer_1_5 = _glimmer_output(tmp_path, "glimmer-1.5", {"depth": 27, "use_ij_pos_encoding": True})
+    glimmer_1_0 = _glimmer_output(tmp_path, "glimmer", {"depth": 27})
+    other = _vision_output(tmp_path, "vl", "Qwen3_5ForConditionalGeneration")
+
+    error = ollama_projector_version_error("0.40.21", glimmer_1_5)
+    assert "0.40.25" in error and "projector" in error
+    assert ollama_projector_version_error("0.40.24", glimmer_1_5) is not None
+    assert ollama_projector_version_error("0.40.25", glimmer_1_5) is None
+    assert ollama_projector_version_error("0.41.0-rc1", glimmer_1_5) is None
+    assert ollama_projector_version_error("0.40.21", glimmer_1_0) is None
+    assert ollama_projector_version_error("0.40.21", other) is None
+    # Neither an unreadable version nor an unreadable config blocks the import.
+    assert ollama_projector_version_error("未知", glimmer_1_5) is None
+    assert ollama_projector_version_error("0.40.21", tmp_path / "missing") is None
+
+
+def test_glimmer_1_5_projector_import_stops_before_converting_for_an_older_ollama(
+    tmp_path: Path, monkeypatch
+):
+    output_root = tmp_path / "outputs"
+    _glimmer_output(output_root, "glimmer", {"depth": 27, "use_ij_pos_encoding": True})
+
+    class FakeClient:
+        def __init__(self, base_url):
+            pass
+
+        def version(self):
+            return {"version": "0.40.21"}
+
+    monkeypatch.setattr("app.ollama_import.OllamaClient", FakeClient)
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    monkeypatch.setattr(manager, "_ensure_gguf", lambda *args: pytest.fail("nothing may be converted"))
+    item = OllamaImport(
+        id="glimmer-old-ollama", status="queued", output_name="glimmer", model_name="glimmer:q4_k_m",
+        base_url="http://ollama:11434", quantize="q4_K_M",
+        created_at="2026-01-01T00:00:00+00:00", modelfile="FROM .",
+        resolved_format="gguf", attach_projector=True,
+    )
+    manager.current = item
+    manager._persist(item)
+
+    manager._run(item.id)
+
+    assert item.status == "failed"
+    assert "0.40.25" in item.error and "projector" in item.error
+
+
+def test_llama_cpp_revision_is_read_from_the_image(tmp_path: Path):
+    assert llama_cpp_revision(tmp_path) is None
+    (tmp_path / "REVISION").write_text("\n")
+    assert llama_cpp_revision(tmp_path) is None
+    (tmp_path / "REVISION").write_text("22089e2be17c78565b3a63f3d3a2285ff008f83e\n")
+    assert llama_cpp_revision(tmp_path) == "22089e2be17c78565b3a63f3d3a2285ff008f83e"
+
+
+def test_a_projector_is_only_reused_when_this_llama_cpp_converted_it(tmp_path: Path):
+    projector = tmp_path / "vl-mmproj-F16.gguf"
+    projector.write_bytes(b"mmproj")
+    record = projector_record_path(projector)
+    assert record.parent == projector.parent and "vl" not in record.name
+
+    # Nothing recorded about this image's llama.cpp: nothing to compare with.
+    assert projector_reuse_blocker(projector, None) is None
+    # A projector from before the records, and one from another llama.cpp.
+    assert "沒有紀錄" in projector_reuse_blocker(projector, "b" * 40)
+    record.write_text(json.dumps({"llama_cpp_revision": "a" * 40}))
+    blocker = projector_reuse_blocker(projector, "b" * 40)
+    assert "a" * 12 in blocker and "b" * 12 in blocker
+    assert projector_reuse_blocker(projector, "a" * 40) is None
+    for broken in ("", "not json", "[]", json.dumps({"llama_cpp_revision": None})):
+        record.write_text(broken)
+        assert projector_reuse_blocker(projector, "a" * 40) is not None
+
+
+def test_a_projector_from_another_llama_cpp_is_converted_again(tmp_path: Path, monkeypatch):
+    # Muse Glimmer 1.5: the projector an older llama.cpp wrote has 1.0's type,
+    # and Ollama answers every image with one repeated token when it gets it.
+    output_root = tmp_path / "outputs"
+    source = _vision_output(output_root, "vl", "Qwen3_5ForConditionalGeneration")
+    projector = projector_artifact_path(output_root, "vl")
+    projector.parent.mkdir(parents=True)
+    projector.write_bytes(b"old-mmproj")
+    tools = tmp_path / "llama.cpp"
+    tools.mkdir()
+    (tools / "convert_hf_to_gguf.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "Path(sys.argv[sys.argv.index('--outfile') + 1]).write_bytes(b'new-mmproj')\n"
+        f"Path({str(tmp_path / 'calls')!r}).open('a').write('x')\n"
+    )
+    (tools / "REVISION").write_text("b" * 40 + "\n")
+    monkeypatch.setattr("app.ollama_import.LLAMA_CPP_DIR", tools)
+    monkeypatch.setattr("app.ollama_import.PROJECTOR_DISK_RESERVE", 0)
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    item = OllamaImport(
+        id="proj-stale", status="running", output_name="vl", model_name="vl:q4_k_m",
+        base_url="http://ollama:11434", quantize="q4_K_M",
+        created_at="2026-01-01T00:00:00+00:00", modelfile="FROM .",
+        resolved_format="gguf", attach_projector=True,
+    )
+    manager.current = item
+    manager._persist(item)
+    log = tmp_path / "data" / "ollama_imports" / item.id / "run.log"
+
+    # No record: converted before this image kept them.
+    assert manager._ensure_projector(item, source) == projector
+    assert projector.read_bytes() == b"new-mmproj"
+    assert json.loads(projector_record_path(projector).read_text()) == {"llama_cpp_revision": "b" * 40}
+    assert (tmp_path / "calls").read_text() == "x"
+    assert "沒有紀錄" in log.read_text(encoding="utf-8")
+
+    # Same llama.cpp: reused.
+    assert manager._ensure_projector(item, source) == projector
+    assert (tmp_path / "calls").read_text() == "x"
+
+    # The image moves to another llama.cpp: converted again, and recorded.
+    (tools / "REVISION").write_text("c" * 40 + "\n")
+    projector.write_bytes(b"old-mmproj")
+    assert manager._ensure_projector(item, source) == projector
+    assert projector.read_bytes() == b"new-mmproj"
+    assert json.loads(projector_record_path(projector).read_text()) == {"llama_cpp_revision": "c" * 40}
+    assert (tmp_path / "calls").read_text() == "xx"
+    assert "由另一版 llama.cpp 轉出" in log.read_text(encoding="utf-8")
+
+
+def test_the_image_records_the_llama_cpp_it_builds():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    pinned = re.search(r"^ARG LLAMA_CPP_REF=([0-9a-f]{40})$", dockerfile, re.MULTILINE).group(1)
+    # Written before .git is removed, so a branch or tag given as a build argument is recorded as its commit.
+    assert dockerfile.index("git rev-parse HEAD > REVISION") < dockerfile.index("rm -rf .git build")
+    for readme in ("README.md", "README.zh-TW.md"):
+        assert pinned in (root / readme).read_text(encoding="utf-8"), readme
 
 
 def test_outputs_listing_flags_vision_models(tmp_path: Path):
