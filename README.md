@@ -160,13 +160,16 @@ The **ARA jobs** page is not the ARA method above. It runs the upstream `ara` re
 
 The **Models & Ollama** page lists complete merged outputs from `./outputs`. Supported architectures can be uploaded directly as Safetensors through the Ollama blob API. Architectures that cannot be imported reliably in that form, including Gemma 4 Unified and the Qwen3.5/3.6 family, are converted to GGUF inside the WebUI container first. Explicitly selecting Safetensors for a combination known to produce an unloadable model (such as Qwen3.5/3.6 on Ollama 0.31.2) is rejected before any upload starts.
 
-Available quantization options are:
+The quantization type has to match the import path, because a different program quantizes on each:
 
-- `Q2_K`
-- `Q3_K_M`
-- `Q4_K_M`
-- `Q6_K`
-- `Q8_0`
+| Import path | Quantized by | Types |
+| --- | --- | --- |
+| GGUF | llama.cpp, inside the WebUI container | `Q2_K`, `Q3_K_M`, `Q4_K_M`, `Q6_K`, `Q8_0` |
+| Safetensors | Ollama itself | `int4`, `nvfp4`, `mxfp4` (4-bit), `int8`, `mxfp8` (8-bit) |
+
+From 0.34.1 Ollama no longer converts Safetensors to GGUF, so on the Safetensors path it only takes the types of the second row: Ollama 0.40.21 answers `Q4_K_M` there with `unsupported quantize type`, and only once every file has been uploaded. The WebUI therefore refuses a mismatch before it converts or uploads anything: one of Ollama's types on the GGUF path, or a `Q` type on the Safetensors path of Ollama 0.34.1 or later (an older Ollama is sent what was chosen). The form shows which path the import will take, and once that is the GGUF path, Ollama's types cannot be selected.
+
+A model imported on the Safetensors path stays in Safetensors form and is run by Ollama's MLX engine, which reads a vision model's image encoder from the same weights, so there is no projector to attach there and the form switches that option off. A finished import only means that Ollama accepted and quantized the weights, so try the model before relying on it: on Ollama 0.40.21 with an NVIDIA GPU, a merged `meta-models/Muse-Glimmer-1.5-30B` imported as `nvfp4` was created in 7 minutes and loaded (24 GB), and then generated only noise, with and without the chat template.
 
 The default Ollama endpoint is:
 

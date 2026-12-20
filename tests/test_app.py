@@ -63,7 +63,9 @@ from app.ollama_import import (
     ollama_compatibility_error,
     ollama_gguf_version_error,
     ollama_model_name_error,
+    ollama_quantize_error,
     parse_modelfile,
+    quantize_format_error,
     resolve_import_format,
 )
 from app.lora_manager import (
@@ -1751,7 +1753,10 @@ def test_ui_language_settings_persist_and_reject_invalid_values(tmp_path: Path):
     assert SettingsStore(path).get() == {"language": "zh-TW"}
 
 
-@pytest.mark.parametrize("quantize", ["q2_K", "q3_K_M", "q4_K_M", "q6_K", "q8_0"])
+@pytest.mark.parametrize(
+    "quantize",
+    ["q2_K", "q3_K_M", "q4_K_M", "q6_K", "q8_0", "int4", "nvfp4", "mxfp4", "int8", "mxfp8"],
+)
 def test_ollama_import_accepts_supported_quantization_levels(quantize: str):
     request = OllamaImportRequest(
         output_name="example",
@@ -3142,6 +3147,166 @@ def test_projector_requests_are_validated_before_any_work(tmp_path: Path):
             "org/repo-GGUF", "main", gguf_file="model-Q4_K_M.gguf", attach_projector=True, **start
         )
     assert manager.current is None
+
+
+def test_quantization_type_has_to_match_the_import_path():
+    for quantize in ("int4", "nvfp4", "mxfp4", "int8", "mxfp8"):
+        # llama-quantize knows none of Ollama's own types.
+        error = quantize_format_error(quantize, "gguf")
+        assert quantize in error and "Safetensors" in error and "q4_K_M" in error
+        assert quantize_format_error(quantize, "safetensors") is None
+        # Whatever the release: these are what the Safetensors path is for.
+        assert ollama_quantize_error("0.40.21", quantize) is None
+        assert ollama_quantize_error("0.30.6", quantize) is None
+    for quantize in ("q2_K", "q3_K_M", "q4_K_M", "q6_K", "q8_0"):
+        assert quantize_format_error(quantize, "gguf") is None
+        # Which Ollama it is decides this one, so it is not a format error.
+        assert quantize_format_error(quantize, "safetensors") is None
+        error = ollama_quantize_error("0.40.21", quantize)
+        assert quantize in error and "nvfp4" in error and "GGUF" in error
+        assert ollama_quantize_error("0.34.1", quantize) is not None
+        assert ollama_quantize_error("0.41.0-rc1", quantize) is not None
+        # An Ollama that still converts Safetensors to GGUF takes them.
+        assert ollama_quantize_error("0.34.0", quantize) is None
+        assert ollama_quantize_error("0.31.2", quantize) is None
+        # An unreadable version is never a reason to block.
+        assert ollama_quantize_error("未知", quantize) is None
+        assert ollama_quantize_error("", quantize) is None
+    for resolved_format in ("gguf", "safetensors"):
+        assert quantize_format_error(None, resolved_format) is None
+    assert ollama_quantize_error("0.40.21", None) is None
+
+
+def test_safetensors_quantization_on_the_gguf_path_is_refused_before_any_work(tmp_path: Path):
+    output_root = tmp_path / "outputs"
+    _vision_output(output_root, "gemma", "Gemma4UnifiedForConditionalGeneration")
+    _vision_output(output_root, "llama", "LlamaForCausalLM")
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    start = dict(model_name="m:latest", base_url="http://ollama:11434", modelfile="FROM .")
+
+    # "auto" sends this architecture through llama.cpp.
+    with pytest.raises(ValueError, match="nvfp4 只適用 Safetensors"):
+        manager.start("gemma", quantize="nvfp4", **start)
+    with pytest.raises(ValueError, match="int8 只適用 Safetensors"):
+        manager.start("llama", quantize="int8", import_format="gguf", **start)
+    # A repo forced onto the GGUF path is known before its download.
+    with pytest.raises(ValueError, match="mxfp4 只適用 Safetensors"):
+        manager.start_from_hf("org/repo", "main", quantize="mxfp4", import_format="gguf", **start)
+    assert manager.current is None
+    assert not (tmp_path / "data" / "ollama_imports").exists() or not any(
+        (tmp_path / "data" / "ollama_imports").iterdir()
+    )
+
+
+def _safetensors_import(tmp_path: Path, monkeypatch, version: str, quantize: str | None):
+    """Run a Safetensors import of a small output against a fake Ollama."""
+    output_root = tmp_path / "outputs"
+    _vision_output(output_root, "glimmer", "MuseGlimmerForConditionalGeneration")
+    calls = {"uploaded": [], "checked": 0}
+
+    class FakeClient:
+        def __init__(self, base_url):
+            pass
+
+        def version(self):
+            return {"version": version}
+
+        def blob_exists(self, _digest):
+            calls["checked"] += 1
+            return False
+
+        def upload_blob(self, path, digest, progress):
+            calls["uploaded"].append(path.name)
+            progress(path.stat().st_size, path.stat().st_size)
+
+        def create(self, model_name, files, quantize, options):
+            calls.update(model_name=model_name, files=files, quantize=quantize)
+            return {"status": "success"}
+
+    monkeypatch.setattr("app.ollama_import.OllamaClient", FakeClient)
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    item = OllamaImport(
+        id="quantize-test",
+        status="queued",
+        output_name="glimmer",
+        model_name="glimmer-heretic",
+        base_url="http://ollama:11434",
+        quantize=quantize,
+        created_at="2026-01-01T00:00:00+00:00",
+        modelfile="FROM .",
+        resolved_format="safetensors",
+    )
+    manager.current = item
+    manager._persist(item)
+    manager._run(item.id)
+    return item, calls
+
+
+@pytest.mark.parametrize("quantize", ["int4", "nvfp4", "mxfp4", "int8", "mxfp8"])
+def test_safetensors_import_hands_ollama_its_own_quantization_type(
+    tmp_path: Path, monkeypatch, quantize: str
+):
+    item, calls = _safetensors_import(tmp_path, monkeypatch, "0.40.21", quantize)
+
+    assert item.status == "completed", item.error
+    assert sorted(calls["uploaded"]) == ["config.json", "model.safetensors"]
+    assert calls["quantize"] == quantize
+
+
+def test_safetensors_import_refuses_a_gguf_quantization_type_before_uploading(
+    tmp_path: Path, monkeypatch
+):
+    # Ollama 0.40.21 answered /api/create with HTTP 400 "unsupported quantize
+    # type" only after 55 GB had been uploaded.
+    item, calls = _safetensors_import(tmp_path, monkeypatch, "0.40.21", "q4_K_M")
+
+    assert item.status == "failed"
+    assert "q4_K_M" in item.error and "nvfp4" in item.error
+    assert calls["checked"] == 0 and calls["uploaded"] == []
+    assert "model_name" not in calls
+
+
+def test_safetensors_import_leaves_a_gguf_quantization_type_to_an_older_ollama(
+    tmp_path: Path, monkeypatch
+):
+    item, calls = _safetensors_import(tmp_path, monkeypatch, "0.33.2", "q4_K_M")
+
+    assert item.status == "completed", item.error
+    assert calls["quantize"] == "q4_K_M"
+
+
+def test_a_downloaded_repo_resolved_to_gguf_refuses_a_safetensors_quantization_type(
+    tmp_path: Path, monkeypatch
+):
+    # "auto" on a repo is only resolved once its config.json is on disk.
+    output_root = tmp_path / "outputs"
+    _vision_output(output_root, "org--repo", "Gemma4UnifiedForConditionalGeneration")
+    monkeypatch.setattr(
+        "app.ollama_import.OllamaClient",
+        lambda base_url: pytest.fail("nothing may reach Ollama"),
+    )
+    manager = OllamaImportManager(output_root, tmp_path / "data")
+    monkeypatch.setattr(manager, "_ensure_download", lambda *args: None)
+    item = OllamaImport(
+        id="repo-quantize",
+        status="queued",
+        output_name="org--repo",
+        model_name="repo",
+        base_url="http://ollama:11434",
+        quantize="nvfp4",
+        created_at="2026-01-01T00:00:00+00:00",
+        modelfile="FROM .",
+        repo_id="org/repo",
+        revision="main",
+    )
+    manager.current = item
+    manager._persist(item)
+
+    manager._run(item.id)
+
+    assert item.status == "failed"
+    assert item.resolved_format == "gguf"
+    assert "nvfp4 只適用 Safetensors" in item.error
 
 
 def test_gguf_import_attaches_a_converted_projector(tmp_path: Path, monkeypatch):

@@ -128,4 +128,4 @@ def test_every_string_exists_in_all_four_languages():
 
 def test_the_static_assets_carry_the_new_version():
     versions = re.findall(r"\?v=([\w-]+)", read("index.html"))
-    assert len(versions) == 6 and set(versions) == {"20261219-1"}
+    assert len(versions) == 6 and set(versions) == {"20261220-1"}

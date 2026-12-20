@@ -789,7 +789,13 @@ class OllamaImportOptions(BaseModel):
         pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*(?::[a-zA-Z0-9._-]+)?$",
     )
     base_url: str = Field(min_length=8, max_length=500)
-    quantize: Literal["q2_K", "q3_K_M", "q4_K_M", "q6_K", "q8_0"] | None = None
+    # q*: llama-quantize on the GGUF import path. The rest: Ollama's own
+    # quantization of a Safetensors import. The import refuses a type on the
+    # other path before it converts or uploads anything.
+    quantize: (
+        Literal["q2_K", "q3_K_M", "q4_K_M", "q6_K", "q8_0", "int4", "nvfp4", "mxfp4", "int8", "mxfp8"]
+        | None
+    ) = None
     import_format: Literal["auto", "safetensors", "gguf"] = "auto"
     keep_intermediate: bool = False
     # Also convert the vision encoder to an mmproj GGUF and attach it, so the

@@ -34,6 +34,17 @@ docker compose logs -f webui
 
 「匯入 Ollama」頁面會列出 `outputs` 中權重完整的合併模型。一般架構可透過 Ollama API 直接上傳 Safetensors；Gemma 4 Unified 與 Qwen3.5/3.6 系列等 Ollama 無法可靠匯入的架構，會自動在 WebUI Container 內使用 llama.cpp 轉成 BF16 GGUF，再依選項量化為 2-bit `Q2_K`、3-bit `Q3_K_M`、4-bit `Q4_K_M`、6-bit `Q6_K` 或 8-bit `Q8_0`，最後以相同的 blob API 傳送。若手動強制選擇 Safetensors，而該組合已知會產生無法載入的模型（例如 Ollama 0.31.2 搭配 Qwen3.5/3.6），會在上傳前直接拒絕並說明原因。Ollama 可以位於另一個 Container，兩邊不需要共享模型 volume。
 
+量化類型要配合匯入路徑，因為兩條路徑由不同的程式量化：
+
+| 匯入路徑 | 由誰量化 | 類型 |
+| --- | --- | --- |
+| GGUF | WebUI Container 內的 llama.cpp | `Q2_K`、`Q3_K_M`、`Q4_K_M`、`Q6_K`、`Q8_0` |
+| Safetensors | Ollama 自己 | `int4`、`nvfp4`、`mxfp4`（4-bit），`int8`、`mxfp8`（8-bit） |
+
+Ollama 從 0.34.1 起不再把 Safetensors 轉成 GGUF，Safetensors 路徑只接受第二列的類型：Ollama 0.40.21 在這條路徑收到 `Q4_K_M` 會回 `unsupported quantize type`，而且是所有檔案都上傳完之後才回。所以 WebUI 會在轉換或上傳之前就拒絕不相符的組合：GGUF 路徑搭配 Ollama 的類型，或 Ollama 0.34.1 以上的 Safetensors 路徑搭配 `Q` 系列（更舊的 Ollama 則照選擇送出）。表單會顯示這次匯入走哪一條路徑；確定是 GGUF 路徑時，Ollama 的類型無法選取。
+
+走 Safetensors 路徑匯入的模型在 Ollama 裡仍是 Safetensors 格式，由 Ollama 的 MLX 引擎執行；視覺模型的影像編碼器也由它從同一份權重讀取，所以這條路徑沒有 projector 可附加，表單會把該選項關閉。匯入完成只代表 Ollama 接受並量化了權重，使用前請先實際試過：在 Ollama 0.40.21 搭配 NVIDIA GPU 上，合併後的 `meta-models/Muse-Glimmer-1.5-30B` 以 `nvfp4` 匯入，7 分鐘建立完成、也能載入（24 GB），但不論有沒有套用 chat template，生成的都只是雜訊。
+
 預設連線到 `http://host.docker.internal:11434`。請讓 Ollama Container 對主機發布 `11434` port，或在 `.env` 將 `OLLAMA_BASE_URL` 改成兩個 Container 都能解析的同一 Docker network 位址，例如：
 
 ```dotenv

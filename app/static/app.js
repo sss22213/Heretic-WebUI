@@ -26,6 +26,7 @@ function applyTranslations() {
     element.textContent = t(element.dataset.i18n);
   });
   document.querySelectorAll('[data-i18n-placeholder]').forEach((element) => { element.placeholder = t(element.dataset.i18nPlaceholder); });
+  document.querySelectorAll('[data-i18n-label]').forEach((element) => { element.label = t(element.dataset.i18nLabel); });
   $('#languageSelect').value = state.locale;
 }
 
@@ -325,7 +326,7 @@ function syncOutputActions() {
 }
 
 async function refreshOutputs() {
-  try { state.outputs = await api('/api/outputs'); renderOutputs(); updateMtpField(); }
+  try { state.outputs = await api('/api/outputs'); renderOutputs(); updateQuantizeField(); updateProjectorAvailability(); updateMtpField(); }
   catch (error) { toast(`模型清單更新失敗：${error?.message || error}`); }
 }
 
@@ -1154,20 +1155,64 @@ $('#outputRenameInput').addEventListener('keydown', (event) => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !event.isComposing && !$('#outputRenameModal').hidden) closeOutputRename();
 });
+// Which quantization types apply depends on who quantizes: llama.cpp on the
+// GGUF path, Ollama itself on the Safetensors path. null: not known yet (a
+// repo on "auto" is only resolved after its download). Not asked for a
+// ready-made GGUF, which is not quantized again.
+function resolvedImportPath() {
+  const format = $('#ollamaImportFormat').value;
+  if (format !== 'auto') return format;
+  if ($('#ollamaSourceMode').value === 'hf') return null;
+  return state.outputs.find((entry) => entry.name === $('#ollamaOutput').value)?.recommended_format || null;
+}
+// The GGUF type of the same width, for a selection the GGUF path cannot use.
+const GGUF_QUANTIZE_FOR = { int4: 'q4_K_M', nvfp4: 'q4_K_M', mxfp4: 'q4_K_M', int8: 'q8_0', mxfp8: 'q8_0' };
+function updateQuantizeField() {
+  const select = $('#ollamaQuantize');
+  const help = $('#ollamaQuantizeHelp');
+  // A ready-made GGUF: updateGgufMode has disabled the field.
+  help.hidden = select.disabled;
+  if (select.disabled) return;
+  const path = resolvedImportPath();
+  // On the Safetensors path the Q types stay selectable: an Ollama before
+  // 0.34.1 takes them, and the server checks the version before uploading.
+  select.querySelectorAll('optgroup[data-path="safetensors"] option').forEach((option) => { option.disabled = path === 'gguf'; });
+  if (path === 'gguf' && GGUF_QUANTIZE_FOR[select.value]) select.value = GGUF_QUANTIZE_FOR[select.value];
+  // Retarget data-i18n so a later language switch keeps the right text.
+  help.dataset.i18n = { gguf: 'quantHelpGguf', safetensors: 'quantHelpSafetensors' }[path] || 'quantHelpAny';
+  help.textContent = t(help.dataset.i18n);
+}
 // The projector toggle only makes sense for a VL model, and its default follows
 // the selection: a vision model imported without it silently loses image input.
+function projectorDefault() {
+  if ($('#ollamaSourceMode').value === 'hf') return false;
+  return Boolean(state.outputs.find((entry) => entry.name === $('#ollamaOutput').value)?.has_vision);
+}
 function updateProjectorField() {
   const hf = $('#ollamaSourceMode').value === 'hf';
-  const output = state.outputs.find((entry) => entry.name === $('#ollamaOutput').value);
-  const vision = hf || Boolean(output?.has_vision);
-  $('#ollamaProjectorField').hidden = !vision;
-  $('#ollamaAttachProjector').checked = !hf && Boolean(output?.has_vision);
+  $('#ollamaProjectorField').hidden = !(hf || projectorDefault());
+  $('#ollamaAttachProjector').checked = projectorDefault();
+  updateProjectorAvailability();
+}
+// llama.cpp converts the projector, so only the GGUF conversion can attach
+// one: a ready-made GGUF carries no vision weights to convert, and on the
+// Safetensors path Ollama reads the whole model itself (the server refuses
+// the request there). Back on a path that can, the default applies again.
+function updateProjectorAvailability() {
+  const box = $('#ollamaAttachProjector');
+  const gguf = $('#ollamaGgufSelect');
+  const direct = !gguf.disabled && Boolean(gguf.value);
+  const wasDisabled = box.disabled;
+  box.disabled = direct || resolvedImportPath() === 'safetensors';
+  if (box.disabled) box.checked = false;
+  else if (wasDisabled) box.checked = projectorDefault();
 }
 $('#ollamaOutput').addEventListener('change', (event) => {
   const output = state.outputs.find((entry) => entry.name === event.target.value);
   if (event.target.value && !$('#ollamaModelName').value) $('#ollamaModelName').value = event.target.value.toLowerCase().replace(/[^a-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
   $('#ollamaFormatHelp').textContent = output?.recommended_format === 'gguf' ? t('autoGgufHelp') : t('autoSafeHelp');
   updateProjectorField();
+  updateQuantizeField();
   updateMtpField();
 });
 $('#ollamaSourceMode').addEventListener('change', (event) => {
@@ -1203,9 +1248,8 @@ function updateGgufMode() {
   const direct = !select.disabled && Boolean(select.value);
   $('#ollamaQuantize').disabled = direct;
   $('#ollamaImportFormat').disabled = direct;
-  // A ready-made GGUF carries no vision weights to convert.
-  $('#ollamaAttachProjector').disabled = direct;
-  if (direct) $('#ollamaAttachProjector').checked = false;
+  updateQuantizeField();
+  updateProjectorAvailability();
   // Retarget data-i18n so a later language switch keeps the right label.
   $('#ollamaKeepTitle').dataset.i18n = direct ? 'keepGguf' : 'keepBf16';
   $('#ollamaKeepHelp').dataset.i18n = direct ? 'keepGgufHelp' : 'keepBf16Help';
@@ -1320,7 +1364,7 @@ async function detectRepoGgufFiles() {
   } catch (_) { /* Listing is a convenience; the Safetensors path still works. */ }
 }
 $('#ollamaGgufSelect').addEventListener('change', updateGgufMode);
-$('#ollamaImportFormat').addEventListener('change', updateMtpField);
+$('#ollamaImportFormat').addEventListener('change', () => { updateQuantizeField(); updateProjectorAvailability(); updateMtpField(); });
 $('#ollamaRevision').addEventListener('change', () => { detectRepoGgufFiles(); detectRepoMtp(); });
 $('#ollamaRepoId').addEventListener('change', (event) => {
   const repo = event.target.value.trim();

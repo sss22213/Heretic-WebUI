@@ -60,6 +60,17 @@ QUANTIZED_SIZE_RATIOS = {
     "q6_K": 0.55,
     "q8_0": 0.65,
 }
+# What llama-quantize produces on the GGUF import path.
+GGUF_QUANTIZE_TYPES = tuple(QUANTIZED_SIZE_RATIOS)
+# What Ollama's own engine quantizes a Safetensors import to; it runs such a
+# model from the Safetensors weights, without a GGUF. The list is Ollama
+# 0.40.21's answer to any other type on that path: "unsupported quantize type
+# \"q4_K_M\": supported types are int4, int8, nvfp4, mxfp4, mxfp8".
+SAFETENSORS_QUANTIZE_TYPES = ("int4", "nvfp4", "mxfp4", "int8", "mxfp8")
+# From this release Ollama no longer builds a GGUF from Safetensors, so a GGUF
+# quantization type on the Safetensors path fails at /api/create, after the
+# whole upload. Older releases are left to answer for themselves.
+SAFETENSORS_NATIVE_SINCE = (0, 34, 1)
 
 
 def utc_now() -> str:
@@ -117,6 +128,32 @@ def ollama_compatibility_error(version: str, architectures: list[str]) -> str | 
             "請更新至支援此架構的 Ollama，或改用 GGUF 匯入格式（由 WebUI 內建的 llama.cpp 轉換）。"
         )
     return None
+
+
+def quantize_format_error(quantize: str | None, resolved_format: str) -> str | None:
+    """Why this quantization type cannot be used on this import path, if it cannot."""
+    if quantize in SAFETENSORS_QUANTIZE_TYPES and resolved_format == "gguf":
+        return (
+            f"量化類型 {quantize} 只適用 Safetensors 匯入路徑（由 Ollama 自行量化）；"
+            f"GGUF 路徑由 llama.cpp 量化，請改選 {'、'.join(GGUF_QUANTIZE_TYPES)}，"
+            "或把匯入路徑改成 Safetensors"
+        )
+    return None
+
+
+def ollama_quantize_error(version: str, quantize: str | None) -> str | None:
+    """Why this Ollama refuses a quantization type on the Safetensors path, if it does."""
+    if quantize not in GGUF_QUANTIZE_TYPES:
+        return None
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not match or tuple(int(part) for part in match.groups()) < SAFETENSORS_NATIVE_SINCE:
+        return None
+    since = ".".join(str(part) for part in SAFETENSORS_NATIVE_SINCE)
+    return (
+        f"Ollama {version} 的 Safetensors 匯入路徑不接受 {quantize}：{since} 起 Ollama 不再把 "
+        f"Safetensors 轉成 GGUF，這條路徑只能量化成 {'、'.join(SAFETENSORS_QUANTIZE_TYPES)}。"
+        "請改選其中一種，或把匯入路徑改成 GGUF（由 WebUI 內建的 llama.cpp 轉換並量化）。"
+    )
 
 
 def ollama_gguf_version_error(version: str, architectures: list[str]) -> str | None:
@@ -1518,6 +1555,9 @@ class OllamaImportManager:
             files = importable_files(directory)
             parse_modelfile(modelfile)
             resolved_format = resolve_import_format(import_format, model_architectures(directory))
+            error = quantize_format_error(quantize, resolved_format)
+            if error:
+                raise ValueError(error)
             if attach_projector:
                 error = projector_request_error(resolved_format, directory)
                 if error:
@@ -1593,6 +1633,12 @@ class OllamaImportManager:
                 )
         if include_mtp and import_format == "safetensors":
             raise ValueError(MTP_FORMAT_ERROR)
+        # A ready-made GGUF ignores the quantization; "auto" is only resolved
+        # after the download, where _run checks it again.
+        if gguf_file is None and import_format == "gguf":
+            error = quantize_format_error(quantize, "gguf")
+            if error:
+                raise ValueError(error)
         with self.lock:
             if self.current and self.current.status in ("queued", "running"):
                 raise RuntimeError("已有 Ollama 匯入任務正在執行")
@@ -2657,6 +2703,9 @@ class OllamaImportManager:
                         )
                         item.bytes_completed = 0
                     self._persist(item)
+            error = quantize_format_error(item.quantize, item.resolved_format)
+            if error:
+                raise RuntimeError(error)
             if item.attach_projector:
                 error = projector_request_error(item.resolved_format, directory)
                 if error:
@@ -2679,6 +2728,10 @@ class OllamaImportManager:
                 )
                 if compatibility_error:
                     raise RuntimeError(compatibility_error)
+                # Before the upload: /api/create only answers after it.
+                quantize_error = ollama_quantize_error(version, item.quantize)
+                if quantize_error:
+                    raise RuntimeError(quantize_error)
                 files = importable_files(directory)
                 digests = self._upload_files(item, client, files, directory)
                 create_quantize = item.quantize
