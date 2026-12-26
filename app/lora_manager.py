@@ -15,9 +15,14 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .task_stop import TaskStop
+
 from huggingface_hub import snapshot_download
 
 from .lora_merge import EXPERT_ABLATION_FILE
+from .merge_prompt import (
+    SAVED_SYSTEM, TEMPLATE_PATHS, MergePrompt, plan_prompt, preview_id, saved_system, templates,
+)
 from .ollama_import import OllamaClient, complete_safetensors_directory, format_bytes
 
 
@@ -111,6 +116,58 @@ def inspect_adapter(directory: Path) -> dict:
     }
 
 
+def resolve_merge_base(
+    base_output: str, output_dir: Path, models_dir: Path | None
+) -> tuple[Path | None, str | None]:
+    base_output = base_output.strip()
+    if ":" in base_output:
+        raise ValueError(
+            "Ollama 模型（GGUF）無法作為合併基底；請輸入 outputs 名稱、"
+            "/models 路徑，或 Hugging Face model ID（例：Qwen/Qwen3.6-27B）"
+        )
+    hf_repo: str | None = None
+    base: Path | None
+    if base_output.startswith("/"):
+        # Path form: a manually entered model directory (e.g. /models/my-model).
+        if models_dir is None:
+            raise ValueError("此部署不支援路徑形式的基底模型")
+        base = Path(base_output).resolve()
+        if not base.is_relative_to(models_dir.resolve()):
+            raise ValueError(f"路徑形式的基底模型必須位於 {models_dir} 內")
+    elif re.fullmatch(r"[\w.-]+/[\w.-]+", base_output):
+        # Hugging Face repo ID: downloaded to the HF cache by the worker.
+        hf_repo = base_output
+        base = None
+    elif "/" in base_output:
+        raise ValueError("Hugging Face model ID 格式應為 organization/repository")
+    else:
+        base = (output_dir / base_output).resolve()
+        if base.parent != output_dir.resolve():
+            raise ValueError("無效的基底 output 名稱")
+    return base, hf_repo
+
+
+def preview_merge_prompt(
+    base_output: str, output_dir: Path, models_dir: Path, hf_token: str | None
+) -> dict:
+    base, repo = resolve_merge_base(base_output, output_dir, models_dir)
+    if repo:
+        # Only template sources, including the Qwen4 encoder as plain text.
+        try:
+            base = Path(snapshot_download(repo_id=repo, token=hf_token, allow_patterns=TEMPLATE_PATHS))
+        except Exception as exc:
+            raise ValueError("無法下載模板，請確認 Hugging Face 模型 ID 和存取權限") from exc
+    elif base is None or not complete_safetensors_directory(base):
+        raise ValueError("找不到完整的基底模型")
+    assert base is not None
+    files = templates(base, hf_cache=bool(repo))
+    return {
+        "original": files[0].slot.original,
+        "files": [file.name for file in files],
+        "preview_id": preview_id(files),
+    }
+
+
 @dataclass
 class LoRATask:
     id: str
@@ -157,6 +214,7 @@ class LoRAManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self.tasks_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.stop = TaskStop(self.lock)
         self.current: LoRATask | None = None
         self._load_latest()
 
@@ -428,6 +486,7 @@ class LoRAManager:
         source: str = "library",
         lora_alpha: float | None = None,
         strategy: str = "auto",
+        prompt: MergePrompt | None = None,
     ) -> LoRATask:
         name = self.validate_name(name)
         output_name = self.validate_name(output_name)
@@ -445,30 +504,7 @@ class LoRAManager:
         if details["format"] != "safetensors":
             raise ValueError("只有 Safetensors adapter 可以合併；GGUF adapter 請直接匯入 Ollama")
         base_output = base_output.strip()
-        if ":" in base_output:
-            raise ValueError(
-                "Ollama 模型（GGUF）無法作為合併基底；請輸入 outputs 名稱、"
-                "/models 路徑，或 Hugging Face model ID（例：Qwen/Qwen3.6-27B）"
-            )
-        hf_repo: str | None = None
-        base: Path | None
-        if base_output.startswith("/"):
-            # Path form: a manually entered model directory (e.g. /models/my-model).
-            if models_dir is None:
-                raise ValueError("此部署不支援路徑形式的基底模型")
-            base = Path(base_output).resolve()
-            if not base.is_relative_to(models_dir.resolve()):
-                raise ValueError(f"路徑形式的基底模型必須位於 {models_dir} 內")
-        elif re.fullmatch(r"[\w.-]+/[\w.-]+", base_output):
-            # Hugging Face repo ID: downloaded to the HF cache by the worker.
-            hf_repo = base_output
-            base = None
-        elif "/" in base_output:
-            raise ValueError("Hugging Face model ID 格式應為 organization/repository")
-        else:
-            base = (output_dir / base_output).resolve()
-            if base.parent != output_dir.resolve():
-                raise ValueError("無效的基底 output 名稱")
+        base, hf_repo = resolve_merge_base(base_output, output_dir, models_dir)
         if base is not None and not complete_safetensors_directory(base):
             raise ValueError("找不到完整的基底模型（需含全部 Safetensors 分片）")
         destination = (output_dir / output_name).resolve()
@@ -490,7 +526,7 @@ class LoRAManager:
             )
         threading.Thread(
             target=self._merge,
-            args=(task.id, directory, base, output_dir, hf_repo, hf_token, lora_alpha, strategy),
+            args=(task.id, directory, base, output_dir, hf_repo, hf_token, lora_alpha, strategy, prompt),
             daemon=True,
         ).start()
         return task
@@ -517,6 +553,7 @@ class LoRAManager:
         hf_token: str | None = None,
         lora_alpha: float | None = None,
         strategy: str = "auto",
+        prompt: MergePrompt | None = None,
     ) -> None:
         with self.lock:
             task = self.current
@@ -528,6 +565,7 @@ class LoRAManager:
             self._persist(task)
         staging = output_dir / f".merge-{task.id}"
         try:
+            self.stop.check(task)
             if hf_repo is not None:
                 with self.lock:
                     task.phase = "downloading"
@@ -548,6 +586,7 @@ class LoRAManager:
                     task.phase = "merging"
                     self._persist(task)
             assert base is not None
+            plan = plan_prompt(base, prompt, hf_cache=bool(hf_repo)) if prompt else None
             command = [
                 sys.executable, "-u", "-m", "app.lora_merge",
                 "--base", str(base),
@@ -564,6 +603,7 @@ class LoRAManager:
                 command += ["--strategy", "patch"]
                 self._log(task, "此 adapter 來自低 VRAM MoE 任務，以直接改寫權重檔的方式合併")
             self._log(task, f"執行：{shlex.join(command)}")
+            self.stop.check(task)
             shutil.rmtree(staging, ignore_errors=True)
             try:
                 process = subprocess.Popen(
@@ -576,14 +616,20 @@ class LoRAManager:
             except OSError as exc:
                 raise RuntimeError(f"無法啟動合併程序：{exc}") from exc
             assert process.stdout is not None
-            for line in process.stdout:
-                self._log(task, line.rstrip())
-            if process.wait() != 0:
+            if self.stop.wait(task, process, lambda line: self._log(task, line.rstrip())) != 0:
                 raise RuntimeError(f"合併程序失敗（exit code {process.returncode}）")
             if not complete_safetensors_directory(staging):
                 raise RuntimeError("合併程序未產生完整的模型輸出")
-            staging.replace(output_dir / (task.output_name or ""))
+            if plan:
+                plan.apply(staging)
+                self._log(task, f"已套用系統提示詞設定（{plan.options.mode}），修改 {len(plan.files)} 份模板")
+            elif hf_repo is None and saved_system(base):
+                # Hidden files are skipped by copy_auxiliary_files. Carry an existing
+                # local preference when a subsequent merge leaves the prompt alone.
+                shutil.copyfile(base / SAVED_SYSTEM, staging / SAVED_SYSTEM)
             with self.lock:
+                self.stop.check(task)
+                staging.replace(output_dir / (task.output_name or ""))
                 task.status = "completed"
                 task.phase = "completed"
                 task.finished_at = utc_now()
@@ -591,6 +637,11 @@ class LoRAManager:
         except Exception as exc:
             shutil.rmtree(staging, ignore_errors=True)
             with self.lock:
+                if self.stop.requested == task.id:
+                    task.status = task.phase = "cancelled"
+                    task.finished_at = utc_now()
+                    self._log(task, "任務已取消")
+                    return
                 task.status = "failed"
                 task.phase = "failed"
                 task.error = str(exc)

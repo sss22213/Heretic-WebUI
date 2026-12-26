@@ -37,6 +37,10 @@ async function setLanguage(locale, persist = true) {
   applyTranslations();
   renderJobs();
   renderOutputs();
+  updateOllamaSystem();
+  updatePromptFields();
+  if (copyTask) showCopyTask(copyTask);
+  if (promptPreview && !promptPreview.original) $('#mergePromptOriginal').textContent = t('mpEmpty');
   renderRepoGgufOptions();
   if (state.selectedId) updateSelected();
   renderTrialChart();
@@ -73,7 +77,7 @@ async function api(path, options = {}) {
 }
 
 function escapeHtml(value) {
-  const div = document.createElement('div'); div.textContent = value ?? ''; return div.innerHTML;
+  const div = document.createElement('div'); div.textContent = value ?? ''; return div.innerHTML.replaceAll('"', '&quot;');
 }
 
 function formatTime(value) {
@@ -95,7 +99,7 @@ function showView(name) {
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === name));
   $(`#${name}View`).classList.add('active');
   if (name === 'jobs') refreshJobs();
-  if (name === 'ollama') { refreshOutputs(); refreshOllamaImport(); ollamaModels.refresh(); }
+  if (name === 'ollama') { refreshCopyTask(); refreshOutputs(); refreshOllamaImport(); ollamaModels.refresh(); }
   if (name === 'lora') { refreshOutputs().then(refreshLoras); refreshLoraTask(); }
   if (name === 'evals') { refreshOutputs().then(refreshEvals); refreshEvalTask(); }
   if (name === 'versions') { refreshHereticVersion(false, 'master'); refreshHereticVersion(false, 'ara'); }
@@ -299,9 +303,15 @@ function renderOutputs() {
     <article class="model-card">
       <div class="model-icon">◇</div>
       <div class="model-copy"><strong title="${escapeHtml(output.name)}">${escapeHtml(output.name)}</strong><small>${formatBytes(output.size)} · ${output.file_count} ${escapeHtml(t('files'))} · ${escapeHtml(output.architectures?.[0] || 'Unknown')}</small></div>
-      <div class="model-actions"><button type="button" class="model-upload" data-hfu-output="${escapeHtml(output.name)}">${escapeHtml(t('hfuCardButton'))}</button><button type="button" class="secondary model-rename" data-rename-output="${escapeHtml(output.name)}" title="${escapeHtml(t('outRenameModel', { name: output.name }))}" aria-label="${escapeHtml(t('outRenameModel', { name: output.name }))}">${escapeHtml(t('outRenameButton'))}</button><button class="model-delete" data-delete-output="${escapeHtml(output.name)}" title="${escapeHtml(t('deleteModel'))}" aria-label="${escapeHtml(t('deleteModel'))}">×</button></div>
+      <div class="model-actions"><button type="button" class="model-upload" data-hfu-output="${escapeHtml(output.name)}">${escapeHtml(t('hfuCardButton'))}</button><button type="button" class="secondary model-rename" data-edit-output="${escapeHtml(output.name)}" aria-label="${escapeHtml(t('epNamed', { name: output.name }))}">${escapeHtml(t('epTitle'))}</button><button type="button" class="secondary model-rename" data-copy-output="${escapeHtml(output.name)}" aria-label="${escapeHtml(t('mcNamed', { name: output.name }))}">${escapeHtml(t('mcButton'))}</button><button type="button" class="secondary model-rename" data-rename-output="${escapeHtml(output.name)}" title="${escapeHtml(t('outRenameModel', { name: output.name }))}" aria-label="${escapeHtml(t('outRenameModel', { name: output.name }))}">${escapeHtml(t('outRenameButton'))}</button><button class="model-delete" data-delete-output="${escapeHtml(output.name)}" title="${escapeHtml(t('deleteModel'))}" aria-label="${escapeHtml(t('deleteModel'))}">×</button></div>
     </article>`).join('');
   document.querySelectorAll('[data-delete-output]').forEach((button) => button.addEventListener('click', () => openDeleteModal(button.dataset.deleteOutput)));
+  document.querySelectorAll('[data-edit-output]').forEach(button => button.addEventListener('click', () => {
+    openModelCopy('output', state.outputs.find(item => item.name === button.dataset.editOutput), '', true);
+  }));
+  document.querySelectorAll('[data-copy-output]').forEach(button => button.addEventListener('click', () => {
+    openModelCopy('output', state.outputs.find(item => item.name === button.dataset.copyOutput));
+  }));
   document.querySelectorAll('[data-rename-output]').forEach((button) => button.addEventListener('click', () => openOutputRename(button.dataset.renameOutput, button)));
   // The upload buttons (handled by hf-upload.js) and an output being uploaded.
   hfUpload.decorateLibrary();
@@ -316,17 +326,26 @@ function renderOutputs() {
 function syncOutputActions() {
   const item = state.ollamaImport;
   const importing = item && ['queued', 'running'].includes(item.status) ? item.output_name : null;
+  const copying = copyRunning() && copyTask.kind === 'output' ? copyTask.name : null;
+  document.querySelectorAll('[data-edit-output]').forEach(button => {
+    const name = button.dataset.editOutput;
+    button.disabled = name === copying || name === importing || hfUpload.outputBusy(name);
+  });
+  document.querySelectorAll('[data-copy-output]').forEach(button => {
+    const name = button.dataset.copyOutput;
+    button.disabled = copyRunning() || name === importing || hfUpload.outputBusy(name);
+  });
   document.querySelectorAll('[data-delete-output], [data-rename-output]').forEach((button) => {
     const name = button.dataset.deleteOutput ?? button.dataset.renameOutput;
     const uploading = hfUpload.outputBusy(name);
-    button.disabled = name === importing || uploading;
+    button.disabled = name === importing || uploading || name === copying;
     if (button.dataset.renameOutput === undefined) return;
     button.title = t(name === importing ? 'outRenameBlockedImport' : (uploading ? 'outRenameBlockedUpload' : 'outRenameModel'), { name });
   });
 }
 
 async function refreshOutputs() {
-  try { state.outputs = await api('/api/outputs'); renderOutputs(); updateQuantizeField(); updateProjectorAvailability(); updateMtpField(); }
+  try { state.outputs = await api('/api/outputs'); renderOutputs(); updateQuantizeField(); updateProjectorAvailability(); updateMtpField(); updateOllamaSystem(); }
   catch (error) { toast(`模型清單更新失敗：${error?.message || error}`); }
 }
 
@@ -360,6 +379,97 @@ function renderLoras() {
   renderMergeForm();
   updateLoraImportHint();
 }
+
+// Fetch only when the user opts in. Ignore responses for an earlier base.
+let promptPreviewId = 0;
+let promptBase = '';
+let promptPreview = null;
+
+function updatePromptFields() {
+  const enabled = $('#mergePromptEnabled').checked;
+  $('#mergePromptFields').hidden = !enabled;
+  const mode = $('#mergePromptMode').value;
+  const editing = enabled && ['append', 'replace'].includes(mode);
+  const text = $('#mergePromptText');
+  text.disabled = !editing;
+  text.required = editing;
+  $('#mergePromptTextField').hidden = !editing;
+  $('#mergePromptBackup').disabled = mode === 'keep';
+  $('#mergePromptSync').disabled = mode === 'remove' || (mode === 'keep' && !promptPreview?.original);
+  const qwen = promptPreview?.files.includes('encoding_qwen4.py') && promptPreview.files.some(path => path.startsWith('tokenizer-compat/'));
+  $('#mergePromptHint').textContent = t(mode === 'remove' ? 'mpRemoveHelp' : qwen ? 'mpQwen' : 'mpModeHelp');
+  const sync = $('#mergePromptSync').checked && !$('#mergePromptSync').disabled;
+  const invalid = editing && !text.value.trim() ? 'mpRequired'
+    : editing && sync && text.value.includes('"""') ? 'mpQuotes' : '';
+  text.setCustomValidity(invalid ? t(invalid) : '');
+}
+
+async function previewMergePrompt(force = false) {
+  const base = $('#mergeBaseSelect').value.trim();
+  if (!force && base === promptBase) return;
+  const id = ++promptPreviewId;
+  promptBase = base;
+  promptPreview = null;
+  updatePromptFields();
+  const original = $('#mergePromptOriginal');
+  original.classList.remove('error');
+  original.textContent = t(base ? 'mpLoading' : 'mpSelect');
+  $('#mergePromptSource').textContent = '';
+  if (!base || !$('#mergePromptEnabled').checked) return;
+  try {
+    const result = await api('/api/loras/merge/prompt?base_output=' + encodeURIComponent(base));
+    if (id !== promptPreviewId) return;
+    promptPreview = result;
+    original.textContent = result.original || t('mpEmpty');
+    $('#mergePromptSource').textContent = result.files.join(' · ');
+    updatePromptFields();
+  } catch (error) {
+    if (id !== promptPreviewId) return;
+    original.classList.add('error');
+    original.textContent = error.message;
+  }
+}
+
+$('#mergePromptEnabled').addEventListener('change', () => previewMergePrompt(true));
+$('#mergePromptMode').addEventListener('change', updatePromptFields);
+$('#mergePromptText').addEventListener('input', updatePromptFields);
+$('#mergePromptSync').addEventListener('change', updatePromptFields);
+$('#mergeBaseSelect').addEventListener('change', () => previewMergePrompt());
+$('#mergeBaseSelect').addEventListener('input', () => {
+  // A partial Hugging Face ID must not initiate a network request.
+  ++promptPreviewId;
+  promptBase = '';
+  promptPreview = null;
+  $('#mergePromptOriginal').textContent = t('mpSelect');
+  $('#mergePromptSource').textContent = '';
+  if (state.outputs.some(output => output.name === $('#mergeBaseSelect').value)) previewMergePrompt();
+});
+
+// Keep edits to an auto-filled SYSTEM local to its output, including deletion.
+// Other outputs still share the user's common Modelfile, as before.
+const systemDrafts = new Map();
+let systemOutput = '';
+let commonModelfile = '';
+function updateOllamaSystem() {
+  const field = $('#ollamaModelfile');
+  const hint = $('#ollamaSystemHint');
+  const output = $('#ollamaSourceMode').value === 'local'
+    ? state.outputs.find(item => item.name === $('#ollamaOutput').value) : null;
+  const next = output?.system_directive ? output.name : '';
+  if (systemOutput !== next) {
+    if (systemOutput) systemDrafts.set(systemOutput, field.value);
+    else commonModelfile = field.value;
+    if (!next) field.value = commonModelfile;
+    else if (systemDrafts.has(next)) field.value = systemDrafts.get(next);
+    else if (!/^\s*SYSTEM(?:\s|$)/im.test(commonModelfile)) {
+      field.value = commonModelfile.trimEnd() + '\n\n' + output.system_directive;
+    } else field.value = commonModelfile;
+    systemOutput = next;
+  }
+  hint.hidden = !next;
+  if (next) hint.textContent = t(field.value.includes(output.system_directive) ? 'mpFilled' : 'mpManual');
+}
+$('#ollamaModelfile').addEventListener('input', updateOllamaSystem);
 
 function renderMergeForm() {
   const mergeSelect = $('#mergeLoraSelect');
@@ -397,6 +507,7 @@ function applyMergeSuggestion() {
       ? `找不到符合「${lora.base_model}」的本機 output，請從清單選擇、輸入 /models 路徑或 HF model ID。`
       : '此 adapter 未記錄 base model，請確認選擇的基底正確。';
   }
+  previewMergePrompt();
   applyMergeAlphaDefault(lora);
   suggestMergeOutputName(lora);
 }
@@ -730,10 +841,223 @@ async function deletePendingOutput() {
     closeDeleteModal();
     if ($('#ollamaOutput').value === name) $('#ollamaOutput').value = '';
     await refreshOutputs();
+    systemDrafts.delete(name);
     toast(t('modelDeleted', { name, size: formatBytes(result.deleted_bytes) }));
   } catch (error) { toast(error.message); }
   finally { button.disabled = false; button.textContent = t('deletePermanently'); }
 }
+
+// Both libraries use a background transfer. A copy never goes through rename.
+let copyDialog = null;
+let copyTask = null;
+let copyPoll = 0;
+let copyRequest = 0;
+
+function copyRunning() {
+  return ['running', 'cancelling'].includes(copyTask?.status);
+}
+
+function copyProblem(value) {
+  return copyDialog.kind === 'output'
+    ? outputRenameProblem(value, copyDialog.name) : ollamaModels.renameProblem(value, copyDialog);
+}
+
+function openModelCopy(kind, model, address = '', editing = false) {
+  if (!model || copyDialog) return;
+  const local = kind === 'output';
+  const inPlace = local && editing;
+  if (!inPlace && copyRunning()) { $('#copyTask').scrollIntoView({ block: 'center' }); return; }
+  const name = model.name;
+  copyDialog = { kind, name, address, sending: false, editing, inPlace, preview: null };
+  const input = $('#copyName');
+  $('#copyTitle').textContent = t(editing ? 'epTitle' : 'mcTitle');
+  $('#copyStart').textContent = t(inPlace ? 'epSave' : editing ? 'epCreate' : 'mcStart');
+  $('#copyNameField').hidden = inPlace;
+  $('#editPromptFields').hidden = !editing;
+  $('#editPromptText').value = '';
+  $('#editPromptInfo').textContent = t('epLoading');
+  $('#editPromptUndo').hidden = true;
+  $('#editPromptSyncField').hidden = !inPlace;
+  $('#editPromptSync').checked = inPlace;
+  $('#copySource').textContent = name;
+  $('#copyStorage').textContent = t(inPlace ? 'epLocal' : local ? 'mcLocal' : 'mcOllama', { size: formatBytes(model.size) });
+  $('#copyAddress').hidden = local;
+  $('#copyAddress').textContent = address;
+  if (!inPlace) {
+    const slash = name.lastIndexOf('/') + 1;
+    const [stem, tag] = local ? [name] : name.slice(slash).split(':');
+    const limit = local ? OUTPUT_NAME_LIMIT : 80;
+    for (let i = 1; i < 1000; i++) {
+      const suffix = i === 1 ? '-copy' : '-copy-' + i;
+      input.value = name.slice(0, slash) + stem.slice(0, limit - suffix.length) + suffix + (tag ? ':' + tag : '');
+      if (!['outRenameTaken', 'omRenameTaken'].includes(copyProblem(input.value)?.[0])) break;
+    }
+  }
+  updateCopyForm();
+  $('#copyDialog').showModal();
+  if (editing) loadPromptEditor(copyDialog, model.digest);
+  else { input.focus(); input.select(); }
+}
+
+async function loadPromptEditor(dialog, digest) {
+  const url = dialog.inPlace ? '/api/outputs/' + encodeURIComponent(dialog.name) + '/system-prompt'
+    : '/api/ollama/manager/model/system-prompt?' + new URLSearchParams({ name: dialog.name, base_url: dialog.address, digest });
+  try {
+    const preview = await api(url);
+    if (dialog !== copyDialog) return;
+    dialog.preview = preview;
+    $('#editPromptText').value = preview.original;
+    $('#editPromptSync').checked = Boolean(preview.sync_ollama);
+    $('#editPromptUndo').hidden = !preview.previous;
+    $('#editPromptInfo').textContent = dialog.inPlace ? preview.files.join(' · ') : t('epOllama');
+    updateCopyForm();
+    $('#editPromptText').focus();
+  } catch (error) {
+    if (dialog !== copyDialog) return;
+    $('#editPromptInfo').textContent = error.message;
+    updateCopyForm();
+  }
+}
+
+function updateCopyForm(error = '') {
+  if (!copyDialog) return;
+  const { preview, editing, inPlace, sending } = copyDialog;
+  const input = $('#copyName');
+  const problem = inPlace ? null : copyProblem(input.value.trim());
+  const message = $('#copyProblem');
+  const text = $('#editPromptText').value.trim();
+  const sync = $('#editPromptSync').checked;
+  const unchanged = editing && preview && text === preview.original.trim()
+    && (!inPlace || Boolean(text && sync) === preview.has_system);
+  const invalid = editing && inPlace && sync && text.includes('"""');
+  message.textContent = error || (problem ? t(problem[0], problem[1]) : invalid ? t('mpQuotes') : '');
+  message.hidden = !message.textContent;
+  input.setAttribute('aria-invalid', String(Boolean(problem)));
+  input.disabled = sending || inPlace;
+  $('#copyClose').disabled = sending;
+  $('#editPromptFields').disabled = sending || !preview;
+  $('#editPromptSync').disabled = !text;
+  $('#editPromptRemove').hidden = !preview || text !== '' || !(preview.original || preview.has_system);
+  $('#copyStart').disabled = sending || Boolean(problem || invalid || unchanged || (editing && !preview));
+}
+
+$('#editPromptUndo').addEventListener('click', () => {
+  const previous = copyDialog.preview.previous;
+  $('#editPromptText').value = previous.text;
+  $('#editPromptSync').checked = previous.sync_ollama;
+  updateCopyForm();
+  $('#editPromptText').focus();
+});
+$('#editPromptClear').addEventListener('click', () => {
+  $('#editPromptText').value = '';
+  updateCopyForm();
+  $('#editPromptText').focus();
+});
+$('#editPromptText').addEventListener('input', () => updateCopyForm());
+$('#editPromptSync').addEventListener('change', () => updateCopyForm());
+$('#copyName').addEventListener('input', () => updateCopyForm());
+$('#copyClose').addEventListener('click', () => $('#copyDialog').close());
+$('#copyDialog').addEventListener('cancel', event => { if (copyDialog?.sending) event.preventDefault(); });
+$('#copyDialog').addEventListener('close', () => {
+  copyDialog = null;
+  $('#editPromptText').value = '';
+});
+$('#copyForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!copyDialog || copyDialog.sending) return;
+  updateCopyForm();
+  if ($('#copyStart').disabled) return;
+  const value = $('#copyName').value.trim();
+  const { name, kind, address, preview, inPlace } = copyDialog;
+  const local = kind === 'output';
+  const path = '/api/outputs/' + encodeURIComponent(name);
+  const url = inPlace ? path + '/system-prompt' : local ? path + '/copy' : '/api/ollama/manager/model/copy';
+  const prompt = preview && { text: $('#editPromptText').value.trim(), preview_id: preview.preview_id,
+    sync_ollama: $('#editPromptSync').checked };
+  const body = inPlace ? prompt : local ? { new_name: value } : { name, new_name: value, base_url: address, prompt };
+  copyDialog.sending = true;
+  updateCopyForm();
+  try {
+    const job = await api(url, { method: inPlace ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    $('#copyDialog').close();
+    if (inPlace) {
+      // Refresh the autogenerated directive without discarding a handwritten Modelfile.
+      const before = state.outputs.find(output => output.name === name)?.system_directive;
+      if (before && systemOutput === name && $('#ollamaModelfile').value.includes(before)) {
+        $('#ollamaModelfile').value = $('#ollamaModelfile').value.replace(before, '').trimEnd();
+        commonModelfile = $('#ollamaModelfile').value;
+        systemOutput = '';
+      }
+      if (before && systemDrafts.get(name)?.includes(before)) systemDrafts.delete(name);
+      await refreshOutputs();
+      if (promptBase === name) previewMergePrompt(true);
+      toast(t('epSaved'));
+      return;
+    }
+    ++copyRequest;
+    showCopyTask(job);
+    $('#copyTask').scrollIntoView({ block: 'center' });
+  } catch (error) {
+    if (!copyDialog) { toast(error.message); return; }
+    copyDialog.sending = false;
+    updateCopyForm(error.message);
+    $(inPlace ? '#editPromptText' : '#copyName').focus();
+    if (!inPlace) refreshCopyTask();
+  }
+});
+
+function showCopyTask(job) {
+  clearTimeout(copyPoll);
+  const changed = copyTask?.id !== job?.id || copyTask?.status !== job?.status;
+  copyTask = job;
+  const card = $('#copyTask');
+  const active = copyRunning();
+  card.hidden = !job || (!active && sessionStorage.getItem('dismissed-copy') === job.id);
+  syncOutputActions();
+  if (!job || card.hidden) return;
+  const percent = job.total ? Math.min(100, Math.floor(100 * job.done / job.total)) : 0;
+  $('#copyNames').textContent = job.name + ' → ' + job.new_name;
+  const phase = job.status === 'running' ? job.phase : job.status;
+  $('#copyPhase').textContent = t('mc_' + phase) + (active && job.total ? ' · ' + percent + '%' : '');
+  $('#copyBar').style.width = (job.status === 'completed' ? 100 : percent) + '%';
+  $('#copyError').hidden = !job.error;
+  $('#copyError').textContent = job.error || '';
+  $('#copyStop').hidden = !active || !['checking', 'copying', 'hashing'].includes(job.phase);
+  $('#copyStop').disabled = job.status === 'cancelling';
+  $('#copyDismiss').hidden = active;
+  card.classList.toggle('failed', job.status === 'failed');
+  if (active) copyPoll = setTimeout(refreshCopyTask, 1100);
+  if (changed && active && job.kind === 'ollama') ollamaModels.refresh();
+  if (changed && !active) {
+    if (job.kind === 'ollama') ollamaModels.refresh();
+    else refreshOutputs().then(() => { renderEvalForm(); refreshLoras(); });
+  }
+}
+
+async function refreshCopyTask() {
+  const id = ++copyRequest;
+  try {
+    const task = await api('/api/model-copy');
+    if (id === copyRequest) showCopyTask(task);
+  } catch (error) {
+    if (id === copyRequest && copyRunning()) {
+      toast(error.message);
+      copyPoll = setTimeout(refreshCopyTask, 3000);
+    }
+  }
+}
+$('#copyStop').addEventListener('click', async () => {
+  if (!copyRunning()) return;
+  $('#copyStop').disabled = true;
+  try { await api('/api/model-copy/' + copyTask.id + '/cancel', { method: 'POST' }); }
+  catch (error) { toast(error.message); }
+  refreshCopyTask();
+});
+$('#copyDismiss').addEventListener('click', () => {
+  if (!copyTask || copyRunning()) return;
+  sessionStorage.setItem('dismissed-copy', copyTask.id);
+  $('#copyTask').hidden = true;
+});
 
 // Renaming a stored model (POST /api/outputs/{name}/rename): the server moves
 // its folder, the GGUF files converted from it and the WebUI's own records,
@@ -873,6 +1197,8 @@ async function confirmOutputRename() {
   await refreshOutputs();
   if (chosen && state.outputs.some((output) => output.name === to)) {
     $('#ollamaOutput').value = to;
+    if (systemDrafts.has(from)) { systemDrafts.set(to, systemDrafts.get(from)); systemDrafts.delete(from); }
+    updateOllamaSystem();
     updateMtpField();
   }
   // The evaluation's model list; the jobs' and the LoRA page's records and
@@ -1168,6 +1494,15 @@ function resolvedImportPath() {
 // The GGUF type of the same width, for a selection the GGUF path cannot use.
 const GGUF_QUANTIZE_FOR = { int4: 'q4_K_M', nvfp4: 'q4_K_M', mxfp4: 'q4_K_M', int8: 'q8_0', mxfp8: 'q8_0' };
 function updateQuantizeField() {
+  const output = $('#ollamaSourceMode').value === 'local'
+    ? state.outputs.find(entry => entry.name === $('#ollamaOutput').value) : null;
+  const format = $('#ollamaImportFormat');
+  const independent = Boolean(output?.independent_copy);
+  format.querySelector('option[value="safetensors"]').disabled = independent;
+  if (independent && format.value === 'safetensors') format.value = 'auto';
+  const note = $('#ollamaFormatHelp');
+  note.dataset.i18n = independent ? 'mcImport' : (output ? (output.recommended_format === 'gguf' ? 'autoGgufHelp' : 'autoSafeHelp') : 'gemmaAuto');
+  note.textContent = t(note.dataset.i18n);
   const select = $('#ollamaQuantize');
   const help = $('#ollamaQuantizeHelp');
   // A ready-made GGUF: updateGgufMode has disabled the field.
@@ -1208,14 +1543,18 @@ function updateProjectorAvailability() {
   else if (wasDisabled) box.checked = projectorDefault();
 }
 $('#ollamaOutput').addEventListener('change', (event) => {
-  const output = state.outputs.find((entry) => entry.name === event.target.value);
-  if (event.target.value && !$('#ollamaModelName').value) $('#ollamaModelName').value = event.target.value.toLowerCase().replace(/[^a-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
-  $('#ollamaFormatHelp').textContent = output?.recommended_format === 'gguf' ? t('autoGgufHelp') : t('autoSafeHelp');
-  updateProjectorField();
+  updateOllamaSystem();
+  const modelName = $('#ollamaModelName');
+  if (event.target.value && (!modelName.value || modelName.value === modelName.dataset.suggested)) {
+    modelName.value = event.target.value.toLowerCase().replace(/[^a-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+    modelName.dataset.suggested = modelName.value;
+  }
   updateQuantizeField();
+  updateProjectorField();
   updateMtpField();
 });
 $('#ollamaSourceMode').addEventListener('change', (event) => {
+  updateOllamaSystem();
   const hf = event.target.value === 'hf';
   $('#ollamaOutput').closest('label').hidden = hf;
   $('#ollamaOutput').disabled = hf;
@@ -1526,6 +1865,8 @@ $('#ollamaForm').addEventListener('submit', async (event) => {
   values.attach_projector = !projector.disabled && !$('#ollamaProjectorField').hidden && projector.checked;
   values.include_mtp = !$('#ollamaIncludeMtp').disabled && $('#ollamaIncludeMtp').checked;
   const hfMode = $('#ollamaSourceMode').value === 'hf';
+  // The visible editor is authoritative, even after removing the saved SYSTEM.
+  if (!hfMode) values.use_saved_system = false;
   if (hfMode && !values.revision) values.revision = 'main';
   if (!values.gguf_file) delete values.gguf_file;
   try {
@@ -1560,6 +1901,21 @@ $('#loraMergeForm').addEventListener('submit', async (event) => {
   values.lora_source = $('#mergeLoraSelect').selectedOptions[0]?.dataset.source || 'library';
   if (values.lora_alpha === '' || values.lora_alpha === undefined) delete values.lora_alpha;
   else values.lora_alpha = Number(values.lora_alpha);
+  if ($('#mergePromptEnabled').checked) {
+    if (!promptPreview || promptBase !== values.base_output.trim()) {
+      button.disabled = false;
+      toast(t('mpWait'));
+      await previewMergePrompt(true);
+      return;
+    }
+    const text = $('#mergePromptText');
+    values.prompt = {
+      mode: $('#mergePromptMode').value, text: text.disabled ? '' : text.value,
+      preview_id: promptPreview.preview_id,
+      backup: $('#mergePromptBackup').checked,
+      sync_ollama: !$('#mergePromptSync').disabled && $('#mergePromptSync').checked,
+    };
+  }
   try {
     await api('/api/loras/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
     $('#loraTaskPanel').hidden = false; await refreshLoraTask(); toast('LoRA 合併已開始');

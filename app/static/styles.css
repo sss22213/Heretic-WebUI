@@ -625,3 +625,48 @@ details[open] .chevron { transform: rotate(180deg); }
 @media (max-width: 520px) {
   .model-actions .model-rename { min-height: 34px; }
 }
+
+.merge-prompt { min-width: 0; border-top: 1px solid var(--hairline); }
+.merge-prompt .toggle-field { padding: 0; min-height: 44px; }
+.merge-prompt > .toggle-field { padding-top: 15px; }
+.merge-prompt input:focus-visible + .toggle { outline: 2px solid var(--primary-hover); outline-offset: 3px; }
+#mergePromptFields { margin-top: 16px; }
+.merge-prompt small, #ollamaSystemHint { color: var(--ink-subtle); overflow-wrap: anywhere; }
+.prompt-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; padding: 10px 12px; background: var(--canvas); border: 1px solid var(--hairline); border-radius: 8px; font-weight: 400; line-height: 1.6; }
+.prompt-preview.error { border-left: 2px solid #c47f17; }
+
+#outputLibrary .model-copy strong { white-space: normal; overflow-wrap: anywhere; }
+#copyDialog { color: var(--ink); width: min(640px, 100% - 28px); max-height: 90dvh; }
+#copyDialog::backdrop { background: rgba(0, 0, 0, .68); }
+#copyDialog #copyAddress { display: block; margin-top: 6px; overflow-wrap: anywhere; color: var(--ink-subtle); }
+#copyStorage { color: var(--ink-muted); line-height: 1.65; }
+.copy-task .library-heading { gap: 16px; align-items: center; flex-wrap: wrap; }
+.copy-task h2, #copyError { overflow-wrap: anywhere; }
+.copy-task .progress-track { height: 5px; overflow: hidden; border-radius: 4px; }
+.copy-task .library-heading p { color: var(--ink-muted); }
+#copyError { color: var(--ink-muted); margin: 12px 0 0; font-size: 13px; }
+.copy-task.failed #copyBar { background: #c47f17; }
+.model-card:has(.model-rename) .model-actions { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+
+#editPromptFields { min-width: 0; padding: 0; margin: 18px 0 0; border: none; }
+#editPromptFields label { font-size: 13px; color: var(--ink-muted); }
+#editPromptText { display: block; width: 100%; resize: vertical; margin: 8px 0; min-height: 110px; max-height: 38dvh; line-height: 1.65; }
+#editPromptInfo { color: var(--ink-subtle); overflow-wrap: anywhere; }
+#editPromptSyncField { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+#editPromptSync { min-height: 16px; padding: 0; width: 16px; height: 16px; accent-color: var(--primary); }
+.prompt-tools { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+.prompt-tools button { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+#editPromptRemove, #copyProblem { display: block; margin-top: 8px; color: #e7b65f; overflow-wrap: anywhere; }
+.ollama-model-actions { max-width: 100%; }
+@media (max-width: 1200px) {
+  .ollama-model-main:has([data-om-prompt]) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .ollama-model-main:has([data-om-prompt]) .model-icon { display: none; }
+}
+@media (max-width: 540px) {
+  #copyDialog { padding: 18px; }
+  #copyDialog .modal-actions { margin-top: 14px; }
+  #copyDialog .modal-actions button { min-height: 38px; }
+  #editPromptFields { gap: 4px; margin-top: 12px; }
+  #editPromptText { margin: 4px 0; height: 125px; }
+  #copyDialog p { margin: 8px 0; }
+}

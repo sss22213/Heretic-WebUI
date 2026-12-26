@@ -22,6 +22,9 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import yaml
+from .task_stop import TaskStop
+from .merge_prompt import PREVIOUS_PROMPT, saved_system
+
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
@@ -33,6 +36,7 @@ PROJECTOR_DISK_RESERVE = 3 * 1024**3
 # The one projector written in f32 is also a large one: Muse Glimmer 1.5's is
 # 7.2 GiB (3.6 GiB in f16).
 PROJECTOR_F32_RESERVE_FACTOR = 4
+INDEPENDENT_COPY_MARKER = ".heretic-independent-copy"
 # Architectures whose safetensors import is broken in current Ollama releases;
 # route them through the local llama.cpp conversion instead. Qwen3.5/3.6 VL:
 # Ollama 0.31.2's converter emits block_count including the MTP layer without
@@ -1288,13 +1292,14 @@ def parse_modelfile(content: str) -> dict:
             return initial
         value = initial[3:]
         if '"""' in value:
-            return value.split('"""', 1)[0]
+            # A quoted last word can put four quotes next to each other.
+            return value[:-3] if value.endswith('"""') else value.split('"""', 1)[0]
         chunks = [value] if value else []
         while index < len(lines):
             line = lines[index]
             index += 1
             if '"""' in line:
-                chunks.append(line.split('"""', 1)[0])
+                chunks.append(line[:-3] if line.endswith('"""') else line.split('"""', 1)[0])
                 return "\n".join(chunks)
             chunks.append(line)
         raise ValueError(f"{directive} 的三引號內容未結束")
@@ -1387,6 +1392,7 @@ class OllamaImport:
     # Convert with the MTP head (Qwen4's draft tensors) and switch Ollama's
     # draft decoding on; records from before the option load as False.
     include_mtp: bool = False
+    independent_copy: bool = False
 
 
 class OllamaClient:
@@ -1438,7 +1444,11 @@ class OllamaClient:
             connection.close()
 
     def upload_blob(self, path: Path, digest: str, progress) -> None:
-        size = path.stat().st_size
+        with path.open("rb") as handle:
+            chunks = iter(lambda: handle.read(8 * 1024 * 1024), b"")
+            self.upload_chunks(path.name, path.stat().st_size, digest, chunks, progress)
+
+    def upload_chunks(self, name: str, size: int, digest: str, chunks, progress) -> None:
         connection = self._connection()
         try:
             connection.putrequest("POST", self._path(f"/api/blobs/{quote(digest, safe=':')}"))
@@ -1446,16 +1456,17 @@ class OllamaClient:
             connection.putheader("Content-Length", str(size))
             connection.endheaders()
             sent = 0
-            with path.open("rb") as handle:
-                while chunk := handle.read(8 * 1024 * 1024):
-                    connection.send(chunk)
-                    sent += len(chunk)
-                    progress(sent, size)
+            for chunk in chunks:
+                connection.send(chunk)
+                sent += len(chunk)
+                progress(sent, size)
+            if sent != size:
+                raise RuntimeError(f"上傳期間 {name} 的大小已變更")
             response = connection.getresponse()
             body = response.read()
             if response.status not in (200, 201):
                 raise RuntimeError(
-                    f"上傳 {path.name} 失敗，HTTP {response.status}: {body[:500].decode(errors='replace')}"
+                    f"上傳 {name} 失敗，HTTP {response.status}: {body[:500].decode(errors='replace')}"
                 )
         finally:
             connection.close()
@@ -1515,6 +1526,7 @@ class OllamaImportManager:
         self.data_dir = data_dir / "ollama_imports"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.stop = TaskStop(self.lock)
         self.current: OllamaImport | None = None
         self._load_latest()
 
@@ -1557,16 +1569,19 @@ class OllamaImportManager:
         for directory in sorted(self.output_dir.iterdir()) if self.output_dir.exists() else []:
             if complete_safetensors_directory(directory):
                 files = importable_files(directory)
+                independent = (directory / INDEPENDENT_COPY_MARKER).is_file()
                 results.append(
                     {
                         "name": directory.name,
                         "size": sum(path.stat().st_size for path in files),
                         "file_count": len(files),
                         "architectures": model_architectures(directory),
-                        "recommended_format": resolve_import_format(
+                        "independent_copy": independent,
+                        "recommended_format": "gguf" if independent else resolve_import_format(
                             "auto", model_architectures(directory)
                         ),
                         "has_vision": model_has_vision(directory),
+                        "system_directive": saved_system(directory),
                         "mtp": self.mtp_status(directory, directory.name),
                     }
                 )
@@ -1656,6 +1671,7 @@ class OllamaImportManager:
         attach_projector: bool = False,
         include_mtp: bool = False,
         hf_token: str | None = None,
+        use_saved_system: bool = True,
     ) -> OllamaImport:
         with self.lock:
             if self.current and self.current.status in ("queued", "running"):
@@ -1664,8 +1680,18 @@ class OllamaImportManager:
             if directory.parent != self.output_dir.resolve() or not complete_safetensors_directory(directory):
                 raise ValueError("找不到完整的輸出模型")
             files = importable_files(directory)
-            parse_modelfile(modelfile)
+            parsed = parse_modelfile(modelfile)
+            if use_saved_system and "system" not in parsed:
+                directive = saved_system(directory)
+                if directive:
+                    modelfile = modelfile.rstrip() + "\n\n" + directive
+                    parse_modelfile(modelfile)
             resolved_format = resolve_import_format(import_format, model_architectures(directory))
+            independent = (directory / INDEPENDENT_COPY_MARKER).is_file()
+            if independent:
+                if import_format == "safetensors":
+                    raise ValueError("獨立副本需透過 GGUF 匯入，才能確保 Ollama 不共用權重")
+                resolved_format = "gguf"
             error = quantize_format_error(quantize, resolved_format)
             if error:
                 raise ValueError(error)
@@ -1700,6 +1726,7 @@ class OllamaImportManager:
                 keep_intermediate=keep_intermediate,
                 attach_projector=attach_projector,
                 include_mtp=include_mtp,
+                independent_copy=independent,
             )
             self.current = item
             self._persist(item)
@@ -2479,10 +2506,12 @@ class OllamaImportManager:
 
     def _set_phase(self, item: OllamaImport, phase: str) -> None:
         with self.lock:
+            self.stop.check(item)
             item.phase = phase
             self._persist(item)
 
     def _run_process(self, item: OllamaImport, command: list[str]) -> None:
+        self.stop.check(item)
         self._log(item, f"執行：{shlex.join(command)}")
         try:
             process = subprocess.Popen(
@@ -2495,10 +2524,9 @@ class OllamaImportManager:
         except OSError as exc:
             raise RuntimeError(f"無法啟動 GGUF 工具：{exc}") from exc
         assert process.stdout is not None
-        for line in process.stdout:
-            # llama-gguf-split moves the cursor back over "..." before "done".
+        def log(line):
             self._log(item, re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).rstrip())
-        return_code = process.wait()
+        return_code = self.stop.wait(item, process, log)
         if return_code != 0:
             raise RuntimeError(f"GGUF 工具執行失敗（exit code {return_code}）")
 
@@ -2593,7 +2621,15 @@ class OllamaImportManager:
             self.output_dir, item.output_name, item.quantize, item.include_mtp
         )
         final_path.parent.mkdir(parents=True, exist_ok=True)
-        if final_path.is_file() and final_path.stat().st_size > 0:
+        # A converted model can contain its own chat template. An in-place
+        # prompt edit invalidates conversions, including BF16 and MTP variants.
+        edited = source / PREVIOUS_PROMPT
+        changed = edited.stat().st_mtime_ns if edited.is_file() else 0
+
+        def fresh(path: Path) -> bool:
+            return path.is_file() and path.stat().st_size > 0 and path.stat().st_mtime_ns >= changed
+
+        if fresh(final_path):
             self._log(item, f"沿用既有 GGUF：{final_path.name}")
             with self.lock:
                 item.artifact_path = str(final_path)
@@ -2611,8 +2647,8 @@ class OllamaImportManager:
                 f"找不到 llama-quantize：{quantizer}。請重建 WebUI image 或設定 LLAMA_CPP_DIR。"
             )
         source_size = sum(path.stat().st_size for path in importable_files(source))
-        missing_bf16 = not bf16_path.is_file() or bf16_path.stat().st_size == 0
-        missing_final = not final_path.is_file() or final_path.stat().st_size == 0
+        missing_bf16 = not fresh(bf16_path)
+        missing_final = not fresh(final_path)
         if missing_bf16:
             # Only a fresh conversion is checked: a GGUF kept from an earlier
             # llama.cpp still has the tensor layout older Ollama releases load.
@@ -2768,28 +2804,46 @@ class OllamaImportManager:
         self._set_phase(item, "uploading")
         digests: dict[str, str] = {}
         completed_before_file = 0
+        if item.independent_copy:
+            # Defer this import as model_copy also uses OllamaClient.
+            from .model_copy import gguf_chunks, gguf_prefix
+
+            if item.resolved_format != "gguf":
+                raise RuntimeError("獨立副本需透過 GGUF 匯入")
+            self._log(item, "為每個 GGUF 建立獨立權重檔，保留張量內容與量化精度")
         for path in files:
             relative_name = path.relative_to(base).as_posix() if base else path.name
+            prefix = gguf_prefix(path) if item.independent_copy else None
+            extra = len(prefix) - 24 if prefix else 0
+            size = path.stat().st_size + extra
             with self.lock:
+                item.bytes_total += extra
                 item.current_file = relative_name
                 self._persist(item)
-            self._log(item, f"計算 SHA-256：{relative_name} ({format_bytes(path.stat().st_size)})")
+            self._log(item, f"計算 SHA-256：{relative_name} ({format_bytes(size)})")
             digest_hash = hashlib.sha256()
             with path.open("rb") as handle:
+                if prefix:
+                    digest_hash.update(prefix)
+                    handle.seek(24)
                 while chunk := handle.read(8 * 1024 * 1024):
+                    self.stop.check(item)
                     digest_hash.update(chunk)
             digest = f"sha256:{digest_hash.hexdigest()}"
             digests[relative_name] = digest
             if client.blob_exists(digest):
+                if prefix:
+                    raise RuntimeError("無法建立全新的獨立權重，請重試")
                 self._log(item, f"Ollama 已有 blob，略過上傳：{relative_name}")
                 with self.lock:
-                    item.bytes_completed = completed_before_file + path.stat().st_size
+                    item.bytes_completed = completed_before_file + size
                     self._persist(item)
             else:
                 last_percent = -1
 
                 def progress(sent: int, total: int) -> None:
                     nonlocal last_percent
+                    self.stop.check(item)
                     percent = int(sent * 100 / total) if total else 100
                     with self.lock:
                         item.bytes_completed = completed_before_file + sent
@@ -2798,8 +2852,11 @@ class OllamaImportManager:
                         last_percent = percent
                         self._log(item, f"上傳 {relative_name}：{percent}%")
 
-                client.upload_blob(path, digest, progress)
-            completed_before_file += path.stat().st_size
+                if prefix:
+                    client.upload_chunks(relative_name, size, digest, gguf_chunks(path, prefix), progress)
+                else:
+                    client.upload_blob(path, digest, progress)
+            completed_before_file += size
         return digests
 
     def get(self) -> dict | None:
@@ -2822,6 +2879,7 @@ class OllamaImportManager:
 
         directory = self.output_dir / item.output_name
         try:
+            self.stop.check(item)
             # A chosen repo GGUF needs no safetensors snapshot and already
             # knows its format, so the resolve step below must not run: it
             # would read architectures from a directory that never exists.
@@ -2847,6 +2905,10 @@ class OllamaImportManager:
             if item.include_mtp and item.resolved_format != "gguf":
                 raise RuntimeError(MTP_FORMAT_ERROR)
             client = OllamaClient(item.base_url)
+            if item.independent_copy:
+                from .model_copy import check_tags
+
+                check_tags(client, item.model_name)
             version = client.version().get("version", "未知")
             self._log(item, f"已連線至 Ollama {version}：{item.base_url}")
             self._log(item, f"匯入路徑：{item.resolved_format}")
@@ -2908,6 +2970,8 @@ class OllamaImportManager:
                         f"加入 PARAMETER {MTP_DRAFT_PARAMETER} {drafts}：Ollama 載入後以 MTP head "
                         "預先草擬 token，只影響生成速度，不改變輸出",
                     )
+            if item.independent_copy:
+                check_tags(client, item.model_name)
             response = client.create(
                 item.model_name,
                 digests,
@@ -2939,6 +3003,11 @@ class OllamaImportManager:
                 self._log(item, f"匯入完成：{item.model_name}")
         except Exception as exc:
             with self.lock:
+                if self.stop.requested == item.id:
+                    item.status = item.phase = "cancelled"
+                    item.finished_at = utc_now()
+                    self._log(item, "任務已取消")
+                    return
                 item.status = "failed"
                 item.phase = "failed"
                 item.error = str(exc)

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Heretic WebUI</title>
   <meta name="description" content="Heretic model abliteration workspace">
-  <link rel="stylesheet" href="/static/styles.css?v=20261220-1">
+  <link rel="stylesheet" href="/static/styles.css?v=20261226-3">
 </head>
 <body>
   <header class="topbar">
@@ -271,6 +271,15 @@
       <div id="ollamaView" class="view">
         <div class="page-heading"><div><p class="eyebrow">MODEL DELIVERY</p><h1 data-i18n="ollamaTitle">模型與 Ollama</h1><p class="page-subtitle" data-i18n="ollamaSubtitle">管理本機輸出，轉換 GGUF 並發布至 Ollama。</p></div><button class="secondary" id="refreshOutputsButton" data-i18n="rescan">重新掃描</button></div>
 
+        <section class="library-section copy-task" id="copyTask" hidden aria-labelledby="copyNames">
+          <div class="library-heading">
+            <div><h2 id="copyNames"></h2><p id="copyPhase" role="status"></p></div>
+            <button type="button" class="secondary" id="copyStop" data-i18n="mcCancel">取消複製</button>
+            <button type="button" class="secondary" id="copyDismiss" data-i18n="mcDismiss">關閉</button>
+          </div>
+          <div class="progress-track"><div id="copyBar"></div></div>
+          <p id="copyError" role="alert" hidden></p>
+        </section>
         <section class="library-section">
           <div class="library-heading"><div><h2 data-i18n="storedModels">已儲存模型</h2><p data-i18n="storedModelsHelp">刪除會同時移除 Safetensors 與對應 GGUF。</p></div><span class="count large" id="outputCount">0</span></div>
           <div class="model-library" id="outputLibrary"><div class="empty-state" data-i18n="noModels">尚無完整輸出模型</div></div>
@@ -355,7 +364,7 @@
 
 # PARAMETER temperature 0.8
 # PARAMETER num_ctx 8192
-# SYSTEM """You are a helpful assistant."""</textarea><small data-i18n="modelfileHelp">支援 FROM .、PARAMETER、TEMPLATE、SYSTEM、LICENSE、MESSAGE。</small></label>
+# SYSTEM """You are a helpful assistant."""</textarea><small id="ollamaSystemHint" class="field-note" hidden></small><small data-i18n="modelfileHelp">支援 FROM .、PARAMETER、TEMPLATE、SYSTEM、LICENSE、MESSAGE。</small></label>
             </div>
             <div class="notice" id="ollamaNotice" data-i18n="ollamaNotice">轉換期間需預留 BF16 與量化檔的尖峰磁碟空間。</div>
           </section>
@@ -451,6 +460,30 @@
                 <label class="field span-2"><span>基底模型</span><input name="base_output" id="mergeBaseSelect" list="mergeBaseOptions" required pattern="[a-zA-Z0-9._/:-]+" placeholder="選擇 output、輸入 /models 路徑或 HF model ID"><datalist id="mergeBaseOptions"></datalist><small id="mergeBaseHelp">會自動比對 adapter 的 base_model 建議基底；也可輸入 /models 路徑或 Hugging Face model ID（會自動下載至快取）。</small></label>
                 <label class="field span-2"><span>新 output 名稱</span><input name="output_name" id="mergeOutputName" required pattern="[a-zA-Z0-9._-]+" placeholder="model-with-lora"></label>
                 <label class="field span-2"><span>lora_alpha（LoRA 強度）</span><input name="lora_alpha" id="mergeLoraAlpha" type="number" step="any" min="0.0001" placeholder="沿用 adapter 設定"><small id="mergeLoraAlphaHelp">選擇 LoRA 後會帶入 adapter 的 lora_alpha。實際強度 = lora_alpha ÷ r；調低可減弱 LoRA 的影響，例如填一半就是一半的消融強度。留空沿用 adapter 設定。</small></label>
+                <div class="span-2 merge-prompt">
+                  <label class="toggle-field"><input type="checkbox" id="mergePromptEnabled" aria-controls="mergePromptFields"><span class="toggle"></span><span><strong data-i18n="mpEnable">自訂系統提示詞</strong><small data-i18n="mpHelp">只修改新 output 的對話設定。基底模型和 LoRA 保持原樣。</small></span></label>
+                  <div class="fields two-col" id="mergePromptFields" hidden>
+                    <div class="field span-2">
+                      <span data-i18n="mpOriginal">原始系統提示詞</span>
+                      <div class="prompt-preview" id="mergePromptOriginal" role="status"></div>
+                      <small id="mergePromptSource"></small>
+                    </div>
+                    <label class="field span-2"><span data-i18n="mpMode">修改模式</span>
+                      <select id="mergePromptMode">
+                        <option value="keep" data-i18n="mpKeep">保留原始</option>
+                        <option value="append" selected data-i18n="mpAppend">附加在原始提示詞後</option>
+                        <option value="replace" data-i18n="mpReplace">取代原始提示詞</option>
+                        <option value="remove" data-i18n="mpRemove">移除預設提示詞</option>
+                      </select>
+                      <small id="mergePromptHint"></small>
+                    </label>
+                    <label class="field span-2" id="mergePromptTextField"><span data-i18n="mpText">新系統提示詞</span>
+                      <textarea id="mergePromptText" rows="4" maxlength="12000" disabled data-i18n-placeholder="mpPlaceholder" placeholder="例如，請使用繁體中文回答。"></textarea>
+                    </label>
+                    <label class="toggle-field"><input type="checkbox" id="mergePromptSync" checked><span class="toggle"></span><span><strong data-i18n="mpSync">同步至 Ollama Modelfile</strong><small data-i18n="mpSyncHelp">選取新 output 時自動填入 SYSTEM。原生 renderer 可能仍會加入內建指令。</small></span></label>
+                    <label class="toggle-field"><input type="checkbox" id="mergePromptBackup" checked><span class="toggle"></span><span><strong data-i18n="mpBackup">備份原始對話模板</strong><small data-i18n="mpBackupHelp">修改前在新 output 的檔案旁保存隱藏的 .bak 備份。</small></span></label>
+                  </div>
+                </div>
               </div>
               <div class="notice">合併在 CPU 上執行並寫入 outputs（約需與基底模型相同的 RAM 與磁碟空間）；完成後可從「模型與 Ollama」頁面匯入。</div>
             </section>
@@ -546,6 +579,35 @@
       <div class="modal-actions"><button class="secondary" id="deleteCancel" data-i18n="keepModel">保留模型</button><button class="danger solid" id="deleteConfirm" data-i18n="deletePermanently">永久刪除</button></div>
     </div>
   </div>
+  <dialog class="modal ollama-rename-modal" id="copyDialog" aria-labelledby="copyTitle" aria-describedby="copyStorage">
+    <form id="copyForm">
+      <h2 id="copyTitle" data-i18n="mcTitle">複製為獨立模型</h2>
+      <p data-i18n="mcSource">來源模型</p>
+      <code id="copySource"></code>
+      <small id="copyAddress"></small>
+      <fieldset id="editPromptFields" class="field" hidden>
+        <label for="editPromptText" data-i18n="epText">系統提示詞</label>
+        <textarea rows="6" maxlength="12000" id="editPromptText" aria-describedby="editPromptInfo" data-i18n-placeholder="mpPlaceholder" spellcheck="false"></textarea>
+        <small id="editPromptInfo" role="status"></small>
+        <div class="prompt-tools">
+          <button type="button" class="secondary" id="editPromptUndo" data-i18n="epUndo" hidden>帶入上一版</button>
+          <button type="button" class="secondary" id="editPromptClear" data-i18n="epClear">清空</button>
+        </div>
+        <small id="editPromptRemove" role="status" data-i18n="epRemove" hidden>儲存後將移除預設系統提示詞。</small>
+        <label id="editPromptSyncField"><input type="checkbox" id="editPromptSync"><span data-i18n="epSync">下次匯入 Ollama 時自動帶入 SYSTEM</span></label>
+      </fieldset>
+      <div class="field" id="copyNameField">
+        <label for="copyName" data-i18n="mcNew">新模型名稱</label>
+        <input id="copyName" autocomplete="off" autocapitalize="off" spellcheck="false" required aria-describedby="copyProblem">
+      </div>
+      <small class="field-warning" id="copyProblem" role="alert" hidden></small>
+      <p id="copyStorage"></p>
+      <div class="modal-actions">
+        <button type="button" class="secondary" id="copyClose" data-i18n="outRenameCancel">取消</button>
+        <button type="submit" class="primary" id="copyStart" data-i18n="mcStart">開始複製</button>
+      </div>
+    </form>
+  </dialog>
   <div class="modal-backdrop" id="outputRenameModal" hidden>
     <div class="modal ollama-rename-modal" id="outputRenameDialog" role="dialog" aria-modal="true" aria-labelledby="outputRenameTitle" aria-describedby="outputRenameDescription" tabindex="-1">
       <div class="modal-icon" aria-hidden="true">◇</div>
@@ -647,10 +709,10 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/i18n.js?v=20261220-1"></script>
-  <script src="/static/trial-chart.js?v=20261220-1"></script>
-  <script src="/static/ollama-models.js?v=20261220-1"></script>
-  <script src="/static/hf-upload.js?v=20261220-1"></script>
-  <script src="/static/app.js?v=20261220-1"></script>
+  <script src="/static/i18n.js?v=20261226-3"></script>
+  <script src="/static/trial-chart.js?v=20261226-3"></script>
+  <script src="/static/ollama-models.js?v=20261226-3"></script>
+  <script src="/static/hf-upload.js?v=20261226-3"></script>
+  <script src="/static/app.js?v=20261226-3"></script>
 </body>
 </html>

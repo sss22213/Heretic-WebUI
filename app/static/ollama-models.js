@@ -226,6 +226,8 @@ const ollamaModels = (() => {
     const loadTitle = loading ? t('olLoadingTitle', { name: model.name }) : t('olLoadTitle', { name: model.name });
     const unloadTitle = inUse || t('olUnloadTitle', { name: model.name });
     const deleteLabel = inUse || t('omDeleteModel', { name: model.name });
+    const copyBlocked = inUse || (model.remote_host || (model.format && model.format.toLowerCase() !== 'gguf')
+      || (load.modelsDir && !load.modelsDir.reachable) ? t('mcUnsupported') : '');
     const renameTitle = inUse || t('omRenameModel', { name: model.name });
     const pushTitle = inUse || (pushing ? t('opBusyTitle', { target: pushing.target }) : t('opPushTitle', { name: model.name }));
     return `
@@ -241,6 +243,8 @@ const ollamaModels = (() => {
             <button type="button" class="secondary" data-ol-open="${index}" data-om-key="load-${index}" ${loading ? 'disabled' : ''} title="${esc(loadTitle)}" aria-label="${esc(t('olLoadTitle', { name: model.name }))}">${esc(t('olLoadButton'))}</button>
             <button type="button" class="secondary" data-ol-unload="${index}" data-om-key="unload-${index}" ${inUse || unloading ? 'disabled' : ''} title="${esc(unloadTitle)}" aria-label="${esc(t('olUnloadTitle', { name: model.name }))}">${esc(t(unloading ? 'olUnloading' : 'olUnloadButton'))}</button>
             <button type="button" class="secondary" data-op-open="${index}" data-om-key="push-${index}" aria-expanded="${formOpen ? 'true' : 'false'}" aria-controls="ollamaPushForm${index}" ${inUse || pushing ? 'disabled' : ''} title="${esc(pushTitle)}" aria-label="${esc(t('opPushTitle', { name: model.name }))}">${esc(t('opPushButton'))}</button>
+            <button type="button" class="secondary" data-om-prompt="${index}" data-om-key="prompt-${index}" ${copyBlocked ? 'disabled' : ''} title="${esc(copyBlocked || t('epNamed', { name: model.name }))}" aria-label="${esc(t('epNamed', { name: model.name }))}">${esc(t('epTitle'))}</button>
+            <button type="button" class="secondary" data-om-copy="${index}" data-om-key="copy-${index}" ${copyBlocked ? 'disabled' : ''} title="${esc(copyBlocked || t('mcNamed', { name: model.name }))}" aria-label="${esc(t('mcNamed', { name: model.name }))}">${esc(t('mcButton'))}</button>
             <button type="button" class="secondary" data-om-rename="${index}" data-om-key="rename-${index}" ${inUse ? 'disabled' : ''} title="${esc(renameTitle)}" aria-label="${esc(t('omRenameModel', { name: model.name }))}">${esc(t('omRenameButton'))}</button>
             <button type="button" class="model-delete" data-om-delete="${index}" data-om-key="delete-${index}" ${inUse ? 'disabled' : ''} title="${esc(deleteLabel)}" aria-label="${esc(deleteLabel)}">×</button>
           </div>
@@ -1810,6 +1814,8 @@ const ollamaModels = (() => {
       else if (button.dataset.omToggle !== undefined) toggleDetails(Number(button.dataset.omToggle));
       else if (button.dataset.omDetailsRetry !== undefined) loadDetails(Number(button.dataset.omDetailsRetry));
       else if (button.dataset.omDelete !== undefined) openDelete(Number(button.dataset.omDelete), button);
+      else if (button.dataset.omPrompt !== undefined) openModelCopy('ollama', panel.data.models[Number(button.dataset.omPrompt)], panel.data.base_url || panel.address, true);
+      else if (button.dataset.omCopy !== undefined) openModelCopy('ollama', panel.data.models[Number(button.dataset.omCopy)], panel.data.base_url || panel.address);
       else if (button.dataset.omRename !== undefined) openRename(Number(button.dataset.omRename), button);
       else if (button.dataset.olOpen !== undefined) openLoad(Number(button.dataset.olOpen), button);
       else if (button.dataset.olUnload !== undefined) unloadModel(Number(button.dataset.olUnload));
@@ -1901,5 +1907,5 @@ const ollamaModels = (() => {
     if (finished && pageOpen()) refresh();
   }
 
-  return { init, configure, refresh, render, noteImport, openPage, leavePage };
+  return { init, configure, refresh, render, noteImport, openPage, leavePage, renameProblem };
 })();

@@ -246,6 +246,23 @@ The backend validates the Modelfile and converts it into fields accepted by Olla
 
 `RENDERER` and `PARSER` select one of Ollama's built-in chat renderers and response parsers (for example `RENDERER qwen3.5` with `PARSER qwen3.5`). For new architectures Ollama does not assign a renderer automatically on GGUF import, so without these directives (or a hand-written `TEMPLATE`) the model falls back to the raw `{{ .Prompt }}` template. Using the native renderer also enables correct thinking-content parsing for reasoning models.
 
+### Editing the system prompt of a finished model
+
+On **Models & Ollama**, choose **Edit system prompt** next to the model. Edit the text or choose **Clear** to remove the default. Check the model name before saving.
+
+- Under **Stored models**, **Save changes** updates the conversation templates in place and leaves the weights untouched. Muse 1.5 retains its date and reasoning rules. Qwen4 updates both the native encoder and the compatibility template. The editor refuses unknown templates, busy models and stale revisions.
+- **Load previous prompt** fills in the previous version from `.heretic-previous-prompt.json`. Save to restore it. Optionally prefill `SYSTEM` on the next Ollama import. That import rebuilds older GGUF conversions, so allow conversion space. Published Ollama models stay unchanged.
+- Under **Models on the Ollama server**, the editor changes the explicit `SYSTEM` field, preserving templates and built-in instructions. Enter a new model name and select **Save as independent model**. This keeps the original and writes separate GGUF weights. The storage and server requirements below apply.
+
+### Creating an independent model copy
+
+On **Models & Ollama**, choose **Copy model**, enter a new name and select **Start copy**. The dialog estimates the extra space and the server checks available capacity. One copy can run at a time. You can close the tab and return to check progress.
+
+- **Stored models** writes each file to a new folder, including Safetensors shards, tokenizer, saved prompts and settings. The original folder stays in place. The separate `outputs/.gguf` cache and task history are excluded. Symlinks and external shard references stop the copy.
+- **Models on the Ollama server** requires the default `OLLAMA_BASE_URL` and its model store mounted at `OLLAMA_MODELS_DIR`. Read-only access is sufficient. Each main and projector GGUF gets a unique metadata entry, preserving the tensor bytes and quantization. The server uploads the new weights and verifies that their files are separate. Unsupported formats and mismatched manifests stop the copy. Cancellation is available until upload begins.
+
+Allow about one additional model's worth of space per copy. The WebUI places a hidden `.heretic-independent-copy` marker in local copies. Each subsequent local import of a marked copy uses the GGUF path and gives the model and any projector their own weight files in Ollama. The original model keeps its existing import options.
+
 ### Models on the Ollama server
 
 Between the stored models and the import form, the **Models & Ollama** page lists every model on the Ollama server at the page's **Ollama API URL** (the server default `OLLAMA_BASE_URL` when the field is empty): name, size, parameter size, quantization, family, modification time and whether it is loaded (with its VRAM use and context length), plus the Ollama version, the model count and the total size. **Details** asks Ollama's `/api/show` on demand: architecture, context length, capabilities, parameters, system prompt, template and license (long texts cut at 4,000 characters), parent and base model. The list loads when the page opens, on **Refresh**, after a rename or a delete, after an Ollama import finishes and when the address field changes; nothing polls in the background.
@@ -361,6 +378,16 @@ The adapter is uploaded through Ollama's blob API and a derived model is created
 Ollama's adapter converter only accepts a few architectures (Llama, Mistral, Gemma families); other Safetensors adapters fail on import with `unsupported architecture`. For these, the **Merge into full model** form applies the LoRA to a local base model with PEFT on CPU and writes a new complete model into `./outputs`, which can then be imported through the regular Models & Ollama flow, including GGUF conversion. The UI automatically matches each adapter's `base_model_name_or_path` against local outputs, suggests the base model, and flags adapters that require merging. The base field also accepts a typed path under `/models` for local source models, or a Hugging Face model ID (`org/repo`): the worker then downloads the base into the HF cache (resumable, using the stored token) before merging — when no matching local output exists, the adapter's recorded HF base is pre-filled. Ollama models (GGUF) cannot serve as a merge base; entering an Ollama-style tag shows an explanatory error. Merging temporarily needs roughly the base model's size in free system RAM and disk space. When the base model's weights do not fit in the available RAM, the merge instead rewrites only the stored tensors the adapter changes and copies every other weight file unchanged, which needs a few GB of RAM regardless of model size. An adapter that comes with an `expert_ablation.safetensors` (Abliteration in low-VRAM MoE mode) is always merged this way, with the ablation of the routed experts written into the weight files too; overriding `lora_alpha` scales that part by the same factor. So is any adapter of a low-VRAM MoE job listed from `outputs`, an ARA job's included.
 
 Deleting a LoRA removes the local adapter under `/data/loras/<name>`. It does not delete Ollama models that were previously created from that adapter. LoRAs currently being downloaded or imported cannot be deleted.
+
+### Setting a default system prompt during a merge
+
+In **LoRA Management → Merge into full model**, select the base and turn on **Customize system prompt**. Preview reads template sources, tokenizer configuration and the Qwen4 encoder as text. A Hub preview skips model weights. Choose **Keep**, **Append**, **Replace** or **Remove**. Append separates the two texts with a blank line. Only the new output changes.
+
+- Muse Glimmer 1.5 edits the fixed identity and keeps the date, reasoning controls, tool instructions and runtime messages.
+- Qwen4 updates both the native `encoding_qwen4.py` and `tokenizer-compat/chat_template.jinja`. A leading system or developer message takes priority. The reasoning and tool instructions stay in place.
+- Some other Jinja templates and defaults inside `tokenizer_config.json` support a fixed string or a fallback system message. Check the preview for your version. If a template is unrecognized or multiple defaults disagree, turn off customization and set SYSTEM during import.
+
+Backups are enabled by default and saved as `.<filename>.bak` next to each edited file. Ollama sync saves a nonempty default in the local output's `.heretic-system.json`. Selecting that output fills the Modelfile's `SYSTEM` unless the editor already contains one. You can edit or remove the directive. A native renderer may supply its own instructions. Turning off sync skips autofill only. The edited template or encoder still contains the prompt, including when you share the model. Keep secrets out of it.
 
 ## Benchmarking with LM Evaluation Harness
 

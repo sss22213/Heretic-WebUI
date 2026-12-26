@@ -41,9 +41,11 @@ from .eval_manager import (
 )
 from .dataset_resolver import list_dataset_configs
 from .heretic_version import HereticVersionManager
-from .lora_manager import LoRAManager, adapter_supported_by_ollama, suggest_merge_base
+from .lora_manager import LoRAManager, adapter_supported_by_ollama, preview_merge_prompt, suggest_merge_base
+from .merge_prompt import MergePrompt, PromptChanged, PromptEdit, edit_output_prompt, output_prompt
 from .study_journal import seed_trials as read_seed_trials
-from .ollama_models import OllamaModelService
+from .model_copy import CopyJob, ModelCopies, copy_key, copy_ollama, copy_output, ollama_prompt
+from .ollama_models import OllamaModelService, validate_model_name, validate_new_model_name
 from .ollama_push import NAMESPACE_SETTING, OllamaPushRequest, OllamaPushService, PushRefused
 from .ollama_warm import (
     PREREAD_SETTING,
@@ -825,6 +827,7 @@ class OllamaImportOptions(BaseModel):
 
 
 class OllamaImportRequest(OllamaImportOptions):
+    use_saved_system: bool = True
     output_name: str = Field(min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9._-]+$")
 
 
@@ -856,6 +859,7 @@ class LoRADownloadRequest(BaseModel):
 
 
 class LoRAMergeRequest(BaseModel):
+    prompt: MergePrompt | None = None
     lora_name: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9._-]+$")
     # ":" is accepted so Ollama-style tags reach start_merge's explanatory error.
     base_output: str = Field(min_length=1, max_length=500, pattern=r"^[a-zA-Z0-9._/:-]+$")
@@ -2209,11 +2213,35 @@ def list_outputs():
 # the name as deleted only once the folder is gone, and a rename to that name
 # must not move other jobs onto it in between.
 output_change_lock = threading.Lock()
+model_copies = ModelCopies()
+
+
+def check_copy_reservation(kind: str, *names: str):
+    job = model_copies.active(kind)
+    if job:
+        key = copy_key if kind == "ollama" else str
+        if any(key(name) in (key(job.name), key(job.new_name)) for name in names):
+            raise HTTPException(status_code=409, detail="此模型名稱正由複製任務使用，請等候完成")
+
+
+@app.get("/api/model-copy")
+def current_model_copy():
+    with model_copies.lock:
+        return asdict(model_copies.current) if model_copies.current else None
+
+
+@app.post("/api/model-copy/{task_id}/cancel")
+def cancel_model_copy(task_id: str):
+    try:
+        return model_copies.cancel(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.delete("/api/outputs/{output_name}")
 def delete_output(output_name: str):
     with output_change_lock:
+        check_copy_reservation("output", output_name)
         if manager.output_in_use(output_name):
             raise HTTPException(status_code=409, detail="此模型正由 Heretic 任務使用，無法刪除")
         # Deleting the output also removes its outputs/.gguf/ folder.
@@ -2543,9 +2571,68 @@ def move_output(old: str, new: str) -> dict:
     }
 
 
+def editable_output(output_name: str) -> Path:
+    source = OUTPUT_DIR / output_name
+    try:
+        if (not output_name.startswith(".") and source.name == output_name and not source.is_symlink()
+                and source.resolve().parent == OUTPUT_DIR.resolve() and complete_safetensors_directory(source)):
+            return source
+    except (OSError, ValueError):
+        pass
+    raise HTTPException(status_code=404, detail="找不到完整 output 模型")
+
+
+@app.get("/api/outputs/{output_name}/system-prompt")
+def get_output_prompt(output_name: str):
+    with output_change_lock:
+        try:
+            return output_prompt(editable_output(output_name))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/outputs/{output_name}/system-prompt")
+def save_output_prompt(output_name: str, request: PromptEdit):
+    with (output_change_lock, hf_upload_manager.lock, manager.lock, lora_manager.lock,
+          ollama_manager.lock, eval_manager.lock):
+        check_copy_reservation("output", output_name)
+        directory = editable_output(output_name)
+        conflict = output_rename_conflict(output_name, output_name)
+        if conflict:
+            raise HTTPException(status_code=409, detail=conflict.replace("重新命名", "編輯提示詞"))
+        try:
+            return edit_output_prompt(directory, request)
+        except PromptChanged as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/outputs/{output_name}/rename")
 def rename_output(output_name: str, request: OutputRenameRequest):
-    new_name = request.new_name.strip()
+    return change_output(output_name, request.new_name, copying=False)
+
+
+@app.post("/api/outputs/{output_name}/copy", status_code=202)
+def start_output_copy(output_name: str, request: OutputRenameRequest):
+    return change_output(output_name, request.new_name, copying=True)
+
+
+def publish_output_copy(job: CopyJob, staged: Path):
+    # No task locks are held during the long file reads and writes.
+    with output_change_lock, manager.lock, lora_manager.lock, ollama_manager.lock:
+        model_copies.begin_writing(job, "publishing")
+        dest = OUTPUT_DIR / job.new_name
+        writers = (lora_manager.current, ollama_manager.current)
+        if (os.path.lexists(dest) or os.path.lexists(OUTPUT_DIR / GGUF_OUTPUT_DIR_NAME / job.new_name)
+                or manager.output_in_use(job.new_name)
+                or any(t and t.status in ("queued", "running") and t.output_name == job.new_name for t in writers)):
+            raise RuntimeError("目的名稱已被使用，沒有覆蓋既有模型")
+        staged.rename(dest)
+
+
+def change_output(output_name: str, new_name: str, *, copying: bool):
+    new_name = new_name.strip()
     if not OUTPUT_RENAME_PATTERN.fullmatch(new_name):
         raise HTTPException(
             status_code=400,
@@ -2565,21 +2652,11 @@ def rename_output(output_name: str, request: OutputRenameRequest):
         ollama_manager.lock,
         eval_manager.lock,
     ):
-        source = OUTPUT_DIR / output_name
-        try:
-            found = (
-                not output_name.startswith(".")
-                and not source.is_symlink()
-                and source.resolve().parent == OUTPUT_DIR.resolve()
-                and complete_safetensors_directory(source)
-            )
-        except (OSError, ValueError):
-            found = False
-        if not found:
-            raise HTTPException(status_code=404, detail="找不到可重新命名的完整 output 模型")
+        check_copy_reservation("output", output_name, new_name)
+        editable_output(output_name)
         conflict = output_rename_conflict(output_name, new_name)
         if conflict:
-            raise HTTPException(status_code=409, detail=conflict)
+            raise HTTPException(status_code=409, detail=conflict.replace("重新命名", "複製") if copying else conflict)
         if os.path.lexists(OUTPUT_DIR / new_name):
             raise HTTPException(
                 status_code=409, detail=f"outputs/ 裡已有名為「{new_name}」的檔案或資料夾，請換一個名稱"
@@ -2589,6 +2666,14 @@ def rename_output(output_name: str, request: OutputRenameRequest):
                 status_code=409,
                 detail=f"outputs/{GGUF_OUTPUT_DIR_NAME}/ 裡已有名為「{new_name}」的資料夾，請換一個名稱",
             )
+        if copying:
+            try:
+                return model_copies.start(
+                    CopyJob("output", output_name, new_name),
+                    lambda job: copy_output(job, OUTPUT_DIR, publish_output_copy),
+                )
+            except RuntimeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         return move_output(output_name, new_name)
 
 
@@ -2664,6 +2749,41 @@ def rollback_heretic_version(request: HereticVersionActionRequest):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.post("/api/loras/task/{task_id}/cancel")
+def stop_merge(task_id: str):
+    with lora_manager.lock:
+        task = lora_manager.current
+        if not task or task.operation != "merge":
+            raise HTTPException(status_code=409, detail="找不到進行中的合併任務")
+        try:
+            lora_manager.stop.request(task, task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"id": task_id, "requested": True}
+
+
+@app.post("/api/ollama/import/{task_id}/cancel")
+def stop_import(task_id: str):
+    with ollama_manager.lock:
+        try:
+            ollama_manager.stop.request(ollama_manager.current, task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"id": task_id, "requested": True}
+
+
+@app.get("/api/outputs/busy")
+def output_busy(name: str = Query(min_length=1, max_length=240)):
+    if name in (".", "..") or "/" in name or "\\" in name:
+        raise HTTPException(status_code=422, detail="名稱無效")
+    with (output_change_lock, hf_upload_manager.lock, manager.lock, lora_manager.lock,
+          ollama_manager.lock, eval_manager.lock):
+        task = lora_manager.current
+        adapter = task and task.status in ("queued", "running") and task.lora_name == name
+        copy = model_copies.active("output")
+        return {"busy": bool(adapter or (copy and name in (copy.name, copy.new_name)) or output_rename_conflict(name, name))}
+
+
 @app.get("/api/ollama/import")
 def get_ollama_import():
     return ollama_manager.get()
@@ -2671,6 +2791,8 @@ def get_ollama_import():
 
 @app.post("/api/ollama/import", status_code=202)
 def create_ollama_import(request: OllamaImportRequest):
+    check_copy_reservation("ollama", request.model_name)
+    check_copy_reservation("output", request.output_name)
     # The import writes into outputs/.gguf/<name>/ and can delete a BF16 GGUF there.
     if hf_upload_manager.reading(request.output_name, "gguf"):
         raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
@@ -2684,6 +2806,7 @@ def create_ollama_import(request: OllamaImportRequest):
                 request.modelfile,
                 request.import_format,
                 request.keep_intermediate,
+                use_saved_system=request.use_saved_system,
                 attach_projector=request.attach_projector,
                 include_mtp=request.include_mtp,
                 # Only a base model download for the MTP head needs the token.
@@ -2698,6 +2821,8 @@ def create_ollama_import(request: OllamaImportRequest):
 
 @app.post("/api/ollama/import/hf", status_code=202)
 def create_ollama_hf_import(request: OllamaHFImportRequest):
+    check_copy_reservation("ollama", request.model_name)
+    check_copy_reservation("output", request.repo_id.replace("/", "--"))
     # It downloads into outputs/<org>--<repo>/ (or its .gguf/ folder).
     if hf_upload_manager.reading(request.repo_id.replace("/", "--")):
         raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
@@ -2772,6 +2897,7 @@ def get_lora_task():
 
 @app.post("/api/loras/import", status_code=202)
 def import_lora(request: LoRAImportRequest):
+    check_copy_reservation("ollama", request.model_name)
     try:
         return asdict(
             lora_manager.start_import(
@@ -2784,8 +2910,17 @@ def import_lora(request: LoRAImportRequest):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.get("/api/loras/merge/prompt")
+def get_merge_prompt(base_output: str = Query(min_length=1, max_length=500, pattern=r"^[a-zA-Z0-9._/:-]+$")):
+    try:
+        return preview_merge_prompt(base_output, OUTPUT_DIR, MODELS_DIR, hf_token_store.get())
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/loras/merge", status_code=202)
 def merge_lora(request: LoRAMergeRequest):
+    check_copy_reservation("output", request.output_name)
     if any(job.status in ("queued", "running") for job in manager.list()):
         raise HTTPException(status_code=409, detail="Heretic 任務執行中，合併需要大量 RAM，請稍後再試")
     try:
@@ -2795,6 +2930,7 @@ def merge_lora(request: LoRAMergeRequest):
                 OUTPUT_DIR, MODELS_DIR, hf_token_store.get(),
                 source=request.lora_source,
                 lora_alpha=request.lora_alpha,
+                prompt=request.prompt,
                 # Such an adapter comes with an expert ablation only when its
                 # trial ablated the routed experts, and never from ARA, but its
                 # model is merged by rewriting the weight files either way.
@@ -2815,6 +2951,8 @@ def delete_lora(lora_name: str, source: str = "library"):
         raise HTTPException(status_code=400, detail="無效的 LoRA 來源")
     # An adapter in outputs is a heretic job artifact, so the running job keeps
     # its claim on it and the job card has to learn that it is gone.
+    if source == "outputs":
+        check_copy_reservation("output", lora_name)
     if source == "outputs" and manager.output_in_use(lora_name):
         raise HTTPException(status_code=409, detail="此 adapter 正由 Heretic 任務使用，無法刪除")
     if source == "outputs" and hf_upload_manager.reading(lora_name, "output"):
@@ -2893,6 +3031,9 @@ def ollama_models_in_use() -> dict[str, str]:
     event loop, which must not wait for a manager writing its log.
     """
     names: dict[str, str] = {}
+    copying = model_copies.active("ollama")
+    if copying:
+        names[copying.name] = names[copying.new_name] = "此模型名稱正由複製任務使用"
     item = ollama_manager.current
     if item is not None and item.status in ("queued", "running") and item.model_name:
         names[item.model_name] = f"Ollama 匯入任務正在建立此模型（{item.model_name}）"
@@ -2979,6 +3120,52 @@ class OllamaRenameRequest(BaseModel):
     name: str = Field(min_length=1, max_length=500)
     new_name: str = Field(min_length=1, max_length=500)
     base_url: str | None = Field(default=None, max_length=500)
+
+
+class OllamaCopyRequest(OllamaRenameRequest):
+    prompt: PromptEdit | None = None
+
+
+def local_ollama_store(base_url: str | None) -> Path:
+    # Never transmit files from the local mount to a user-supplied server.
+    if ollama_model_service.target(base_url).address != ollama_model_service.target(None).address:
+        raise ValueError("獨立複製只支援已掛載模型目錄的預設 Ollama 伺服器")
+    folder = ollama_load_service.models_dir
+    if not folder or not (Path(folder) / "blobs").is_dir():
+        raise ValueError("請先掛載 Ollama 的 models 目錄並設定 OLLAMA_MODELS_DIR")
+    return Path(folder)
+
+
+@app.get("/api/ollama/manager/model/system-prompt")
+def get_ollama_prompt(name: str = Query(min_length=1, max_length=500),
+                      digest: str = Query(pattern=r"^(?:sha256:)?[0-9a-f]{64}$"),
+                      base_url: str | None = Query(default=None, max_length=500)):
+    try:
+        return ollama_prompt(local_ollama_store(base_url), validate_model_name(name), digest)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ollama/manager/model/copy", status_code=202)
+def copy_ollama_manager_model(request: OllamaCopyRequest):
+    try:
+        folder = local_ollama_store(request.base_url)
+        name = validate_model_name(request.name)
+        new_name = validate_new_model_name(request.new_name)
+        if copy_key(name) == copy_key(new_name):
+            raise ValueError("新名稱與目前名稱相同")
+        for used, reason in ollama_models_in_use().items():
+            if copy_key(used) in (copy_key(name), copy_key(new_name)):
+                raise HTTPException(status_code=409, detail=reason)
+        client = OllamaClient(ollama_model_service.default_base_url, timeout=120)
+        return model_copies.start(
+            CopyJob("ollama", name, new_name),
+            lambda job: copy_ollama(job, folder, client, model_copies, request.prompt),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/ollama/manager/model/rename")
@@ -3342,6 +3529,8 @@ def retry_job(job_id: str):
         raise HTTPException(status_code=409, detail="評測執行中，GPU 使用中，請稍後再試")
     # A retried job writes into its output folder again.
     retried = manager.jobs.get(job_id)
+    if retried is not None:
+        check_copy_reservation("output", manager._output_dir(retried).name)
     if retried is not None and hf_upload_manager.reading(manager._output_dir(retried).name, "output"):
         raise HTTPException(status_code=409, detail=HF_UPLOAD_READING)
     try:

@@ -93,6 +93,23 @@ Gemma 4 需要 Transformers 5。映像不會直接安裝 llama.cpp 的通用 req
 
 建立任務時也可以在 WebUI 的「HF Hub Token」欄位填入 read token。若有填入，該任務會用此 Token 下載 private 或 gated 模型，並以 `0600` 權限保存到 `/data/hf_token`；因為 `/data` 對應主機的 `./data`，容器重啟或重建後仍可沿用。Token 不會出現在任務紀錄、TOML 或日誌中。再次輸入可取代已保存的 Token；留空時依序使用已保存的 Token、容器的 `HF_TOKEN`，否則匿名下載。
 
+### 編輯已完成模型的系統提示詞
+
+在「模型與 Ollama」選擇模型旁的「編輯系統提示詞」。可直接修改文字，或用「清空」移除預設提示詞。儲存前請確認模型名稱。
+
+- **已儲存模型**的「儲存變更」會直接更新這份模型的對話模板，權重維持原樣。Muse 1.5 保留日期與推理規則，Qwen4 同步更新原生編碼器與相容模板。支援能辨識預設提示詞位置的模板。若模型使用中、模板無法辨識或已被其他人變更，系統會停止儲存。
+- 可用「帶入上一版」檢查之前的提示詞，再按「儲存變更」還原。上一版存於模型目錄下的 `.heretic-previous-prompt.json`。勾選自動帶入後，下次匯入 Ollama 時會填入 `SYSTEM`。舊的 GGUF 會在下次匯入時重新轉換，請預留轉換空間。已發布的 Ollama 模型不會自動更新。
+- **Ollama 上的模型**只編輯 `SYSTEM`，不會移除模板與內建指令。輸入新模型名稱並按「另存為獨立模型」，保留原模型並寫入獨立的 GGUF 權重。適用範圍及空間需求同下方的獨立複製。
+
+### 複製獨立模型
+
+在「模型與 Ollama」選擇「複製模型」，輸入新名稱並按「開始複製」。畫面會先估算額外空間，再由伺服器檢查可用容量。一次可複製一個模型。關閉分頁後任務仍會執行，回到本頁即可查看進度。
+
+- **已儲存模型**會把完整 Safetensors 權重、分片、分詞器、提示詞和設定逐檔寫到新資料夾。原資料夾會保留。副本不含外部的 `outputs/.gguf` 快取和任務紀錄。若來源含符號連結或分片指向外部，任務會停止。
+- **Ollama 上的模型**支援預設伺服器 `OLLAMA_BASE_URL`，需透過 `OLLAMA_MODELS_DIR` 掛載該伺服器的模型目錄，可唯讀。每份 GGUF 主權重與視覺權重都會加入新的中繼資料識別碼，保留張量數值和量化精度。系統會上傳新權重並驗證檔案與來源分開。無法確認來源或權重格式時會停止。開始上傳後就無法取消。
+
+每個副本約需再占用一份模型的容量。WebUI 會在本機副本內放置隱藏標記 `.heretic-independent-copy`。日後從「本地 output 模型」匯入這份副本時，WebUI 會使用 GGUF，為每次匯入的主模型和視覺權重建立獨立檔案。原模型的匯入選項保持不變。
+
 ### Ollama 上的模型
 
 「模型與 Ollama」頁面在「已儲存模型」與匯入表單之間，列出頁面上「Ollama API 位址」那台 Ollama 的全部模型（欄位留空時用伺服器預設的 `OLLAMA_BASE_URL`）：名稱、大小、參數量、量化、模型家族、修改時間，以及是否已載入（含 VRAM 用量與上下文長度），另外顯示 Ollama 版本、模型數與總大小。按「詳細資料」才向 Ollama 的 `/api/show` 查詢：架構、上下文長度、能力、參數、系統提示詞、模板與授權（長文字只顯示前 4,000 字元）、父模型與基底模型。清單在開啟頁面、按「重新整理」、重新命名或刪除後、Ollama 匯入完成後，以及修改位址欄位時載入，不會在背景輪詢。
@@ -200,6 +217,17 @@ services:
 Ollama 的 adapter 轉換器只支援少數架構（Llama、Mistral、Gemma 系列），其他 Safetensors adapter 匯入時會回報 `unsupported architecture`。此時可改用「合併為完整模型」表單：以 PEFT 在 CPU 上將 LoRA 合併進本機基底 output，產生新的完整模型寫入 `./outputs`，再走一般的「模型與 Ollama」流程匯入（含 GGUF 轉換）。介面會自動比對 adapter 的 `base_model_name_or_path` 與本機 outputs、帶入建議基底，並在 adapter 需要合併時顯示提示；基底欄位也可直接輸入 `/models` 內的本機模型路徑，或 Hugging Face model ID（`org/repo`）：合併時會先把基底下載至 HF 快取（支援續傳、使用已儲存的 token）再進行合併；找不到相符的本機 output 時，介面會自動帶入 adapter 記錄的 HF 基底。Ollama 模型（GGUF）無法作為合併基底，輸入 Ollama 標籤會顯示說明錯誤。合併期間約需相當於基底模型大小的 RAM 與磁碟空間。基底模型的權重大到可用 RAM 載不下時，合併會改成只改寫 adapter 影響到的張量、其餘權重檔原樣複製，不論模型多大都只需要幾 GB 的 RAM。附有 `expert_ablation.safetensors` 的 adapter（Abliteration 在低 VRAM MoE 模式下的輸出）一律用這種方式合併，並把 routed experts 的消融一併寫進權重檔；覆寫 `lora_alpha` 時這部分的強度會同比例調整。從 outputs 列出的低 VRAM MoE 任務 adapter，包括 ARA 任務的，也一律這樣合併。
 
 刪除 LoRA 只會移除 `/data/loras/<name>` 的本機 adapter，不會自動刪除已建立的 Ollama 模型。正在下載或匯入的 LoRA 會拒絕刪除。
+
+### 合併時設定預設系統提示詞
+
+在「LoRA 管理 → 合併為完整模型」選擇基底後，開啟「自訂系統提示詞」。表單會顯示原始文字和來源檔案。使用 Hugging Face ID 時，預覽只讀取模板、tokenizer 設定與 Qwen4 編碼器原始碼。預覽不載入權重，也不執行模型程式碼。
+
+- **保留原始**可單獨設定 Ollama 同步。**附加**會在原文後空一行再加入文字。**取代**會使用新文字。**移除**會清除可辨識的預設文字並略過 SYSTEM 同步。
+- **Muse Glimmer 1.5** 只更改模板中的固定自我介紹，保留日期、推理強度、工具格式及對話傳入的指令。
+- **Qwen4** 在新 output 內同步編輯原生 `encoding_qwen4.py` 和 `tokenizer-compat/chat_template.jinja`。不新增根目錄 Jinja。若第一則訊息是 `system` 或 `developer`，就沿用該訊息。模型的推理強度與工具規則保持原樣。
+- **其他模板**可辨識部分 Jinja 固定字串和支援 system 角色的訊息模板，包含 `tokenizer_config.json` 內的預設模板。不同版本可能使用不同格式，請看預覽。若無法辨識或多份模板的提示詞不一致，可關閉自訂，改在匯入時填寫 SYSTEM。
+
+修改只套用到這次合併的新 output。預設備份每個修改檔案為同一資料夾內的 `.<原檔名>.bak`。同步開啟且有提示詞時，會在本機 output 保存 `.heretic-system.json`。在「模型與 Ollama」選取它時，Modelfile 會帶入 `SYSTEM`，可再編輯或刪除。手寫的 SYSTEM 優先。Ollama 原生 renderer 仍可能插入本身的固定指令。關閉同步只停用自動填寫，使用修改後模板的工具仍會讀到提示詞。匯出或分享模型時，提示詞會包含在模板或編碼器中，請勿寫入秘密資訊。
 
 ## 跑分評測（LM Evaluation Harness）
 
